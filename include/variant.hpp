@@ -34,31 +34,6 @@
 
 namespace stdex
 {
-/// Overload set built from several callables, for use with std::visit / match.
-/// Common idiom pending language-level pattern matching:
-///   visit(overloaded{ [](int) {...}, [](std::string const&) {...} }, v);
-template <class... Fs>
-struct overloaded : Fs...
-{
-  constexpr explicit overloaded(Fs... fs)
-      : Fs(std::move(fs))...
-  {
-  }
-
-  using Fs::operator()...;
-};
-
-template <class... Fs>
-overloaded(Fs...) -> overloaded<Fs...>;
-
-/// Function form of overloaded: decays the callables so temporaries/lambdas are
-/// stored by value. Handy as an argument: visit(make_visitor(f, g), v).
-template <class... Fs>
-constexpr auto make_visitor(Fs &&...fs)
-{
-  return overloaded<std::decay_t<Fs>...> { std::forward<Fs>(fs)... };
-}
-
 class bad_variant_access : public std::exception
 {
 public:
@@ -810,17 +785,6 @@ constexpr R visit(Visitor &&vis, Variants &&...vars)
   } else {
     return static_cast<R>(variant_detail::visit_impl(std::forward<Visitor>(vis), std::forward<Variants>(vars)...));
   }
-}
-
-/// ---- match: overload-set dispatch over a variant's active alternative ----
-/// Convenience over visit(overloaded{...}, v): handlers are selected by the
-/// active alternative's type. (True exhaustive-checking awaits language pattern
-/// matching; this only offers the ergonomic dispatch.)
-template <class V, class... Fs>
-requires (variant_detail::is_variant<std::remove_cvref_t<V>>::value && (sizeof...(Fs) > 0))
-constexpr decltype(auto) match(V &&v, Fs &&...fs)
-{
-  return stdex::visit(stdex::overloaded<std::decay_t<Fs>...> { std::forward<Fs>(fs)... }, std::forward<V>(v));
 }
 
 /// ---- comparison ----

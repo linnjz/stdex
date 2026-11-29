@@ -18,7 +18,7 @@
 //
 // Acceptance for stdex::variant: traits, constexpr use, P0608 converting
 // construction, observers, visitation (member / multi / explicit result),
-// match/overloaded, comparison, hashing, swap, randomized operations mirrored
+// comparison, hashing, swap, randomized operations mirrored
 // against std::variant, and the assignment / valueless_by_exception semantics.
 
 #include <cstddef>
@@ -147,7 +147,6 @@ static_assert(!std::is_trivially_copyable_v<variant<int, std::string>>);
 static_assert(!std::is_constructible_v<variant<int, int>, int>);
 static_assert(monostate {} == monostate {});
 static_assert((monostate {} <=> monostate {}) == 0);
-static_assert(stdex::overloaded { [](int) { return 1; }, [](double) { return 2; } }(3.0) == 2);
 
 constexpr int variant_constexpr()
 {
@@ -215,7 +214,7 @@ static void test_observers()
 
 static void test_visitation()
 {
-  SECTION("variant: visit / match / overloaded / make_visitor");
+  SECTION("variant: visit");
   variant<int, std::string> o = std::string("x");
   CHECK(stdex::visit([](auto const &) { return 7; }, o) == 7);
   CHECK(o.visit([](auto const &) { return 8; }) == 8);
@@ -224,15 +223,6 @@ static void test_visitation()
   variant<int, double> b(std::in_place_index<1>, 2.0);
   CHECK(stdex::visit([](auto, auto) { return 9; }, a, b) == 9);
   CHECK(stdex::visit<int>([](auto const &) { return 11L; }, o) == 11);
-
-  auto listener = stdex::overloaded { [](int) { return 1; }, [](std::string const &) { return 2; } };
-  CHECK(stdex::visit(listener, o) == 2);
-  auto maker = stdex::make_visitor([](int) { return 10; }, [](std::string const &) { return 20; });
-  CHECK(stdex::visit(maker, o) == 20);
-  CHECK(stdex::match(o, [](int) { return 100; }, [](std::string const &) { return 200; }) == 200);
-
-  variant<int, std::string> m = 7;
-  CHECK(stdex::match(m, [](int i) { return i + 1; }, [](std::string const &) { return 0; }) == 8);
 }
 
 static void test_compare_hash_swap()
