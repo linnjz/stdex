@@ -30,13 +30,18 @@
 #include <type_traits>    // std::conditional_t, std::remove_cvref_t, std::is_*_v, std::extent_v, std::common_reference_t, std::integral_constant, std::bool_constant
 #include <utility>        // std::index_sequence, std::make_index_sequence, std::forward, std::move, std::declval, std::forward_like, std::unreachable, std::swap
 
-#include "fixed_string.hpp" // fixed_string
+#include "fixed_string.hpp"                    // fixed_string
+#include "hash.hpp"                            // hash primary template
+#include "variant_detail/variant_dispatch.hpp" // at_index / visit_impl
 
 namespace stdex
 {
-
 namespace field_variant_detail
 {
+// Dispatch/visitation is shared with std::variant via variant_detail;
+// keep a single implementation instead of maintaining a private copy.
+using ::stdex::variant_detail::at_index;
+using ::stdex::variant_detail::visit_impl;
 
 /// Reflection-driven metadata for T's non-static data members (P2996).
 template <class T>
@@ -142,6 +147,9 @@ struct storage_meta
       bool are_all_mems_ref_qualified                = true;
       bool are_all_mems_three_way_comparable         = true;
       bool are_all_mems_compare_nothrow              = true;
+      bool are_all_mems_equality_comparable          = true;
+      bool are_all_mems_swappable                    = true;
+      bool are_all_mems_nothrow_swappable            = true;
       bool are_all_empty_type_aggregated             = true;
       bool are_all_mems_destructible                 = true;
       bool are_all_mems_trivially_destructible       = true;
@@ -216,6 +224,16 @@ struct storage_meta
       } else if constexpr (!std::is_empty_v<member_plain_t>) {
         m.are_all_mems_three_way_comparable &= std::three_way_comparable<member_plain_t>;
         m.are_all_mems_compare_nothrow &= std::three_way_comparable<member_plain_t> && requires (member_plain_t const &a, member_plain_t const &b) { { a <=> b } noexcept; };
+      }
+
+      if constexpr (std::is_reference_v<member_type<I>> && !requires { sizeof(member_plain_t); }) {
+        m.are_all_mems_equality_comparable = false;
+        m.are_all_mems_swappable           = false;
+        m.are_all_mems_nothrow_swappable   = false;
+      } else if constexpr (!std::is_empty_v<member_plain_t>) {
+        m.are_all_mems_equality_comparable &= requires (member_plain_t const &a, member_plain_t const &b) { { a == b } -> std::convertible_to<bool>; };
+        m.are_all_mems_swappable           &= std::is_swappable_v<member_type<I>>;
+        m.are_all_mems_nothrow_swappable   &= std::is_nothrow_swappable_v<member_type<I>>;
       }
 
       if constexpr (std::is_same_v<storage_t, bool>) {
@@ -554,226 +572,6 @@ struct storage_base<T> : storage_meta<T>
 #pragma endregion
 };
 
-#pragma push_macro("MV_CASE")
-#pragma push_macro("MV_CASE2")
-#pragma push_macro("MV_CASE4")
-#pragma push_macro("MV_CASE8")
-#pragma push_macro("MV_CASE16")
-#pragma push_macro("MV_CASE32")
-#pragma push_macro("MV_CASE64")
-#pragma push_macro("MV_CASE128")
-#pragma push_macro("MV_CASE256")
-
-#undef MV_CASE
-#undef MV_CASE2
-#undef MV_CASE4
-#undef MV_CASE8
-#undef MV_CASE16
-#undef MV_CASE32
-#undef MV_CASE64
-#undef MV_CASE128
-#undef MV_CASE256
-/// Dispatches f over the active member index; used by field_variant's
-/// special members. Two paths (mirroring MSVC STL's _Visit_strategy):
-/// a macro-stamped switch of 4..256 cases for N <= 256, and a
-/// function-pointer table (with a disengaged slot) for larger N. Both are
-/// usable in constant evaluation, since calling a constexpr function
-/// through a function pointer is a constant expression.
-#define MV_CASE(n)                                                           \
-  case (n) :                                                                 \
-    if constexpr ((n) < N) {                                                 \
-      return static_cast<R>(f(std::integral_constant<std::size_t, (n)> {})); \
-    }                                                                        \
-    std::unreachable();
-
-#define MV_CASE2(n)   MV_CASE(n) MV_CASE(n + 1)
-#define MV_CASE4(n)   MV_CASE2(n) MV_CASE2(n + 2)
-#define MV_CASE8(n)   MV_CASE4(n) MV_CASE4(n + 4)
-#define MV_CASE16(n)  MV_CASE8(n) MV_CASE8(n + 8)
-#define MV_CASE32(n)  MV_CASE16(n) MV_CASE16(n + 16)
-#define MV_CASE64(n)  MV_CASE32(n) MV_CASE32(n + 32)
-#define MV_CASE128(n) MV_CASE64(n) MV_CASE64(n + 64)
-#define MV_CASE256(n) MV_CASE128(n) MV_CASE128(n + 128)
-
-template <std::size_t Stamped, std::size_t N, class R, class Self, class F>
-constexpr R at_index_switch(Self &&self, F &&f)
-{
-  if constexpr (Stamped == 4) {
-    switch (self.index()) {
-      MV_CASE4(0)
-    default : std::unreachable();
-    }
-  } else if constexpr (Stamped == 8) {
-    switch (self.index()) {
-      MV_CASE8(0)
-    default : std::unreachable();
-    }
-  } else if constexpr (Stamped == 16) {
-    switch (self.index()) {
-      MV_CASE16(0)
-    default : std::unreachable();
-    }
-  } else if constexpr (Stamped == 32) {
-    switch (self.index()) {
-      MV_CASE32(0)
-    default : std::unreachable();
-    }
-  } else if constexpr (Stamped == 64) {
-    switch (self.index()) {
-      MV_CASE64(0)
-    default : std::unreachable();
-    }
-  } else if constexpr (Stamped == 128) {
-    switch (self.index()) {
-      MV_CASE128(0)
-    default : std::unreachable();
-    }
-  } else {
-    switch (self.index()) {
-      MV_CASE256(0)
-    default : std::unreachable();
-    }
-  }
-}
-
-#pragma pop_macro("MV_CASE256")
-#pragma pop_macro("MV_CASE128")
-#pragma pop_macro("MV_CASE64")
-#pragma pop_macro("MV_CASE32")
-#pragma pop_macro("MV_CASE16")
-#pragma pop_macro("MV_CASE8")
-#pragma pop_macro("MV_CASE4")
-#pragma pop_macro("MV_CASE2")
-#pragma pop_macro("MV_CASE")
-
-/// Calls f with the compile-time index I; the uniform table entry signature.
-template <std::size_t I, class R, class Self, class F>
-constexpr R at_dispatch(Self &&self, F &&f)
-{
-  return static_cast<R>(f(std::integral_constant<std::size_t, I> {}));
-}
-
-/// Last table slot, never selected by valid callers (all reach at_index
-/// only when has_value()); mirrors the I == N sentinel of the old recursion.
-template <class R, class Self, class F>
-[[noreturn]] constexpr R at_dispatch_disengaged(Self &&, F &&)
-{
-  std::unreachable();
-}
-
-template <std::size_t N, class R, class Self, class F>
-constexpr R at_index_table(Self &&self, F &&f)
-{
-  return [&]<std::size_t... Is>(std::index_sequence<Is...>)
-  {
-    using dispatch_fn                  = R (*)(Self &&, F &&);
-    constexpr dispatch_fn table[N + 1] = { &at_dispatch<Is, R, Self, F>..., &at_dispatch_disengaged<R, Self, F> };
-    return table[self.index()](static_cast<Self &&>(self), static_cast<F &&>(f));
-  }(std::make_index_sequence<N> {});
-}
-
-template <std::size_t N, class Self, class F>
-constexpr decltype(auto) at_index(Self &&self, F &&f)
-{
-  return [&]<std::size_t... Is>(std::index_sequence<Is...>) -> decltype(auto)
-  {
-    using R = std::common_reference_t<decltype(f(std::integral_constant<std::size_t, Is> {}))...>;
-    if constexpr (N <= 4) {
-      return at_index_switch<4, N, R>(self, f);
-    } else if constexpr (N <= 8) {
-      return at_index_switch<8, N, R>(self, f);
-    } else if constexpr (N <= 16) {
-      return at_index_switch<16, N, R>(self, f);
-    } else if constexpr (N <= 32) {
-      return at_index_switch<32, N, R>(self, f);
-    } else if constexpr (N <= 64) {
-      return at_index_switch<64, N, R>(self, f);
-    } else if constexpr (N <= 128) {
-      return at_index_switch<128, N, R>(self, f);
-    } else if constexpr (N <= 256) {
-      return at_index_switch<256, N, R>(self, f);
-    } else {
-      return at_index_table<N, R>(self, f);
-    }
-  }(std::make_index_sequence<N> {});
-}
-
-/// Cartesian visit (std::visit alignment). A single variant dispatches through
-/// at_index<size()>. For two variants the N×M product is flattened: when
-/// K = N·M <= kMvFlatLimit a single stamped switch over flat = I*M + J is
-/// used (fastest per the r04 probe); when K > kMvFlatLimit two at_index
-/// dispatches are nested (faster than any function-pointer table at that size).
-/// Three or more variants dispatch the leading variant, wrap the visitor to
-/// record its value, and recurse over the remaining variants.
-inline constexpr std::size_t kMvFlatLimit = 256;
-
-/// Proxy whose index() returns the flattened pair index I*M + J.
-struct flat_self
-{
-  std::size_t flat;
-
-  constexpr std::size_t index() const noexcept { return flat; }
-};
-
-/// Cartesian dispatch over exactly two variants.
-template <class A, class B, class Visitor>
-constexpr decltype(auto) visit_2(Visitor &&vis, A &&a, B &&b)
-{
-  constexpr std::size_t NA = std::remove_cvref_t<A>::size();
-  constexpr std::size_t NB = std::remove_cvref_t<B>::size();
-  constexpr std::size_t K  = NA * NB;
-  if constexpr (K <= kMvFlatLimit) {
-    return at_index<K>(flat_self { a.index() * NB + b.index() }, [&]<std::size_t n>(std::integral_constant<std::size_t, n>) -> decltype(auto)
-    {
-      return vis(std::forward_like<A>(a).template get<n / NB>(), std::forward_like<B>(b).template get<n % NB>());
-    });
-  } else {
-    return at_index<NA>(a, [&]<std::size_t I>(std::integral_constant<std::size_t, I>) -> decltype(auto)
-    {
-      return at_index<NB>(b, [&]<std::size_t J>(std::integral_constant<std::size_t, J>) -> decltype(auto)
-      {
-        return vis(std::forward_like<A>(a).template get<I>(), std::forward_like<B>(b).template get<J>());
-      });
-    });
-  }
-}
-
-/// Base case: a single variant.
-template <class V, class Visitor>
-constexpr decltype(auto) visit_impl(Visitor &&vis, V &&v)
-{
-  using VV = std::remove_cvref_t<V>;
-  return at_index<VV::size()>(v, [&]<std::size_t I>(std::integral_constant<std::size_t, I>) -> decltype(auto)
-  {
-    return vis(std::forward_like<V>(v).template get<I>());
-  });
-}
-
-/// Two or more variants: two use the Cartesian fast path; three or more
-/// dispatch the leading variant and recurse with a wrapped visitor.
-template <class V, class W, class... Rest, class Visitor>
-constexpr decltype(auto) visit_impl(Visitor &&vis, V &&v, W &&w, Rest &&...rest)
-{
-  if constexpr (sizeof...(Rest) == 0) {
-    return visit_2(vis, v, w);
-  } else {
-    using VV = std::remove_cvref_t<V>;
-    return at_index<VV::size()>(v, [&]<std::size_t I>(std::integral_constant<std::size_t, I>) -> decltype(auto)
-    {
-      return visit_impl([&](auto &&...vals) -> decltype(auto)
-      {
-        return vis(std::forward_like<V>(v).template get<I>(), std::forward<decltype(vals)>(vals)...);
-      }, w, rest...);
-    });
-  }
-}
-
-/// Boost-style hash combination; used by std::hash<field_variant<T>>.
-constexpr std::size_t hash_combine(std::size_t seed, std::size_t value) noexcept
-{
-  return seed ^ (value + 0x9e'37'79'b9 + (seed << 6) + (seed >> 2));
-}
-
 /// Per-member <=> result type: an empty member (value or referenced) compares
 /// as strong_ordering::equal by definition, since empty types carry no state;
 /// all other members contribute their own comparison category. The decltype is
@@ -804,7 +602,6 @@ struct compare_cat_of<std::tuple<Ms...>>
 {
   using type = std::common_comparison_category_t<member_cmp_t<Ms>..., std::strong_ordering>;
 };
-
 } // namespace field_variant_detail
 
 /// Variant-like wrapper holding exactly one non-static data member of T;
@@ -975,7 +772,7 @@ public:
   requires (!meta::metadata.are_all_mems_move_assignable)
   = delete;
 
-  static consteval std::size_t size() noexcept { return meta::member_count; }
+  static constexpr std::size_t size() noexcept { return meta::member_count; }
 
   constexpr std::size_t index() const noexcept { return s_.index(); }
 
@@ -1034,7 +831,7 @@ public:
   /// ---- operator<=> ----
   /// std::variant comparison semantics: engaged members compare by value when
   /// the index matches, otherwise indices compare first; the disengaged state
-  /// behaves like valueless_by_exception (less than any engaged value).
+  /// behaves like the disengaged state (less than any engaged value).
   constexpr auto operator<=> (field_variant const &other) const noexcept(meta::metadata.are_all_mems_compare_nothrow)
   requires (meta::metadata.are_all_mems_three_way_comparable)
   {
@@ -1059,25 +856,41 @@ public:
   }
 
   /// ---- operator== ----
-  /// Per P1185R2, == is NOT rewritten from <=>: equality operators only use
-  /// operator== candidates (and != is rewritten from ==). std::variant's
-  /// equality is therefore provided explicitly, defined in terms of the
-  /// same ordering semantics as operator<=>.
-  constexpr bool operator== (field_variant const &other) const noexcept(meta::metadata.are_all_mems_compare_nothrow)
-  requires (meta::metadata.are_all_mems_three_way_comparable)
+  /// Per P1185R2, == is not rewritten from <=>: it is defined independently in
+  /// terms of each member's own operator== (empty members are always equal).
+  constexpr bool operator== (field_variant const &other) const
+  requires (meta::metadata.are_all_mems_equality_comparable)
   {
-    return (*this <=> other) == 0;
+    if (s_.has_value() != other.s_.has_value()) {
+      return false;
+    }
+    if (!s_.has_value()) {
+      return true;
+    }
+    if (s_.index() != other.s_.index()) {
+      return false;
+    }
+    return field_variant_detail::at_index<size()>(s_, [&]<std::size_t I>(std::integral_constant<std::size_t, I>) -> bool
+    {
+      if constexpr (std::is_empty_v<std::remove_cvref_t<member_type<I>>>) {
+        return true;
+      } else {
+        return s_.template get<I>() == other.s_.template get<I>();
+      }
+    });
   }
 
   template <class F>
   constexpr decltype(auto) visit(this auto &&self, F &&f)
   {
+    assert(self.has_value() && "visit: field_variant is disengaged");
     return field_variant_detail::visit_impl(std::forward<F>(f), std::forward<decltype(self)>(self));
   }
 
   template <class R, class F>
   constexpr R visit(this auto &&self, F &&f)
   {
+    assert(self.has_value() && "visit: field_variant is disengaged");
     if constexpr (std::is_void_v<R>) {
       field_variant_detail::visit_impl(std::forward<F>(f), std::forward<decltype(self)>(self));
     } else {
@@ -1085,8 +898,9 @@ public:
     }
   }
 
-  constexpr void swap(field_variant &other) noexcept(meta::metadata.are_all_mems_move_constructor_nothrow && meta::metadata.are_all_mems_move_assignment_nothrow)
-  requires (meta::metadata.are_all_mems_move_constructible && meta::metadata.are_all_mems_move_assignable)
+  constexpr void swap(field_variant &other)
+      noexcept(meta::metadata.are_all_mems_move_constructor_nothrow && meta::metadata.are_all_mems_nothrow_swappable)
+  requires (meta::metadata.are_all_mems_move_constructible && meta::metadata.are_all_mems_swappable)
   {
     if (s_.index() == other.s_.index()) {
       if (s_.has_value()) {
@@ -1110,41 +924,60 @@ private:
 };
 
 template <class T>
-constexpr void swap(field_variant<T> &a, field_variant<T> &b) noexcept(field_variant_detail::storage_meta<T>::metadata.are_all_mems_move_constructor_nothrow && field_variant_detail::storage_meta<T>::metadata.are_all_mems_move_assignment_nothrow)
-requires (field_variant_detail::storage_meta<T>::metadata.are_all_mems_move_constructible && field_variant_detail::storage_meta<T>::metadata.are_all_mems_move_assignable)
+constexpr void swap(field_variant<T> &a, field_variant<T> &b)
+    noexcept(field_variant_detail::storage_meta<T>::metadata.are_all_mems_move_constructor_nothrow &&
+             field_variant_detail::storage_meta<T>::metadata.are_all_mems_nothrow_swappable)
+requires (field_variant_detail::storage_meta<T>::metadata.are_all_mems_move_constructible &&
+          field_variant_detail::storage_meta<T>::metadata.are_all_mems_swappable)
 {
   a.swap(b);
 }
 
-/// Hash support: combines the active member index with the member's own hash;
-/// the disengaged state hashes via its sentinel index. Requires every member
-/// to be std::hash-able (reference members hash the referred object, empty
-/// members hash by index only).
 template <class T>
+requires (field_variant_detail::storage_meta<T>::metadata.are_all_mems_hashable)
 struct hash<field_variant<T>>
 {
-  constexpr std::size_t operator() (field_variant<T> const &v) const
-  requires (field_variant_detail::storage_meta<T>::metadata.are_all_mems_hashable)
+  using argument_type = field_variant<T>;
+  using result_type   = std::size_t;
+
+  [[nodiscard]] constexpr std::size_t operator() (argument_type const &v, std::uint64_t const seed = 0) const
   {
     if (!v.has_value()) {
-      return field_variant_detail::hash_combine(v.index(), 0);
+      return stdex::hash<std::size_t> {}(v.index(), seed);
     }
     return field_variant_detail::at_index<std::remove_cvref_t<decltype(v)>::size()>(v, [&]<std::size_t I>(std::integral_constant<std::size_t, I>) -> std::size_t
     {
       using M = typename field_variant<T>::template member_type<I>;
+
+      std::size_t member_hash = 0;
       if constexpr (std::is_reference_v<M> || !std::is_empty_v<std::remove_cvref_t<M>>) {
-        return field_variant_detail::hash_combine(
-            I, std::hash<std::remove_cvref_t<M>> {}(v.template get<I>()));
-      } else {
-        return field_variant_detail::hash_combine(I, 0);
+        member_hash = static_cast<std::size_t>(std::hash<std::remove_cvref_t<M>> {}(v.template get<I>()));
       }
+      return stdex::hash<uint128_t> {}(uint128_t { static_cast<std::uint64_t>(member_hash), static_cast<std::uint64_t>(I) }, seed);
     });
   }
 };
 
+template <class T>
+requires (field_variant_detail::storage_meta<T>::metadata.are_all_mems_hashable)
+struct seeded_hash<field_variant<T>>
+{
+  using argument_type = field_variant<T>;
+  using result_type   = std::size_t;
+
+  std::uint64_t seed {};
+
+  [[nodiscard]] constexpr std::size_t operator() (argument_type const &v) const
+      noexcept(noexcept(stdex::hash<field_variant<T>> {}(v, seed)))
+  {
+    return stdex::hash<field_variant<T>> {}(v, seed);
+  }
+
+  friend constexpr bool operator== (seeded_hash const &, seeded_hash const &) noexcept = default;
+};
+
 namespace field_variant_detail
 {
-
 template <class T>
 struct is_field_variant : std::false_type
 {
@@ -1165,6 +998,7 @@ template <class Visitor, class... Variants>
 requires (sizeof...(Variants) > 0 && (field_variant_detail::is_field_variant<std::remove_cvref_t<Variants>>::value && ...))
 constexpr decltype(auto) visit(Visitor &&vis, Variants &&...values)
 {
+  assert((values.has_value() && ...) && "visit: field_variant is disengaged");
   return field_variant_detail::visit_impl(std::forward<Visitor>(vis), std::forward<Variants>(values)...);
 }
 
@@ -1172,6 +1006,7 @@ template <class R, class Visitor, class... Variants>
 requires (sizeof...(Variants) > 0 && (field_variant_detail::is_field_variant<std::remove_cvref_t<Variants>>::value && ...))
 constexpr R visit(Visitor &&vis, Variants &&...values)
 {
+  assert((values.has_value() && ...) && "visit: field_variant is disengaged");
   if constexpr (std::is_void_v<R>) {
     field_variant_detail::visit_impl(std::forward<Visitor>(vis), std::forward<Variants>(values)...);
   } else {
@@ -1179,3 +1014,17 @@ constexpr R visit(Visitor &&vis, Variants &&...values)
   }
 }
 } // namespace stdex
+
+namespace std
+{
+template <class T>
+requires (stdex::field_variant_detail::storage_meta<T>::metadata.are_all_mems_hashable)
+struct hash<stdex::field_variant<T>>
+{
+  constexpr std::size_t operator() (stdex::field_variant<T> const &v) const
+      noexcept(noexcept(stdex::hash<stdex::field_variant<T>> {}(v)))
+  {
+    return stdex::hash<stdex::field_variant<T>> {}(v);
+  }
+};
+} // namespace std

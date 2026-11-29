@@ -848,26 +848,26 @@ void test_visit() {
   { MV4 v; v.emplace<3>(9); assert(v.visit<long>([](auto x) { return x + 1; }) == 10L); }
   { MV4 v; v.emplace<0>(7); v.visit<void>([](auto) {}); }
 
-  { MV4 v; v.emplace<1>(4); assert(std::visit([](auto x) { return x; }, v) == 4); }
+  { MV4 v; v.emplace<1>(4); assert(stdex::visit([](auto x) { return x; }, v) == 4); }
   { MV4 v; v.emplace<0>(0);
-    assert(std::visit([](auto&& x) -> decltype(auto) { return std::is_lvalue_reference_v<decltype(x)>; }, v)); }
+    assert(stdex::visit([](auto&& x) -> decltype(auto) { return std::is_lvalue_reference_v<decltype(x)>; }, v)); }
   { MV4 v; v.emplace<0>(0);
-    assert(std::visit([](auto&& x) -> decltype(auto) { return std::is_rvalue_reference_v<decltype(x)>; }, std::move(v))); }
+    assert(stdex::visit([](auto&& x) -> decltype(auto) { return std::is_rvalue_reference_v<decltype(x)>; }, std::move(v))); }
 
-  { MV4 x; x.emplace<3>(10); MV4 y; y.emplace<2>(20); assert(std::visit(add, x, y) == 30); }
-  { MV16 x; x.emplace<15>(1); MV16 y; y.emplace<0>(2); assert(std::visit(add, x, y) == 3); }
-  { MV4 x; x.emplace<0>(5); MV4 y; y.emplace<1>(6); assert(std::visit<long>(add, x, y) == 11L); }
+  { MV4 x; x.emplace<3>(10); MV4 y; y.emplace<2>(20); assert(stdex::visit(add, x, y) == 30); }
+  { MV16 x; x.emplace<15>(1); MV16 y; y.emplace<0>(2); assert(stdex::visit(add, x, y) == 3); }
+  { MV4 x; x.emplace<0>(5); MV4 y; y.emplace<1>(6); assert(stdex::visit<long>(add, x, y) == 11L); }
 
-  { MV17 a; a.emplace<3>(7); MV17 b; b.emplace<9>(8); assert(std::visit(add, a, b) == 15); }
-  { MV17 a; a.emplace<1>(7); MV17 b; b.emplace<2>(8); assert(std::visit<long>(add, a, b) == 15L); }
+  { MV17 a; a.emplace<3>(7); MV17 b; b.emplace<9>(8); assert(stdex::visit(add, a, b) == 15); }
+  { MV17 a; a.emplace<1>(7); MV17 b; b.emplace<2>(8); assert(stdex::visit<long>(add, a, b) == 15L); }
 
   { stdex::field_variant<Ints> x, y, z; x.emplace<0>(1); y.emplace<1>(2); z.emplace<0>(3);
-    assert(std::visit(add, x, y, z) == 6); }
+    assert(stdex::visit(add, x, y, z) == 6); }
 
   { stdex::field_variant<SMix> x, y; x.emplace<1>(2.5); y.emplace<0>(3);
-    assert(std::visit([](auto a, auto b) -> decltype(auto) { return a + b; }, x, y) == 5.5); }
+    assert(stdex::visit([](auto a, auto b) -> decltype(auto) { return a + b; }, x, y) == 5.5); }
 
-  { MV4 c; c.emplace<2>(0); auto& r = std::visit([](auto&& v) -> decltype(auto) { return (v); }, c);
+  { MV4 c; c.emplace<2>(0); auto& r = stdex::visit([](auto&& v) -> decltype(auto) { return (v); }, c);
     r = 42; assert(c.template get<2>() == 42); }
 }
 
