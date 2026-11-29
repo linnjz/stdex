@@ -35,9 +35,7 @@
 #  endif
 #endif
 
-#if defined(__cpp_lib_optional) && __cpp_lib_optional >= 202506L
-#  include <optional>
-#endif
+#include "optional.hpp"
 
 #include "minimal_perfect_hash_map.hpp"
 #include "minimal_perfect_hash_set.hpp"
@@ -498,7 +496,6 @@ void test_heterogeneous_lookup()
   CHECK(custom_map.at(std::string_view { "key-321" }) == 321);
 }
 
-#if defined(__cpp_lib_optional) && __cpp_lib_optional >= 202506L
 void test_lookup()
 {
   std::printf("\n=== minimal_perfect_hash: lookup ===\n");
@@ -510,7 +507,7 @@ void test_lookup()
   map_type map(values.begin(), values.end());
 
   auto hit = map.lookup(std::string_view { "key-42" });
-  static_assert(std::is_same_v<decltype(hit), std::optional<const int &>>);
+  static_assert(std::is_same_v<decltype(hit), stdex::optional<const int &>>);
   CHECK(hit.has_value());
   CHECK(hit.value() == 42);
   CHECK(*hit == 42);
@@ -525,7 +522,6 @@ void test_lookup()
   CHECK(const_hit.has_value());
   CHECK(*const_hit == 7);
 }
-#endif
 
 void test_stateful_allocator()
 {
@@ -667,9 +663,7 @@ int main()
   test_interface();
   test_ctad();
   test_heterogeneous_lookup();
-#if defined(__cpp_lib_optional) && __cpp_lib_optional >= 202506L
   test_lookup();
-#endif
   test_stress_sizes();
   test_reflection_freeze();
 

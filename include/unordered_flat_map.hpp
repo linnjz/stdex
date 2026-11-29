@@ -16,15 +16,12 @@
 
 #pragma once
 #include <stdexcept> // std::out_of_range
-#include <version>   // __cpp_lib_containers_ranges, __cpp_lib_optional
-
-#if defined(__cpp_lib_optional) && __cpp_lib_optional >= 202506L
-#  include <optional>
-#endif
+#include <version>   // __cpp_lib_containers_ranges
 
 #include "unordered_flat_detail/ufmap_traits.hpp"
 #include "unordered_flat_detail/hash_table.hpp"
 #include "hash.hpp"
+#include "optional.hpp"
 
 namespace stdex
 {
@@ -429,38 +426,36 @@ public:
     return it->second;
   }
 
-#if defined(__cpp_lib_optional) && __cpp_lib_optional >= 202506L
   // ---------- lookup ----------
-  [[nodiscard]] constexpr std::optional<mapped_type &> lookup(key_type const &key_val)
+  [[nodiscard]] constexpr stdex::optional<mapped_type &> lookup(key_type const &key_val)
   {
     auto it = this->find(key_val);
-    if (it == this->end()) return std::nullopt;
+    if (it == this->end()) return stdex::nullopt;
     return it->second;
   }
 
-  [[nodiscard]] constexpr std::optional<const mapped_type &> lookup(key_type const &key_val) const
+  [[nodiscard]] constexpr stdex::optional<mapped_type const &> lookup(key_type const &key_val) const
   {
     auto it = this->find(key_val);
-    if (it == this->end()) return std::nullopt;
-    return it->second;
-  }
-
-  template <class K> requires unordered_flat_detail::heterogeneous_key<K const &, hasher, key_equal, iterator, const_iterator>
-  [[nodiscard]] constexpr std::optional<mapped_type &> lookup(K const &key_val)
-  {
-    auto it = this->find(key_val);
-    if (it == this->end()) return std::nullopt;
+    if (it == this->end()) return stdex::nullopt;
     return it->second;
   }
 
   template <class K> requires unordered_flat_detail::heterogeneous_key<K const &, hasher, key_equal, iterator, const_iterator>
-  [[nodiscard]] constexpr std::optional<const mapped_type &> lookup(K const &key_val) const
+  [[nodiscard]] constexpr stdex::optional<mapped_type &> lookup(K const &key_val)
   {
     auto it = this->find(key_val);
-    if (it == this->end()) return std::nullopt;
+    if (it == this->end()) return stdex::nullopt;
     return it->second;
   }
-#endif
+
+  template <class K> requires unordered_flat_detail::heterogeneous_key<K const &, hasher, key_equal, iterator, const_iterator>
+  [[nodiscard]] constexpr stdex::optional<mapped_type const &> lookup(K const &key_val) const
+  {
+    auto it = this->find(key_val);
+    if (it == this->end()) return stdex::nullopt;
+    return it->second;
+  }
 
   // ---------- try_emplace ----------
   template <class... Mappedty>

@@ -57,15 +57,11 @@ int g_fail = 0;
     }                                                                       \
   } while (0)
 
-// try_* returns T* before C++26 and std::optional<T&> from C++26 on.
+// try_* returns stdex::optional<T&> (works from C++20 on).
 template <class R>
 constexpr bool try_ok(R const &r)
 {
-#if __cplusplus >= 202603L
   return r.has_value();
-#else
-  return r != nullptr;
-#endif
 }
 
 // ---------------------------------------------------------------------------
