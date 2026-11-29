@@ -22,6 +22,7 @@
 #include <climits>     // CHAR_BIT
 #include <cstddef>     // std::size_t, std::byte, std::to_integer
 #include <cstdint>     // std::uint64_t, std::uint32_t, std::uint16_t, std::uint8_t
+#include <cstring>     // std::memcpy
 #include <span>        // std::span
 #include <type_traits> // std::remove_cvref_t, std::is_enum_v, std::make_unsigned_t, std::underlying_type_t
 #include <utility>     // std::make_index_sequence
@@ -765,15 +766,29 @@ constexpr std::uint64_t read64_le_unchecked(std::span<Byte const> const input, s
                 std::endian::native == std::endian::big,
                 "Unsupported native endianness: expected big or little.");
 
-  std::array buf { byte_value(input[offset]), byte_value(input[offset + 1]),
-                   byte_value(input[offset + 2]), byte_value(input[offset + 3]),
-                   byte_value(input[offset + 4]), byte_value(input[offset + 5]),
-                   byte_value(input[offset + 6]), byte_value(input[offset + 7]) };
+  // memcpy is the only form MSVC lowers to a single unaligned load once this is
+  // inlined into the large hash path: both a braced-init-list and an element-wise
+  // loop get re-expanded to byte loads plus shifts there. memcpy is unusable
+  // during constant evaluation, which keeps the byte-wise loop for that path.
+  if (std::is_constant_evaluated()) {
+    std::array<std::uint8_t, sizeof(std::uint64_t)> buf {};
+    for (std::size_t index = 0; index < buf.size(); ++index) {
+      buf[index] = byte_value(input[offset + index]);
+    }
 
+    if constexpr (std::endian::native == std::endian::big) {
+      return byteswap(std::bit_cast<std::uint64_t>(buf));
+    } else /*if constexpr (std::endian::native == std::endian::little)*/ {
+      return std::bit_cast<std::uint64_t>(buf);
+    }
+  }
+
+  std::uint64_t value {};
+  std::memcpy(&value, input.data() + offset, sizeof(value));
   if constexpr (std::endian::native == std::endian::big) {
-    return byteswap(std::bit_cast<std::uint64_t>(buf));
+    return byteswap(value);
   } else /*if constexpr (std::endian::native == std::endian::little)*/ {
-    return std::bit_cast<std::uint64_t>(buf);
+    return value;
   }
 }
 
@@ -788,13 +803,25 @@ constexpr std::uint32_t read32_le_unchecked(std::span<Byte const> const input, s
                 std::endian::native == std::endian::big,
                 "Unsupported native endianness: expected big or little.");
 
-  std::array buf { byte_value(input[offset]), byte_value(input[offset + 1]),
-                   byte_value(input[offset + 2]), byte_value(input[offset + 3]) };
+  if (std::is_constant_evaluated()) {
+    std::array<std::uint8_t, sizeof(std::uint32_t)> buf {};
+    for (std::size_t index = 0; index < buf.size(); ++index) {
+      buf[index] = byte_value(input[offset + index]);
+    }
 
+    if constexpr (std::endian::native == std::endian::big) {
+      return byteswap(std::bit_cast<std::uint32_t>(buf));
+    } else /*if constexpr (std::endian::native == std::endian::little)*/ {
+      return std::bit_cast<std::uint32_t>(buf);
+    }
+  }
+
+  std::uint32_t value {};
+  std::memcpy(&value, input.data() + offset, sizeof(value));
   if constexpr (std::endian::native == std::endian::big) {
-    return byteswap(std::bit_cast<std::uint32_t>(buf));
+    return byteswap(value);
   } else /*if constexpr (std::endian::native == std::endian::little)*/ {
-    return std::bit_cast<std::uint32_t>(buf);
+    return value;
   }
 }
 
