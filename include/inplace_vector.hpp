@@ -28,15 +28,13 @@
 #include <initializer_list> // std::initializer_list
 #include <iterator>         // std::reverse_iterator, std::iter_reference_t
 #include <memory>           // std::destroy, std::addressof, std::to_address
-#if defined(__cpp_lib_optional) && __cpp_lib_optional >= 202406L
-#  include <optional>       // std::optional<T&> for the try_* results
-#endif
 #include <ranges>           
 #include <type_traits>      // std::is_nothrow_move_constructible_v
 #include <utility>          // std::forward, std::move, std::swap
 #include <version>          // __cpp_lib_containers_ranges
 
 #include "inplace_storage.hpp"
+#include "optional.hpp"
 #include "uninitialized_algorithms.hpp"
 
 namespace stdex
@@ -76,11 +74,6 @@ public:
   using const_iterator         = base::const_iterator;
   using reverse_iterator       = base::reverse_iterator;
   using const_reverse_iterator = base::const_reverse_iterator;
-#if defined(__cpp_lib_optional) && __cpp_lib_optional >= 202406L
-  using try_result_type = std::optional<value_type &>;
-#else
-  using try_result_type = value_type *;
-#endif
 
   constexpr inplace_vector() noexcept
       : base {}
@@ -436,29 +429,24 @@ public:
 
   template <class... Args>
   requires std::constructible_from<value_type, Args...>
-  [[nodiscard]] constexpr try_result_type try_emplace_back(Args &&...args) noexcept(noexcept(unchecked_emplace_back(std::forward<Args>(args)...)))
+  [[nodiscard]] constexpr stdex::optional<value_type &> try_emplace_back(Args &&...args)
+      noexcept(noexcept(unchecked_emplace_back(std::forward<Args>(args)...)))
   {
     if (size() == capacity()) {
-#if defined(__cpp_lib_optional) && __cpp_lib_optional >= 202406L
-      return std::nullopt;
-#else
-      return nullptr;
-#endif
+      return stdex::nullopt;
     }
     reference element = unchecked_emplace_back(std::forward<Args>(args)...);
-#if defined(__cpp_lib_optional) && __cpp_lib_optional >= 202406L
     return element;
-#else
-    return std::addressof(element);
-#endif
   }
 
-  [[nodiscard]] constexpr try_result_type try_push_back(const_reference value) noexcept(noexcept(try_emplace_back(value)))
+  [[nodiscard]] constexpr stdex::optional<value_type &> try_push_back(const_reference value)
+      noexcept(noexcept(try_emplace_back(value)))
   {
     return try_emplace_back(value);
   }
 
-  [[nodiscard]] constexpr try_result_type try_push_back(value_type &&value) noexcept(noexcept(try_emplace_back(std::move(value))))
+  [[nodiscard]] constexpr stdex::optional<value_type &> try_push_back(value_type &&value)
+      noexcept(noexcept(try_emplace_back(std::move(value))))
   {
     return try_emplace_back(std::move(value));
   }
@@ -692,12 +680,6 @@ public:
   using typename base::reverse_iterator;
   using typename base::const_reverse_iterator;
 
-#if defined(__cpp_lib_optional) && __cpp_lib_optional >= 202406L
-  using try_result_type = std::optional<value_type &>;
-#else
-  using try_result_type = value_type *;
-#endif
-
   // element access / capacity / iterators: reuse the empty versions from the base
   using base::operator[];
   using base::at;
@@ -805,21 +787,17 @@ public:
   constexpr reference push_back(value_type &&) { inplace_storage_detail::throw_bad_alloc(); }
 
   template <class... Args>
-  [[nodiscard]] constexpr try_result_type try_emplace_back(Args &&...) noexcept
+  [[nodiscard]] constexpr stdex::optional<value_type &> try_emplace_back(Args &&...) noexcept
   {
-#if defined(__cpp_lib_optional) && __cpp_lib_optional >= 202406L
-    return std::nullopt;
-#else
-    return nullptr;
-#endif
+    return stdex::nullopt;
   }
 
-  [[nodiscard]] constexpr try_result_type try_push_back(const_reference) noexcept
+  [[nodiscard]] constexpr stdex::optional<value_type &> try_push_back(const_reference) noexcept
   {
     return try_emplace_back();
   }
 
-  [[nodiscard]] constexpr try_result_type try_push_back(value_type &&) noexcept
+  [[nodiscard]] constexpr stdex::optional<value_type &> try_push_back(value_type &&) noexcept
   {
     return try_emplace_back();
   }

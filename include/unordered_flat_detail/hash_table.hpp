@@ -27,7 +27,7 @@
                        // std::is_convertible_v,
                        // std::is_trivially_copyable_v,
                        // std::is_standard_layout_v
-#include <version>     // __cpp_lib_define_static, __cpp_lib_optional
+#include <version>     // __cpp_lib_define_static
 
 #if defined(__cpp_lib_define_static)
 #  include <meta> // std::define_static_array
@@ -35,10 +35,7 @@
 #  include <vector>
 #endif
 
-#if defined(__cpp_lib_optional) && __cpp_lib_optional >= 202506L
-#  include <optional>
-#endif
-
+#include "../optional.hpp"
 #include "inline_storage.hpp"
 #include "try_key_extraction.hpp"
 
@@ -516,7 +513,7 @@ private:
 
     constexpr ~swap_stack_elements_guard() noexcept
     {
-      if (dismissed_) return;
+      if (dismissed_) [[likely]] return;
 
       // Only one-sided slots have newly constructed destination objects; the
       // source objects have not been destroyed yet. Walk the original group
@@ -619,7 +616,7 @@ private:
 
     constexpr ~swap_heap_to_stack_guard() noexcept
     {
-      if (dismissed_) return;
+      if (dismissed_) [[likely]] return;
 
       // `this_` is stack-resident here. Groups were copied from `other` before
       // construction, so the first size_ occupied slots are exactly the live
@@ -1406,24 +1403,22 @@ public:
       return it->second;
     }
 
-#if defined(__cpp_lib_optional) && __cpp_lib_optional >= 202506L
     template <class Tr = Traits> requires requires { typename Tr::mapped_type; }
-    [[nodiscard]] constexpr std::optional<typename Tr::mapped_type const &> lookup(key_type const &key) const
+    [[nodiscard]] constexpr stdex::optional<typename Tr::mapped_type const &> lookup(key_type const &key) const
     {
       const_iterator const it = find_impl_(key);
-      if (it == end()) [[unlikely]] return std::nullopt;
+      if (it == end()) [[unlikely]] return stdex::nullopt;
       return it->second;
     }
 
     template <class K, class Tr = Traits>
     requires heterogeneous_key<K const &, hasher, key_equal, iterator, const_iterator> && requires { typename Tr::mapped_type; }
-    [[nodiscard]] constexpr std::optional<typename Tr::mapped_type const &> lookup(K const &key) const
+    [[nodiscard]] constexpr stdex::optional<typename Tr::mapped_type const &> lookup(K const &key) const
     {
       const_iterator const it = find_impl_(key);
-      if (it == end()) [[unlikely]] return std::nullopt;
+      if (it == end()) [[unlikely]] return stdex::nullopt;
       return it->second;
     }
-#endif
 
   private:
     friend class hash_table;

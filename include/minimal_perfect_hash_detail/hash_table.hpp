@@ -30,18 +30,15 @@
 #include <tuple>            // std::tuple_element_t
 #include <type_traits>      // std::remove_cvref_t, std::conditional_t, std::derived_from
 #include <utility>          // std::move, std::exchange, std::pair
-#include <version>          // __cpp_lib_containers_ranges, __cpp_lib_define_static, __cpp_lib_optional
+#include <version>          // __cpp_lib_containers_ranges, __cpp_lib_define_static
 
 #if defined(__cpp_lib_define_static)
 #  include <meta> // std::define_static_array
 #endif
 
-#if defined(__cpp_lib_optional) && __cpp_lib_optional >= 202506L
-#  include <optional>
-#endif
-
 #include "../inplace_vector.hpp"
 #include "../ptrhash.hpp"
+#include "../optional.hpp"
 #include "../uninitialized_algorithms.hpp"
 #include "../uninitialized_buffer.hpp"
 #include "mphmap_traits.hpp"
@@ -707,27 +704,25 @@ public:
       return at_unchecked_impl_(key);
     }
 
-#if defined(__cpp_lib_optional) && __cpp_lib_optional >= 202506L
     // lookup (map only; a set's mapped_type is its key, and the minimal_perfect_hash_set exposes no lookup)
     template <class Tr = Traits>
     requires (!std::is_same_v<Tr, mphset_traits<key_type>>)
-    [[nodiscard]] constexpr std::optional<typename Tr::mapped_type const &> lookup(key_type const &key) const
+    [[nodiscard]] constexpr stdex::optional<typename Tr::mapped_type const &> lookup(key_type const &key) const
     {
       const_iterator const it = find_impl_(key);
-      if (it == end()) [[unlikely]] return std::nullopt;
+      if (it == end()) [[unlikely]] return stdex::nullopt;
       return Traits::mapped_of(*it);
     }
 
     template <class K, class Tr = Traits>
     requires heterogeneous_key<key_type, hasher, key_equal, iterator, const_iterator, K> &&
              (!std::is_same_v<Tr, mphset_traits<key_type>>)
-    [[nodiscard]] constexpr std::optional<typename Tr::mapped_type const &> lookup(K const &key) const
+    [[nodiscard]] constexpr stdex::optional<typename Tr::mapped_type const &> lookup(K const &key) const
     {
       const_iterator const it = find_impl_(key);
-      if (it == end()) [[unlikely]] return std::nullopt;
+      if (it == end()) [[unlikely]] return stdex::nullopt;
       return Traits::mapped_of(*it);
     }
-#endif
 
   private:
     friend class hash_table;

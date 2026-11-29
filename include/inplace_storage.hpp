@@ -70,7 +70,7 @@ struct synth_three_way_fn
 
 inline constexpr synth_three_way_fn synth_three_way {};
 
-[[noreturn]] static constexpr void throw_out_of_range()
+[[noreturn]] inline void throw_out_of_range()
 {
 #if defined(_CPPUNWIND) || defined(__EXCEPTIONS)
   throw std::out_of_range("index out of range");
@@ -79,7 +79,7 @@ inline constexpr synth_three_way_fn synth_three_way {};
 #endif
 }
 
-[[noreturn]] constexpr void throw_bad_alloc()
+[[noreturn]] inline void throw_bad_alloc()
 {
 #if defined(_CPPUNWIND) || defined(__EXCEPTIONS)
   throw std::bad_alloc();
@@ -88,7 +88,7 @@ inline constexpr synth_three_way_fn synth_three_way {};
 #endif
 }
 
-[[noreturn]] constexpr void throw_length_error(char const *what)
+[[noreturn]] inline void throw_length_error(char const *what)
 {
 #if defined(_CPPUNWIND) || defined(__EXCEPTIONS)
   throw std::length_error(what);

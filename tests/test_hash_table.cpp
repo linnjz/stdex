@@ -42,9 +42,7 @@
 #  endif
 #endif
 
-#if defined(__cpp_lib_optional) && __cpp_lib_optional >= 202506L
-#  include <optional>
-#endif
+#include "optional.hpp"
 
 #include "hash.hpp"
 #include "hash_table.hpp"
@@ -1147,7 +1145,6 @@ void test_heterogeneous_lookup()
 // ==================================================================
 // 10b. P3091-style lookup
 // ==================================================================
-#if defined(__cpp_lib_optional) && __cpp_lib_optional >= 202506L
 void test_lookup()
 {
   SECTION("lookup");
@@ -1168,13 +1165,13 @@ void test_lookup()
 
   auto const &const_map = map;
   auto const_hit        = const_map.lookup(std::string_view { "beta" });
-  static_assert(std::is_same_v<decltype(const_hit), std::optional<const int &>>);
+  static_assert(std::is_same_v<decltype(const_hit), stdex::optional<const int &>>);
   CHECK(const_hit.has_value());
   CHECK_EQ(*const_hit, 2);
 
   struct non_default_mapped
   {
-    explicit non_default_mapped(int value) : value(value) {}
+    explicit non_default_mapped(int v) : value(v) {}
     int value;
   };
   stdex::unordered_flat_map<int, non_default_mapped> non_default_map;
@@ -1183,7 +1180,6 @@ void test_lookup()
   CHECK(non_default_hit.has_value());
   CHECK_EQ(non_default_hit->value, 7);
 }
-#endif
 
 // ==================================================================
 // 11. Load factor / capacity / stats API
@@ -3575,9 +3571,7 @@ int main()
   test_stack_heap_iteration();
   test_insert_variants();
   test_heterogeneous_lookup();
-#if defined(__cpp_lib_optional) && __cpp_lib_optional >= 202506L
   test_lookup();
-#endif
   test_introspection();
   test_extract();
   test_insert_node();

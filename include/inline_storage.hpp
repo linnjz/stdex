@@ -207,7 +207,7 @@ protected:
 
     constexpr ~destruction_guard() noexcept
     {
-      if (dismissed_) return;
+      if (dismissed_) [[likely]] return;
       if (use_allocator_) {
         if constexpr (std::disjunction_v<std::negation<std::is_trivially_destructible<value_type>>,
                                          std::bool_constant<has_custom_destroy<allocator_type, value_type *>>>) {

@@ -20,15 +20,12 @@
 #include <iterator>   // std::input_iterator
 #include <memory>     // std::allocator
 #include <utility>    // std::pair
-#include <version>    // __cpp_lib_containers_ranges, __cpp_lib_optional
-
-#if defined(__cpp_lib_optional) && __cpp_lib_optional >= 202506L
-#include <optional>
-#endif
+#include <version>    // __cpp_lib_containers_ranges
 
 #include "hash.hpp"
 #include "minimal_perfect_hash_detail/mphmap_traits.hpp"
 #include "minimal_perfect_hash_detail/hash_table.hpp"
+#include "optional.hpp"
 
 namespace stdex
 {
@@ -78,24 +75,22 @@ public:
 
   constexpr minimal_perfect_hash_map() = default;
 
-#if defined(__cpp_lib_optional) && __cpp_lib_optional >= 202506L
   // ---------- lookup ----------
-  [[nodiscard]] constexpr std::optional<const mapped_type &> lookup(key_type const &key) const
+  [[nodiscard]] constexpr stdex::optional<mapped_type const &> lookup(key_type const &key) const
   {
     auto const it = this->find(key);
-    if (it == this->end()) return std::nullopt;
+    if (it == this->end()) return stdex::nullopt;
     return it->second;
   }
 
   template <class K>
   requires minimal_perfect_hash_detail::heterogeneous_key<key_type, hasher, key_equal, iterator, const_iterator, K>
-  [[nodiscard]] constexpr std::optional<const mapped_type &> lookup(K const &key) const
+  [[nodiscard]] constexpr stdex::optional<mapped_type const &> lookup(K const &key) const
   {
     auto const it = this->find(key);
-    if (it == this->end()) return std::nullopt;
+    if (it == this->end()) return stdex::nullopt;
     return it->second;
   }
-#endif
 };
 
 // ---------- CTAD iterator-range ----------

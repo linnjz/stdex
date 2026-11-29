@@ -28,7 +28,7 @@
 #include <utility>       // std::index_sequence, std::make_index_sequence, std::move, std::forward
 #include <version>
 
-namespace std
+namespace stdex
 {
 
 namespace basic_fixed_string_detail
@@ -225,7 +225,7 @@ public:
   constexpr const_reference at(size_type pos) const
   {
     if (pos >= N) {
-      throw out_of_range("basic_fixed_string::at: index out of range");
+      throw std::out_of_range("basic_fixed_string::at: index out of range");
     }
     return data_[pos];
   }
@@ -249,7 +249,7 @@ public:
 
   constexpr const_pointer data() const noexcept { return data_; }
 
-  constexpr std::basic_string_view<charT> view() const noexcept { return basic_string_view<charT>(data_, N); }
+  constexpr std::basic_string_view<charT> view() const noexcept { return std::basic_string_view<charT>(data_, N); }
 
   constexpr operator std::basic_string_view<charT>() const noexcept { return view(); }
 
@@ -314,7 +314,7 @@ public:
   friend consteval bool operator== (basic_fixed_string const &lhs, charT const (&rhs)[N2])
   {
     basic_fixed_string_detail::fixed_string_require_nt(rhs, "basic_fixed_string: array argument must be null-terminated");
-    return lhs.view() == basic_string_view<charT>(rhs, rhs + N2 - 1);
+    return lhs.view() == std::basic_string_view<charT>(rhs, rhs + N2 - 1);
   }
 
   template <std::size_t N2>
@@ -327,7 +327,7 @@ public:
   friend consteval auto operator<=> (basic_fixed_string const &lhs, charT const (&rhs)[N2])
   {
     basic_fixed_string_detail::fixed_string_require_nt(rhs, "basic_fixed_string: array argument must be null-terminated");
-    return lhs.view() <=> basic_string_view<charT>(rhs, rhs + N2 - 1);
+    return lhs.view() <=> std::basic_string_view<charT>(rhs, rhs + N2 - 1);
   }
 
   // inserters and extractors
@@ -422,40 +422,39 @@ constexpr auto operator""_fu32s () noexcept
 
 } // namespace literals
 
-} // namespace std
+} // namespace stdex
 
 namespace std
 {
-
 // hash support
 template <std::size_t N>
-struct hash<std::fixed_string<N>> : hash<string_view>
+struct hash<stdex::fixed_string<N>> : hash<string_view>
 {
 };
 
 template <std::size_t N>
-struct hash<std::fixed_u8string<N>> : hash<u8string_view>
+struct hash<stdex::fixed_u8string<N>> : hash<u8string_view>
 {
 };
 
 template <std::size_t N>
-struct hash<std::fixed_u16string<N>> : hash<u16string_view>
+struct hash<stdex::fixed_u16string<N>> : hash<u16string_view>
 {
 };
 
 template <std::size_t N>
-struct hash<std::fixed_u32string<N>> : hash<u32string_view>
+struct hash<stdex::fixed_u32string<N>> : hash<u32string_view>
 {
 };
 
 template <std::size_t N>
-struct hash<std::fixed_wstring<N>> : hash<wstring_view>
+struct hash<stdex::fixed_wstring<N>> : hash<wstring_view>
 {
 };
 
 // formatting support (debug-enabled string type specialization)
 template <class charT, std::size_t N>
-struct formatter<std::basic_fixed_string<charT, N>, charT> : formatter<basic_string_view<charT>, charT>
+struct formatter<stdex::basic_fixed_string<charT, N>, charT> : formatter<basic_string_view<charT>, charT>
 {
 };
 } // namespace std
