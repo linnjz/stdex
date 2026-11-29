@@ -74,6 +74,7 @@ stdex_add_test(test_int128 test_int128.cpp)
 stdex_add_test(test_fancy_pointer_iterator test_fancy_pointer_iterator.cpp)
 
 stdex_add_test(test_union_storage test_union_storage.cpp)
+stdex_add_test(test_variant test_variant.cpp)
 stdex_add_test(test_optional test_optional.cpp)
 stdex_add_test(test_expected test_expected.cpp)
 
