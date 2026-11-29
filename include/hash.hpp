@@ -32,6 +32,17 @@
 #include "bit.hpp" // stdex::unsigned_equivalent_t, stdex::to_unsigned
 #include "int128.hpp"     // stdex::umul128, stdex::umul128_xor_fold
 
+#if defined(__clang__)
+#  pragma clang diagnostic push
+#  pragma clang diagnostic ignored "-Wattributes"
+#elif defined(__GNUC__)
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Wattributes"
+#elif defined(_MSC_VER)
+#  pragma warning(push)
+#  pragma warning(disable : 5030)
+#endif
+
 namespace stdex
 {
 // The hash functor deliberately does not perform avalanche multiplication.
@@ -110,10 +121,12 @@ inline constexpr auto kDefaultSecret = std::to_array<std::uint64_t>({
 
 static_assert(kDefaultSecret.size() == 8);
 
+/// A scalar is hashable only when it is cv-unqualified: std::hash is disabled for
+/// cv-qualified types, and hashing a reference is meaningless, so reject both
+/// rather than silently stripping the qualifier.
 template <typename T>
-concept scalar_hashable = std::integral<std::remove_cvref_t<T>> ||
-                          std::is_enum_v<std::remove_cvref_t<T>> ||
-                          std::floating_point<std::remove_cvref_t<T>>;
+concept scalar_hashable = (std::integral<T> || std::is_enum_v<T> || std::floating_point<T>) &&
+                          !std::is_const_v<T> && !std::is_volatile_v<T> && !std::is_reference_v<T>;
 
 /// -0.0 == +0.0 but bit_cast differs; NaN != NaN so no normalization needed.
 template <typename T>
@@ -176,8 +189,47 @@ concept contiguous_object_range = std::ranges::contiguous_range<Range> &&
                                   std::is_trivially_copyable_v<std::ranges::range_value_t<Range>> &&
                                   (!byte_sized_scalar<std::ranges::range_value_t<Range>>);
 
+/// Inputs up to 16 bytes. Mode-independent, and split out because the long-input
+/// body below is too large for MSVC to inline: forcing the whole body inline
+/// costs more (register pressure and code size) than the call it removes, while
+/// this small path inlines cleanly and carries the common short-key case.
+template <byte_sized_scalar Byte>
+[[nodiscard]]
+#if !defined(DEBUG) && !defined(_DEBUG)
+[[msvc::forceinline, gnu::always_inline]]
+#endif
+constexpr std::uint64_t hash_short(std::span<Byte const> const input, std::uint64_t seed, std::array<std::uint64_t, 8> const &secret) noexcept
+{
+  std::size_t const length = input.size();
+  seed ^= umul128_xor_fold(seed ^ secret[2], secret[1]);
+  std::uint64_t a {};
+  std::uint64_t b {};
+
+  if (length >= 4) {
+    seed ^= length;
+    if (length >= 8) {
+      a = read64_le_unchecked(input, 0);
+      b = read64_le_unchecked(input, length - 8);
+    } else {
+      a = read32_le_unchecked(input, 0);
+      b = read32_le_unchecked(input, length - 4);
+    }
+  } else if (length > 0) {
+    a = (static_cast<std::uint64_t>(byte_value(input[0])) << 45U) | byte_value(input[length - 1]);
+    b = byte_value(input[length >> 1U]);
+  }
+
+  a ^= secret[1];
+  b ^= seed;
+  uint128_t const product { umul128(a, b) };
+  return umul128_xor_fold(product.lo() ^ secret[7], product.hi() ^ secret[1] ^ length);
+}
+
+/// Long path (17 bytes or more). Kept as a separate function so the small
+/// dispatcher below can inline without dragging this body along.
+/// \pre input.size() > 16
 template <byte_sized_scalar Byte, hash_mode Mode>
-[[nodiscard]] constexpr std::uint64_t hash_bytes_impl(Mode, std::span<Byte const> const input, std::uint64_t seed, std::array<std::uint64_t, 8> const &secret) noexcept
+[[nodiscard]] constexpr std::uint64_t hash_bytes_long(Mode, std::span<Byte const> const input, std::uint64_t seed, std::array<std::uint64_t, 8> const &secret) noexcept
 {
   std::size_t const length = input.size();
   seed ^= umul128_xor_fold(seed ^ secret[2], secret[1]);
@@ -186,60 +238,44 @@ template <byte_sized_scalar Byte, hash_mode Mode>
   std::size_t remaining = length;
   std::size_t offset {};
 
-  if (length <= 16) [[likely]] {
-    if (length >= 4) {
-      seed ^= length;
-      if (length >= 8) {
-        a = read64_le_unchecked(input, 0);
-        b = read64_le_unchecked(input, length - 8);
-      } else {
-        a = read32_le_unchecked(input, 0);
-        b = read32_le_unchecked(input, length - 4);
-      }
-    } else if (length > 0) {
-      a = (static_cast<std::uint64_t>(byte_value(input[0])) << 45U) | byte_value(input[length - 1]);
-      b = byte_value(input[length >> 1U]);
-    }
-  } else {
-    using traits = hash_detail::mode_traits<std::remove_cvref_t<Mode>>;
+  using traits = hash_detail::mode_traits<std::remove_cvref_t<Mode>>;
 
-    if (remaining > traits::stripe) [[unlikely]] {
-      std::array<std::uint64_t, 7> lane { seed, seed, seed, seed, seed, seed, seed };
-      do {
-        for (std::size_t index = 0; index < traits::lane_count; ++index) {
-          size_t const pos { offset + index * 16U };
-          lane[index] = umul128_xor_fold(
-              read64_le_unchecked(input, pos) ^ secret[index],
-              read64_le_unchecked(input, pos + 8U) ^ lane[index]);
-        }
-        offset += traits::stripe;
-        remaining -= traits::stripe;
-      } while (remaining > traits::stripe);
-      seed = lane[0];
-      if constexpr (traits::is_standard) {
-        seed ^= lane[1] ^ lane[2] ^ lane[3] ^ lane[4] ^ lane[5] ^ lane[6];
-      } else if constexpr (traits::is_micro) {
-        seed ^= lane[1] ^ lane[2] ^ lane[3] ^ lane[4];
-      } else {
-        seed ^= lane[1] ^ lane[2];
+  if (remaining > traits::stripe) [[unlikely]] {
+    std::array<std::uint64_t, 7> lane { seed, seed, seed, seed, seed, seed, seed };
+    do {
+      for (std::size_t index = 0; index < traits::lane_count; ++index) {
+        size_t const pos { offset + index * 16U };
+        lane[index] = umul128_xor_fold(
+            read64_le_unchecked(input, pos) ^ secret[index],
+            read64_le_unchecked(input, pos + 8U) ^ lane[index]);
       }
+      offset += traits::stripe;
+      remaining -= traits::stripe;
+    } while (remaining > traits::stripe);
+    seed = lane[0];
+    if constexpr (traits::is_standard) {
+      seed ^= lane[1] ^ lane[2] ^ lane[3] ^ lane[4] ^ lane[5] ^ lane[6];
+    } else if constexpr (traits::is_micro) {
+      seed ^= lane[1] ^ lane[2] ^ lane[3] ^ lane[4];
+    } else {
+      seed ^= lane[1] ^ lane[2];
     }
+  }
 
-    if (remaining > 16) {
-      seed = umul128_xor_fold(read64_le_unchecked(input, offset) ^ secret[2], read64_le_unchecked(input, offset + 8) ^ seed);
-      if (remaining > 32) {
-        seed = umul128_xor_fold(read64_le_unchecked(input, offset + 16) ^ secret[2], read64_le_unchecked(input, offset + 24) ^ seed);
-        if constexpr (!traits::is_nano) {
-          if (remaining > 48) {
-            seed = umul128_xor_fold(read64_le_unchecked(input, offset + 32) ^ secret[1], read64_le_unchecked(input, offset + 40) ^ seed);
-            if (remaining > 64) {
-              seed = umul128_xor_fold(read64_le_unchecked(input, offset + 48) ^ secret[1], read64_le_unchecked(input, offset + 56) ^ seed);
-              if constexpr (traits::is_standard) {
-                if (remaining > 80) {
-                  seed = umul128_xor_fold(read64_le_unchecked(input, offset + 64) ^ secret[2], read64_le_unchecked(input, offset + 72) ^ seed);
-                  if (remaining > 96) {
-                    seed = umul128_xor_fold(read64_le_unchecked(input, offset + 80) ^ secret[1], read64_le_unchecked(input, offset + 88) ^ seed);
-                  }
+  if (remaining > 16) {
+    seed = umul128_xor_fold(read64_le_unchecked(input, offset) ^ secret[2], read64_le_unchecked(input, offset + 8) ^ seed);
+    if (remaining > 32) {
+      seed = umul128_xor_fold(read64_le_unchecked(input, offset + 16) ^ secret[2], read64_le_unchecked(input, offset + 24) ^ seed);
+      if constexpr (!traits::is_nano) {
+        if (remaining > 48) {
+          seed = umul128_xor_fold(read64_le_unchecked(input, offset + 32) ^ secret[1], read64_le_unchecked(input, offset + 40) ^ seed);
+          if (remaining > 64) {
+            seed = umul128_xor_fold(read64_le_unchecked(input, offset + 48) ^ secret[1], read64_le_unchecked(input, offset + 56) ^ seed);
+            if constexpr (traits::is_standard) {
+              if (remaining > 80) {
+                seed = umul128_xor_fold(read64_le_unchecked(input, offset + 64) ^ secret[2], read64_le_unchecked(input, offset + 72) ^ seed);
+                if (remaining > 96) {
+                  seed = umul128_xor_fold(read64_le_unchecked(input, offset + 80) ^ secret[1], read64_le_unchecked(input, offset + 88) ^ seed);
                 }
               }
             }
@@ -247,16 +283,29 @@ template <byte_sized_scalar Byte, hash_mode Mode>
         }
       }
     }
-    a = read64_le_unchecked(input, offset + remaining - 16) ^ remaining;
-    b = read64_le_unchecked(input, offset + remaining - 8);
   }
+  a = read64_le_unchecked(input, offset + remaining - 16) ^ remaining;
+  b = read64_le_unchecked(input, offset + remaining - 8);
 
   a ^= secret[1];
   b ^= seed;
   uint128_t const product { umul128(a, b) };
-  a = product.lo();
-  b = product.hi();
-  return umul128_xor_fold(a ^ secret[7], b ^ secret[1] ^ remaining);
+  return umul128_xor_fold(product.lo() ^ secret[7], product.hi() ^ secret[1] ^ remaining);
+}
+
+/// Small dispatcher, forced inline: short keys stay call-free, long keys take one
+/// out-of-line call into hash_bytes_long.
+template <byte_sized_scalar Byte, hash_mode Mode>
+[[nodiscard]]
+#if !defined(DEBUG) && !defined(_DEBUG)
+[[msvc::forceinline, gnu::always_inline]]
+#endif
+constexpr std::uint64_t hash_bytes_impl(Mode mode, std::span<Byte const> const input, std::uint64_t seed, std::array<std::uint64_t, 8> const &secret) noexcept
+{
+  if (input.size() <= 16) [[likely]] {
+    return hash_short(input, seed, secret);
+  }
+  return hash_bytes_long(mode, input, seed, secret);
 }
 } // namespace hash_detail
 
@@ -611,4 +660,20 @@ struct seeded_hash<std::unique_ptr<T, Deleter>>
 
   friend constexpr bool operator== (seeded_hash const &, seeded_hash const &) noexcept = default;
 };
+
+/// True iff stdex::hash<T> is default constructible and invocable with a T, i.e.
+/// a usable hash exists for the cv-unqualified T. Probing through `hash<T>{}(value)`
+/// keeps the check SFINAE-safe when hash<T> is only declared (unhashable T).
+template <class T>
+concept hash_invocable = requires (T const &value) {
+  { ::stdex::hash<T> {}(value) } -> std::convertible_to<std::size_t>;
+};
 } // namespace stdex
+
+#if defined(__clang__)
+#  pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#  pragma GCC diagnostic pop
+#elif defined(_MSC_VER)
+#  pragma warning(pop)
+#endif
