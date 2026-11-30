@@ -878,3 +878,14 @@ constexpr typename inplace_vector<T, N>::size_type erase_if(inplace_vector<T, N>
   return count;
 }
 } // namespace stdex
+
+#if defined(__cpp_lib_format) && __cpp_lib_format >= 202110L && defined(__cpp_lib_format_ranges) && __cpp_lib_format_ranges >= 202207L
+#  include <format>
+
+namespace std
+{
+template <class T, std::size_t N>
+inline constexpr range_format format_kind<stdex::inplace_vector<T, N>> = range_format::sequence;
+} // namespace std
+
+#endif
