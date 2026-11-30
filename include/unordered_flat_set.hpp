@@ -498,3 +498,14 @@ using unordered_flat_set = stdex::unordered_flat_set<
     std::pmr::polymorphic_allocator<KeyType>>;
 
 } // namespace stdex::pmr
+
+#if defined(__cpp_lib_format) && __cpp_lib_format >= 202110L && defined(__cpp_lib_format_ranges) && __cpp_lib_format_ranges >= 202207L
+#  include <format>
+
+namespace std
+{
+template <class KeyType, std::size_t N, class Hasher, class KeyEqual, class Allocator>
+inline constexpr range_format format_kind<stdex::unordered_flat_set<KeyType, N, Hasher, KeyEqual, Allocator>> = range_format::set;
+} // namespace std
+
+#endif

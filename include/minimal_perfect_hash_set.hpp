@@ -154,3 +154,14 @@ minimal_perfect_hash_set<std::ranges::range_value_t<Rng>, Hash,
                          stdex::ptr_hash_heap_options<Alloc>::profile_default()>;
 #endif // __cpp_lib_containers_ranges
 } // namespace stdex
+
+#if defined(__cpp_lib_format) && __cpp_lib_format >= 202110L && defined(__cpp_lib_format_ranges) && __cpp_lib_format_ranges >= 202207L
+#  include <format>
+
+namespace std
+{
+template <class KeyType, class Hasher, class KeyEqual, auto Options>
+inline constexpr range_format format_kind<stdex::minimal_perfect_hash_set<KeyType, Hasher, KeyEqual, Options>> = range_format::set;
+} // namespace std
+
+#endif

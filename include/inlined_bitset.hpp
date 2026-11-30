@@ -98,6 +98,13 @@ namespace bitset_detail
 template <class Block, bool Const>
 class block_iterator;
 
+/// std::char_traits has no primary definition: constrain the string
+/// constructors explicitly.  Without this, overload resolution for a
+/// bool-iterator range also considers the CharT const* constructor with
+/// CharT = bool and instantiates std::basic_string<bool>.
+template <class CharT>
+concept character_type = std::same_as<CharT, char> || std::same_as<CharT, wchar_t> || std::same_as<CharT, char8_t> || std::same_as<CharT, char16_t> || std::same_as<CharT, char32_t>;
+
 /// Non-owning bit proxy: only the mutable iterator materialises one; const
 /// iteration yields plain bool (bits are not addressable).
 template <class Block>
@@ -1418,13 +1425,14 @@ public:
   }
 
   template <class CharT, class Traits = std::char_traits<CharT>>
+  requires bitset_detail::character_type<CharT>
   constexpr explicit inlined_bitset(
       CharT const *str,
-      typename std::basic_string<CharT>::size_type pos = 0,
-      typename std::basic_string<CharT>::size_type n   = std::basic_string<CharT>::npos,
-      CharT zero                                       = CharT('0'),
-      CharT one                                        = CharT('1'),
-      allocator_type const &alloc                      = allocator_type {})
+      typename std::basic_string_view<CharT, Traits>::size_type pos = 0,
+      typename std::basic_string_view<CharT, Traits>::size_type n   = std::basic_string_view<CharT, Traits>::npos,
+      CharT zero                                                    = CharT('0'),
+      CharT one                                                     = CharT('1'),
+      allocator_type const &alloc                                   = allocator_type {})
       : inlined_bitset { std::basic_string_view<CharT, Traits> { str, Traits::length(str) }, pos, n, zero, one, alloc }
   {
   }
@@ -2752,3 +2760,39 @@ std::basic_istream<CharT, Traits> &operator>> (std::basic_istream<CharT, Traits>
 }
 
 } // namespace stdex
+
+
+#if defined(__cpp_lib_format) && __cpp_lib_format >= 202110L && defined(__cpp_lib_format_ranges) && __cpp_lib_format_ranges >= 202207L
+#  include <format>
+
+namespace std
+{
+template <class Block, std::size_t N, class Allocator>
+inline constexpr range_format format_kind<stdex::inlined_bitset<Block, N, Allocator>> = range_format::sequence;
+
+/// The mutable iterator dereferences to a bit proxy, so the standard range
+/// formatter's formattable<range_reference_t<R>> check needs a formatter for
+/// the proxy.
+template <class Block, class CharT>
+requires std::same_as<CharT, char> || std::same_as<CharT, wchar_t>
+struct formatter<stdex::bitset_detail::bit_reference<Block>, CharT>
+{
+  template <class ParseContext>
+  constexpr typename ParseContext::iterator parse(ParseContext &context)
+  {
+    return underlying_.parse(context);
+  }
+
+  template <class FormatContext>
+  typename FormatContext::iterator format(stdex::bitset_detail::bit_reference<Block> const &value,
+                                          FormatContext &context) const
+  {
+    return underlying_.format(static_cast<bool>(value), context);
+  }
+
+private:
+  formatter<bool, CharT> underlying_;
+};
+} // namespace std
+
+#endif // defined(__cpp_lib_format) && __cpp_lib_format >= 202110L && defined(__cpp_lib_format_ranges) && __cpp_lib_format_ranges >= 202207L

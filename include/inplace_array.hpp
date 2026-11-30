@@ -395,3 +395,14 @@ struct tuple_element<I, stdex::inplace_array<T, N>>
   using type = T;
 };
 } // namespace std
+
+#if defined(__cpp_lib_format) && __cpp_lib_format >= 202110L && defined(__cpp_lib_format_ranges) && __cpp_lib_format_ranges >= 202207L
+#  include <format>
+
+namespace std
+{
+template <class T, std::size_t N>
+inline constexpr range_format format_kind<stdex::inplace_array<T, N>> = range_format::sequence;
+} // namespace std
+
+#endif

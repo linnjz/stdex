@@ -655,3 +655,14 @@ using unordered_flat_map = stdex::unordered_flat_map<
     std::pmr::polymorphic_allocator<std::pair<KeyType, MappedType>>>;
 
 } // namespace stdex::pmr
+
+#if defined(__cpp_lib_format) && __cpp_lib_format >= 202110L && defined(__cpp_lib_format_ranges) && __cpp_lib_format_ranges >= 202207L
+#  include <format>
+
+namespace std
+{
+template <class KeyType, class MappedType, std::size_t N, class Hasher, class KeyEqual, class Allocator>
+inline constexpr range_format format_kind<stdex::unordered_flat_map<KeyType, MappedType, N, Hasher, KeyEqual, Allocator>> = range_format::map;
+} // namespace std
+
+#endif

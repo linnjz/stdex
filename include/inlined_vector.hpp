@@ -453,3 +453,14 @@ private:
   }
 };
 } // namespace stdex
+
+#if defined(__cpp_lib_format) && __cpp_lib_format >= 202110L && defined(__cpp_lib_format_ranges) && __cpp_lib_format_ranges >= 202207L
+#  include <format>
+
+namespace std
+{
+template <class T, std::size_t N, class Allocator>
+inline constexpr range_format format_kind<stdex::inlined_vector<T, N, Allocator>> = range_format::sequence;
+} // namespace std
+
+#endif
