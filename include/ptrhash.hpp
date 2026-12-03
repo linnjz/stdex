@@ -24,6 +24,7 @@
 #include <cstddef>          // std::size_t, std::ptrdiff_t
 #include <cstdint>          // std::uint8_t, std::uint32_t, std::uint64_t
 #include <cstdlib>          // std::abort
+#include <cstring>          // std::memcpy
 #include <initializer_list> // std::initializer_list
 #include <iterator>         // std::forward_iterator, std::sentinel_for, std::iter_value_t
 #include <limits>           // std::numeric_limits
@@ -195,31 +196,49 @@ private:
 
 [[nodiscard]] constexpr std::uint32_t load_u32(std::uint8_t const *const bytes) noexcept
 {
-  return std::bit_cast<std::uint32_t>(std::array<std::uint8_t, 4> { bytes[0], bytes[1], bytes[2], bytes[3] });
+  if (std::is_constant_evaluated()) {
+    return std::bit_cast<std::uint32_t>(std::array<std::uint8_t, 4> { bytes[0], bytes[1], bytes[2], bytes[3] });
+  }
+  std::uint32_t val;
+  std::memcpy(&val, bytes, sizeof(val));
+  return val;
 }
 
 constexpr void store_u32(std::uint8_t *const bytes, std::uint32_t const value) noexcept
 {
-  auto const raw = std::bit_cast<std::array<std::uint8_t, 4>>(value);
-  bytes[0]       = raw[0];
-  bytes[1]       = raw[1];
-  bytes[2]       = raw[2];
-  bytes[3]       = raw[3];
+  if (std::is_constant_evaluated()) {
+    auto const raw = std::bit_cast<std::array<std::uint8_t, 4>>(value);
+    bytes[0]       = raw[0];
+    bytes[1]       = raw[1];
+    bytes[2]       = raw[2];
+    bytes[3]       = raw[3];
+  } else {
+    std::memcpy(bytes, &value, sizeof(value));
+  }
 }
 
 template <class UInt>
 [[nodiscard]] constexpr UInt load_uint(std::uint8_t const *const bytes) noexcept
 {
-  std::array<std::uint8_t, sizeof(UInt)> raw {};
-  for (std::size_t i = 0; i < sizeof(UInt); ++i) raw[i] = bytes[i];
-  return std::bit_cast<UInt>(raw);
+  if (std::is_constant_evaluated()) {
+    std::array<std::uint8_t, sizeof(UInt)> raw;
+    for (std::size_t i = 0; i < sizeof(UInt); ++i) raw[i] = bytes[i];
+    return std::bit_cast<UInt>(raw);
+  }
+  UInt val;
+  std::memcpy(&val, bytes, sizeof(val));
+  return val;
 }
 
 template <class UInt>
 constexpr void store_uint(std::uint8_t *const bytes, UInt const value) noexcept
 {
-  auto const raw = std::bit_cast<std::array<std::uint8_t, sizeof(UInt)>>(value);
-  for (std::size_t i = 0; i < sizeof(UInt); ++i) bytes[i] = raw[i];
+  if (std::is_constant_evaluated()) {
+    auto const raw = std::bit_cast<std::array<std::uint8_t, sizeof(UInt)>>(value);
+    for (std::size_t i = 0; i < sizeof(UInt); ++i) bytes[i] = raw[i];
+  } else {
+    std::memcpy(bytes, &value, sizeof(value));
+  }
 }
 
 /// Non-owning description of a built index blob: `[pilots | remap(u32) | fingerprint(uN)]`.
