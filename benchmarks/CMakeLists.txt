@@ -81,14 +81,14 @@ function(stdex_add_bench target source)
     endif()
 endfunction()
 
-# bench_stable_radix_sort.cpp provides its own BENCHMARK_MAIN().
-stdex_add_bench(bench_stable_radix_sort bench_stable_radix_sort.cpp
+# bench_radix_sort.cpp provides its own BENCHMARK_MAIN().
+stdex_add_bench(bench_radix_sort bench_radix_sort.cpp
     OWN_MAIN
 )
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT COMPILER_MSVC_LIKE)
     # Clang modules can bake _PSTL_PAR_BACKEND_TBB from a sibling target that
     # sees Boost's bundled TBB headers, while this target links no TBB.
-    target_compile_definitions(bench_stable_radix_sort PRIVATE _GLIBCXX_USE_TBB_PAR_BACKEND=0)
+    target_compile_definitions(bench_radix_sort PRIVATE _GLIBCXX_USE_TBB_PAR_BACKEND=0)
 endif()
 
 if(TARGET Boost::unordered AND TARGET absl::flat_hash_map)

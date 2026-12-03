@@ -25,6 +25,7 @@
                        // std::unsigned_integral、std::signed_integral、std::floating_point
 #include <cstdint>     // std::uint32_t、std::uint64_t
 #include <cstring>     // std::memset
+#include <execution>   // std::execution::seq、std::execution::par
 #include <functional>  // std::greater_equal、std::less_equal
 #include <iterator>    // std::reverse_iterator、std::random_access_iterator、
                        // std::bidirectional_iterator、std::indirect_strict_weak_order、
@@ -33,6 +34,7 @@
 #include <memory>      // std::allocator、std::allocator_traits、std::destroy_at、std::to_address
 #include <new>         // std::bad_alloc、std::hardware_constructive_interference_size
 #include <span>        // std::span
+#include <tuple>       // std::tuple、std::tuple_element_t
 #include <type_traits> // std::conditional_t、std::false_type、std::true_type、
                        // std::is_trivially_default_constructible_v、
                        // std::is_trivially_destructible_v、std::is_object_v、
@@ -163,6 +165,31 @@ enum class radix_sort_strategy
 };
 
 /**
+ * @brief Stability choice for radix sort.
+ *
+ * @details
+ * Controls whether the radix sort implementation preserves the relative order
+ * of elements with equal keys.
+ *
+ * - `stable`: stable sorting. Requires a full-range element buffer to hold
+ *   temporarily relocated elements during scattering; this buffer size scales
+ *   with the number of elements being sorted. Supported by both LSD and MSD
+ *   radix sort strategies.
+ *
+ * - `unstable`: unstable sorting, **only available for MSD radix sort**.
+ *   It does not allocate the full-range element buffer used by the stable path.
+ *   Instead, it allocates an auxiliary counter array whose size matches the
+ *   histogram storage: its memory footprint depends on `radix_bits_per_pass`
+ *   and `radix_histogram_storage_type` (examples: 1 KiB, 2 KiB, 256 KiB, 512 KiB).
+ *   Attempting to use `unstable` with LSD radix sort is invalid.
+ */
+enum class radix_sort_stability
+{
+  stable,
+  unstable
+};
+
+/**
  * @brief Execution policy for radix sort.
  *
  * @details
@@ -227,12 +254,6 @@ enum class radix_histogram_storage_type
  * @brief Controls where NaN values are placed in the sorted order
  *        when sorting floating-point types.
  *
- * @details
- * This enum is used together with `radix_nans_assumption`. When the assumption
- * is `existence`, the sort will apply the selected positioning strategy.
- * When the assumption is `non_existence`, this setting is ignored (no NaN
- * handling overhead).
- *
  * @warning Requires IEEE 754 compliance (std::numeric_limits<T>::is_iec559)
  *          to be guaranteed at compile time for predictable behavior.
  */
@@ -250,29 +271,9 @@ enum class radix_nans_pos_handling
   at_last
 };
 
-/**
- * @brief Informs the sort whether the input floating‑point array may contain
- *        NaN values.
- *
- * @details
- * The default is `non_existence`, which provides the best performance by
- * skipping all NaN‑related logic. If `existence` is chosen, the sort will
- * use the strategy specified by `radix_nans_pos_handling` to position NaN
- * values.
- *
- * @note This enum applies only to floating‑point types (float, double, etc.).
- *       For integer types, it has no effect.
- */
-enum class radix_nans_assumption
-{
-  /// NaN values may be present; the sort will use `radix_nans_pos_handling`
-  /// to determine their final position.
-  existence,
-
-  /// Assume that no NaN values occur in the input. The sort will skip
-  /// all NaN‑handling code, and `radix_nans_pos_handling` is ignored.
-  non_existence
-};
+/// Maximum element count for which insertion sort is used instead of radix
+/// sort.
+inline constexpr std::size_t kRadixSortThreshold = 64U;
 
 /**
  * @brief Complete set of compile-time options for radix sort.
@@ -280,20 +281,32 @@ enum class radix_nans_assumption
 struct radix_sort_options
 {
   radix_sort_strategy sort_strategy                   = radix_sort_strategy::lsd;
+  radix_sort_stability sort_stability                 = radix_sort_stability::stable;
   radix_execution_policy execution_policy             = radix_execution_policy::seq;
   radix_sort_order sort_order                         = radix_sort_order::ascending;
   radix_bits_per_pass bits_per_pass                   = radix_bits_per_pass::bits8;
   radix_histogram_storage_type histogram_storage_type = radix_histogram_storage_type::uint32;
   radix_nans_pos_handling nans_pos_handling           = radix_nans_pos_handling::unhandled;
-  radix_nans_assumption nans_assumption               = radix_nans_assumption::non_existence;
 
   /// MSD sub-problem size below which LSD is used
-  std::size_t msd_fallback_to_lsd_threshold   = 64U * 1024U;
+  std::size_t msd_fallback_to_lsd_threshold = sort_stability == radix_sort_stability::stable ? 64U * 1024U : kRadixSortThreshold;
   /// Stack-allocate histogram if under this
   std::size_t histogram_stack_threshold_bytes = 16U * 1024U;
 };
 
-namespace stable_radix_sort_detail
+// Default key map for arithmetic value types.
+struct radix_key_identity_fn
+{
+  template <typename T>
+  constexpr T operator() (T val) const noexcept
+  {
+    return val;
+  }
+};
+
+inline constexpr radix_key_identity_fn radix_key_identity {};
+
+namespace radix_sort_detail
 {
 template <typename T>
 struct is_reverse_iterator : std::false_type
@@ -480,21 +493,20 @@ class histogram_heap_holder
 {
   static_assert(std::is_object_v<T>, "histogram_heap_holder requires an object type");
   static_assert(!std::is_array_v<T>, "histogram_heap_holder does not support array value_type");
+  static_assert(std::is_trivially_destructible_v<T>, "T must be trivially destructible");
 
 public:
   using value_type = T;
   using pointer    = T *;
   using size_type  = std::size_t;
 
-  constexpr histogram_heap_holder(void *ptr, size_type size)
+  constexpr histogram_heap_holder(void *ptr)
       : data_(static_cast<pointer>(ptr))
-      , size_(size)
   {
   }
 
-  constexpr histogram_heap_holder(pointer ptr, size_type size)
+  constexpr histogram_heap_holder(pointer ptr)
       : data_(ptr)
-      , size_(size)
   {
   }
 
@@ -514,11 +526,6 @@ public:
   constexpr void reset() noexcept
   {
     if constexpr (IsHybridAlloc) {
-      if constexpr (!std::is_trivially_destructible_v<value_type>) {
-        for (size_type i = 0; i < size_; ++i) {
-          std::destroy_at(data_ + i);
-        }
-      }
       hybrid_free(data_); // HYBRID_ALIGNED_ALLOC_THRESHOLD
     } else {
       delete data_;
@@ -535,13 +542,11 @@ public:
 
   constexpr pointer data() noexcept { return data_; }
   constexpr pointer data() const noexcept { return data_; }
-  constexpr size_type size() const noexcept { return size_; }
   constexpr T &operator[] (size_type i) noexcept { return data_[i]; }
   constexpr T const &operator[] (size_type i) const noexcept { return data_[i]; }
 
 private:
   pointer data_ { nullptr };
-  size_type size_ { 0 };
 };
 
 // The standard integral concepts do not cover the 128-bit wrappers, so the
@@ -587,18 +592,6 @@ struct radix_real_sort_order<std::reverse_iterator<WrappedIter>, Order>
                                               : radix_sort_order::ascending;
 };
 
-// Default key map for arithmetic value types.
-struct radix_key_map_fn
-{
-  template <typename T>
-  constexpr T operator() (T val) const noexcept
-  {
-    return val;
-  }
-};
-
-inline constexpr radix_key_map_fn radix_key_map {};
-
 ///< Sign-bit traits
 
 // Provides bit masks and indices for the sign bit of an arithmetic type.
@@ -619,15 +612,15 @@ struct sign_bit_traits
 template <
     radix_sort_options RadixOptions,
     typename T,
-    stable_radix_sort_detail::arithmetic_key_map<T> KeyMap>
+    radix_sort_detail::arithmetic_key_map<T> KeyMap>
 struct radix_sort_traits : sign_bit_traits<std::invoke_result_t<KeyMap, T>>
 {
   // Re-export user options
   static constexpr auto sort_strategy                   = RadixOptions.sort_strategy;
+  static constexpr auto sort_stability                  = RadixOptions.sort_stability;
   static constexpr auto execution_policy                = RadixOptions.execution_policy;
   static constexpr auto sort_order                      = RadixOptions.sort_order;
   static constexpr auto nans_pos_handling               = RadixOptions.nans_pos_handling;
-  static constexpr auto nans_assumption                 = RadixOptions.nans_assumption;
   static constexpr auto histogram_stack_threshold_bytes = RadixOptions.histogram_stack_threshold_bytes;
   static constexpr auto msd_fallback_to_lsd_threshold   = RadixOptions.msd_fallback_to_lsd_threshold;
 
@@ -658,9 +651,10 @@ struct radix_sort_traits : sign_bit_traits<std::invoke_result_t<KeyMap, T>>
   // Compile-time sequence of all pass indices
   static constexpr auto pass_indices = std::make_index_sequence<num_passes> {};
 
+  // See radix_sort_stability document
   struct alignas(std::hardware_constructive_interference_size) seq_radix_histogram2d
   {
-    hist_t storage_[num_passes][num_buckets];
+    hist_t storage_[num_passes + static_cast<std::size_t>(sort_stability == radix_sort_stability::unstable)][num_buckets];
   };
 
   using aligned_hist2d_t = seq_radix_histogram2d;
@@ -814,13 +808,9 @@ constexpr auto compute_thread_chunk_range(std::size_t tid, std::size_t step, std
 
 ///< Radix sort fallback sorting mode
 
-/// Maximum element count for which insertion sort is used instead of radix
-/// sort.
-inline constexpr std::size_t kRadixSortThreshold = 64U;
-
-/// partitions boolean values into false/true groups in a single pass.
+/// Partitions boolean values into false/true groups in a single serial pass.
 template <std::random_access_iterator RandIter, bool Descending>
-constexpr void sort_bool(RandIter first, RandIter last)
+constexpr void sort_bool(std::execution::sequenced_policy, RandIter first, RandIter last)
 {
   std::size_t cnt = 0;
   for (auto curr = first; curr < last; ++curr) {
@@ -829,6 +819,47 @@ constexpr void sort_bool(RandIter first, RandIter last)
     *(first + static_cast<std::ptrdiff_t>(cnt)) = v;
     cnt += static_cast<std::size_t>(Descending ? v : !v);
   }
+}
+
+/// Parallel boolean partition: OpenMP counting plus rewrite; without OpenMP
+/// this falls back to std::partition.
+template <std::random_access_iterator RandIter, bool Descending>
+void sort_bool(std::execution::parallel_policy, RandIter first, RandIter last)
+{
+#ifdef _OPENMP
+  auto const n = static_cast<std::ptrdiff_t>(last - first);
+  if (n <= 1) return;
+
+  std::size_t cnt = 0;
+  #pragma omp parallel for reduction(+:cnt) schedule(static)
+  for (std::ptrdiff_t i = 0; i < n; ++i) {
+    bool const v = static_cast<bool>(*(first + i));
+    cnt += static_cast<std::size_t>(Descending ? v : !v);
+  }
+
+  if constexpr (std::same_as<std::iter_reference_t<RandIter>, bool &>) {
+    #pragma omp parallel for schedule(static)
+    for (std::ptrdiff_t i = 0; i < n; ++i) {
+      *(first + i) = (static_cast<std::size_t>(i) < cnt) ? Descending : !Descending;
+    }
+  } else {
+    // vector<bool> is bit-packed: concurrent proxy writes can touch the same
+    // machine word. The count above is read-only and safely parallel; the
+    // rewrite must stay serial for proxy references.
+    for (std::ptrdiff_t i = 0; i < n; ++i) {
+      *(first + i) = (static_cast<std::size_t>(i) < cnt) ? Descending : !Descending;
+    }
+  }
+#else
+  // std::partition's parallel overload writes through the iterator's
+  // reference type. It is safe for real bool references but not for
+  // std::vector<bool>'s bit-packed proxy references.
+  if constexpr (std::same_as<std::iter_reference_t<RandIter>, bool &>) {
+    std::partition(std::execution::par, first, last, [](bool x) { return x == Descending; });
+  } else {
+    std::partition(first, last, [](bool x) { return x == Descending; });
+  }
+#endif
 }
 
 /// Insertion sort over a bidirectional iterator range.
@@ -900,7 +931,6 @@ constexpr void integer_radix_sort(
 template <
     typename RadixTraits,
     std::random_access_iterator RandIter,
-    standard_allocator_for<std::iter_value_t<RandIter>> Allocator,
     unsigned_integral_projection<std::iter_value_t<RandIter>> Projection>
 struct radix_sort_impl_dispatcher;
 
@@ -908,12 +938,11 @@ struct radix_sort_impl_dispatcher;
 template <
     typename RadixTraits,
     std::random_access_iterator RandIter,
-    standard_allocator_for<std::iter_value_t<RandIter>> Allocator,
     unsigned_integral_projection<std::iter_value_t<RandIter>> Projection>
 requires (
     RadixTraits::sort_strategy == radix_sort_strategy::lsd &&
     RadixTraits::execution_policy == radix_execution_policy::seq)
-struct radix_sort_impl_dispatcher<RadixTraits, RandIter, Allocator, Projection>
+struct radix_sort_impl_dispatcher<RadixTraits, RandIter, Projection>
     : RadixTraits
 {
   // Re-export frequently used types and constants from the base trait.
@@ -1026,11 +1055,8 @@ struct radix_sort_impl_dispatcher<RadixTraits, RandIter, Allocator, Projection>
 
   /// Entry point: builds histogram, computes prefix sums, scatters all passes.
   /// Always leaves the sorted result in the original array.
-  static constexpr void sort(
-      value_t *RADIX_SORT_RESTRICT data,
-      std::size_t const n,
-      Allocator const &allocator,
-      Projection proj)
+  template <standard_allocator_for<std::iter_value_t<RandIter>> Allocator>
+  static constexpr void sort(value_t *RADIX_SORT_RESTRICT data, std::size_t const n, Projection proj, Allocator const &allocator)
   {
     auto *const original = data;
 
@@ -1063,9 +1089,7 @@ struct radix_sort_impl_dispatcher<RadixTraits, RandIter, Allocator, Projection>
       aligned_hist2d_t hist2d {}; // init
       run_sort(hist2d.storage_);
     } else {
-      histogram_heap_holder<aligned_hist2d_t, false> hist2d {
-        new aligned_hist2d_t(), num_passes
-      };
+      histogram_heap_holder<aligned_hist2d_t, false> hist2d(new aligned_hist2d_t());
       run_sort(hist2d.data()->storage_);
     }
   }
@@ -1075,13 +1099,11 @@ struct radix_sort_impl_dispatcher<RadixTraits, RandIter, Allocator, Projection>
 template <
     typename RadixTraits,
     std::random_access_iterator RandIter,
-    standard_allocator_for<std::iter_value_t<RandIter>> Allocator,
     unsigned_integral_projection<std::iter_value_t<RandIter>> Projection>
 requires (
     RadixTraits::sort_strategy == radix_sort_strategy::msd &&
-    RadixTraits::execution_policy == radix_execution_policy::seq &&
-    RadixTraits::num_passes > 1)
-struct radix_sort_impl_dispatcher<RadixTraits, RandIter, Allocator, Projection>
+    RadixTraits::execution_policy == radix_execution_policy::seq)
+struct radix_sort_impl_dispatcher<RadixTraits, RandIter, Projection>
     : RadixTraits
 {
   // Re-export frequently used types and constants from the base trait.
@@ -1146,12 +1168,7 @@ struct radix_sort_impl_dispatcher<RadixTraits, RandIter, Allocator, Projection>
   }
 
   /// Builds the histogram for a given non-first pass.
-  static constexpr void build_histogram(
-      value_t const *data,
-      std::size_t const n,
-      hist2d_t hist2d,
-      std::size_t const pass,
-      Projection proj)
+  static constexpr void build_histogram(value_t const *data, std::size_t const n, hist2d_t hist2d, std::size_t const pass, Projection proj)
   {
     for (std::size_t i = 0; i < n; ++i) {
       auto const x = proj.template operator()<false>(data[i]);
@@ -1260,11 +1277,9 @@ struct radix_sort_impl_dispatcher<RadixTraits, RandIter, Allocator, Projection>
 
   /// Entry point: first-pass scan, then recursive MSD partitioning.
   /// Always leaves the sorted result in the original array.
-  static constexpr void sort(
-      value_t *RADIX_SORT_RESTRICT data,
-      std::size_t const n,
-      Allocator const &allocator,
-      Projection proj)
+  template <standard_allocator_for<std::iter_value_t<RandIter>> Allocator>
+  requires (RadixTraits::sort_stability == radix_sort_stability::stable)
+  static constexpr void sort(value_t *RADIX_SORT_RESTRICT data, std::size_t const n, Projection proj, Allocator const &allocator)
   {
     auto run_sort = [&](auto &hist2d) constexpr {
       // Only the first pass histogram needs to be cleared; other passes will be
@@ -1288,7 +1303,13 @@ struct radix_sort_impl_dispatcher<RadixTraits, RandIter, Allocator, Projection>
       if (passes == num_passes && prefix_sum(hist2d, first_pass) > 1) {
         // Scatter using the first pass (with sign-bit handling if needed).
         do_scatter(data, n, buffer, first_pass, hist2d, proj);
-        recurse_buckets(data, n, buffer, first_pass, hist2d, proj);
+        if constexpr (num_passes == 1) {
+          // A single-pass MSD sort has no deeper digit; the scattered result
+          // is still in the temporary buffer, so move it back directly.
+          std::move(buffer, buffer + n, data);
+        } else {
+          recurse_buckets(data, n, buffer, first_pass, hist2d, proj);
+        }
       } else {
         // Start recursion from the highest pass that actually contains data.
         do_msd_recursion(data, n, buffer, passes - 1, hist2d, proj);
@@ -1302,9 +1323,113 @@ struct radix_sort_impl_dispatcher<RadixTraits, RandIter, Allocator, Projection>
       aligned_hist2d_t hist2d; // not init
       run_sort(hist2d.storage_);
     } else {
-      histogram_heap_holder<aligned_hist2d_t, false> hist2d {
-        new aligned_hist2d_t, num_passes
-      };
+      histogram_heap_holder<aligned_hist2d_t, false> hist2d(new aligned_hist2d_t);
+      run_sort(hist2d.data()->storage_);
+    }
+  }
+
+  template <bool IsSignBitHandling = is_sign_handling_on_first_pass>
+  static constexpr void inplace_partition(value_t *RADIX_SORT_RESTRICT data, std::size_t const pass, hist2d_t hist2d, Projection proj)
+  {
+    auto *hist1d = hist2d[pass];
+
+    // Convert prefix-sum end offsets to bucket start offsets (filling pointers),
+    // while remembering the end offsets.
+    hist_t *end_pos = hist2d[num_passes]; // Take a detailed look at the documentation for aligned_hist2d_t
+    if (std::is_constant_evaluated()) {
+      std::copy_n(hist1d, num_buckets, end_pos);
+      std::copy_n(end_pos, num_buckets - 1, hist1d + 1);
+    } else {
+      std::memcpy(end_pos, hist1d, num_buckets * sizeof(hist_t));
+      std::memcpy(hist1d + 1, end_pos, (num_buckets - 1) * sizeof(hist_t));
+    }
+    hist1d[0] = 0;
+
+    for (std::size_t i = 0; i < num_buckets; ++i) {
+      while (hist1d[i] < end_pos[i]) {
+        std::size_t const j = hist1d[i];
+        auto const x        = proj.template operator()<IsSignBitHandling>(data[j]);
+        auto const bucket   = nth_radix<RadixTraits>(x, pass);
+        if (bucket == i) {
+          ++hist1d[i];
+        } else {
+          std::swap(data[j], data[hist1d[bucket]]);
+          ++hist1d[bucket];
+        }
+      }
+    }
+  }
+
+  static constexpr void inplace_recurse_buckets(value_t *data, std::size_t const pass, hist2d_t hist2d, Projection proj)
+  {
+    auto *hist1d = hist2d[pass];
+    for (std::size_t i = 0, prev_end = 0; i < num_buckets; ++i) {
+      std::size_t const end = hist1d[i];
+      if (std::size_t const chunk_size = end - prev_end; chunk_size > 1) {
+        inplace_msd_recursion(data + prev_end, chunk_size, pass - 1, hist2d, proj);
+      }
+      prev_end = end;
+    }
+  }
+
+  static constexpr void inplace_msd_recursion(value_t *data, std::size_t const n, std::size_t const pass, hist2d_t hist2d, Projection proj)
+  {
+    if (n <= msd_fallback_to_lsd_threshold || pass < 1) {
+      std::sort(data, data + n, [proj](auto const &a, auto const &b) {
+        if constexpr (sort_order == radix_sort_order::ascending) {
+          return proj.template operator()<false>(a) < proj.template operator()<false>(b);
+        } else {
+          return proj.template operator()<false>(b) < proj.template operator()<false>(a);
+        }
+      });
+      return;
+    }
+    // Step 1 : Clear the histogram for the current pass.
+    auto *hist1d = hist2d[pass];
+    std::fill_n(hist1d, num_buckets, hist_t { 0 });
+
+    // Step 2 : Build histogram for the current pass.
+    build_histogram(data, n, hist2d, pass, proj);
+
+    // Step 3 : All elements share the same digit → skip partition, go deeper.
+    if (std::size_t non_empty_count = prefix_sum(hist2d, pass); non_empty_count <= 1) {
+      return inplace_msd_recursion(data, n, pass - 1, hist2d, proj);
+    }
+
+    // Step 4 : In-place partition (no sign-bit handling for non-first passes).
+    inplace_partition<false>(data, pass, hist2d, proj);
+
+    // Step 5 : Recurse into every bucket.
+    inplace_recurse_buckets(data, pass, hist2d, proj);
+  }
+
+  static constexpr void sort(value_t *data, std::size_t const n, Projection proj)
+  requires (RadixTraits::sort_stability == radix_sort_stability::unstable)
+  {
+    auto run_sort = [&](auto &hist2d) constexpr {
+      std::fill_n(hist2d[first_pass], num_buckets, hist_t { 0 });
+
+      auto const [msb, sorted] = first_pass_scan(data, n, hist2d, proj);
+      if (sorted) return;
+
+      auto const passes = (msb + bits_per_pass) / bits_per_pass;
+
+      if (passes == num_passes && prefix_sum(hist2d, first_pass) > 1) {
+        inplace_partition(data, first_pass, hist2d, proj);
+        if constexpr (num_passes > 1) {
+          inplace_recurse_buckets(data, first_pass, hist2d, proj);
+        }
+      } else {
+        inplace_msd_recursion(data, n, passes - 1, hist2d, proj);
+      }
+    };
+
+    std::size_t const hist_bytes = sizeof(aligned_hist2d_t);
+    if constexpr (hist_bytes <= histogram_stack_threshold_bytes) {
+      aligned_hist2d_t hist2d; // not init
+      run_sort(hist2d.storage_);
+    } else {
+      histogram_heap_holder<aligned_hist2d_t, false> hist2d(new aligned_hist2d_t);
       run_sort(hist2d.data()->storage_);
     }
   }
@@ -1312,13 +1437,12 @@ struct radix_sort_impl_dispatcher<RadixTraits, RandIter, Allocator, Projection>
 
 #ifdef _OPENMP
 /// Each thread builds a private histogram; prefix_sum merges them.
-template <typename RadixTraits, typename Allocator, typename Projection>
+template <typename RadixTraits, typename Projection>
 struct radix_sort_par_helpers : RadixTraits
 {
   using base = RadixTraits;
   using base::first_pass;
   using base::histogram_stack_threshold_bytes;
-  using base::nans_assumption;
   using base::num_buckets;
   using base::sort_order;
   using typename base::hist_t;
@@ -1350,8 +1474,7 @@ struct radix_sort_par_helpers : RadixTraits
       HYBRID_ALIGNED_ALLOC_THRESHOLD(
           thread_bytes,
           std::hardware_constructive_interference_size,
-          histogram_stack_threshold_bytes),
-      threads
+          histogram_stack_threshold_bytes)
     };
     std::memset(stats_array.data(), 0, thread_bytes);
 
@@ -1502,15 +1625,14 @@ struct radix_sort_par_helpers : RadixTraits
 template <
     typename RadixTraits,
     std::random_access_iterator RandIter,
-    standard_allocator_for<std::iter_value_t<RandIter>> Allocator,
     unsigned_integral_projection<std::iter_value_t<RandIter>> Projection>
 requires (
     RadixTraits::sort_strategy == radix_sort_strategy::lsd &&
     RadixTraits::execution_policy == radix_execution_policy::par)
-struct radix_sort_impl_dispatcher<RadixTraits, RandIter, Allocator, Projection>
-    : public radix_sort_par_helpers<RadixTraits, Allocator, Projection>
+struct radix_sort_impl_dispatcher<RadixTraits, RandIter, Projection>
+    : public radix_sort_par_helpers<RadixTraits, Projection>
 {
-  using base = radix_sort_par_helpers<RadixTraits, Allocator, Projection>;
+  using base = radix_sort_par_helpers<RadixTraits, Projection>;
   using base::bits_per_pass;
   using base::build_histogram;
   using base::do_scatter;
@@ -1527,15 +1649,12 @@ struct radix_sort_impl_dispatcher<RadixTraits, RandIter, Allocator, Projection>
 
   /// Entry point (parallel LSD). Same algorithm as LSD+seq; uses per-thread
   /// histograms and prefix_sum merging for parallel passes.
-  static void sort(
-      value_t *RADIX_SORT_RESTRICT data,
-      std::size_t const n,
-      Allocator const &allocator,
-      Projection proj)
+  template <standard_allocator_for<std::iter_value_t<RandIter>> Allocator>
+  static void sort(value_t *RADIX_SORT_RESTRICT data, std::size_t const n, Projection proj, Allocator const &allocator)
   {
     auto *const original = data;
 
-    std::size_t const threads = static_cast<std::size_t>(::omp_get_max_threads());
+    std::size_t const threads = ::omp_in_parallel() ? std::size_t { 1 } : static_cast<std::size_t>(::omp_get_max_threads());
     // Per-thread histogram: hist2d[tid][bucket] avoids atomic contention.
     std::size_t const hist_size  = threads * num_buckets;
     std::size_t const hist_bytes = hist_size * sizeof(hist_t);
@@ -1545,8 +1664,7 @@ struct radix_sort_impl_dispatcher<RadixTraits, RandIter, Allocator, Projection>
       HYBRID_ALIGNED_ALLOC_THRESHOLD(
           hist_bytes,
           std::hardware_constructive_interference_size,
-          histogram_stack_threshold_bytes),
-      hist_size
+          histogram_stack_threshold_bytes)
     };
     std::memset(hist_storage.data(), 0, hist_bytes);
     auto hist2d = reinterpret_cast<hist2d_t>(hist_storage.data());
@@ -1598,26 +1716,27 @@ struct radix_sort_impl_dispatcher<RadixTraits, RandIter, Allocator, Projection>
 template <
     typename RadixTraits,
     std::random_access_iterator RandIter,
-    standard_allocator_for<std::iter_value_t<RandIter>> Allocator,
     unsigned_integral_projection<std::iter_value_t<RandIter>> Projection>
 requires (
     RadixTraits::sort_strategy == radix_sort_strategy::msd &&
-    RadixTraits::execution_policy == radix_execution_policy::par &&
-    RadixTraits::num_passes > 1)
-struct radix_sort_impl_dispatcher<RadixTraits, RandIter, Allocator, Projection>
-    : public radix_sort_par_helpers<RadixTraits, Allocator, Projection>
+    RadixTraits::execution_policy == radix_execution_policy::par)
+struct radix_sort_impl_dispatcher<RadixTraits, RandIter, Projection>
+    : public radix_sort_par_helpers<RadixTraits, Projection>
 {
-  using base = radix_sort_par_helpers<RadixTraits, Allocator, Projection>;
+  using base = radix_sort_par_helpers<RadixTraits, Projection>;
   using base::bits_per_pass;
   using base::build_histogram;
   using base::do_scatter;
   using base::first_pass;
   using base::first_pass_scan;
   using base::histogram_stack_threshold_bytes;
+  using base::is_sign_handling_on_first_pass;
   using base::msd_fallback_to_lsd_threshold;
   using base::num_buckets;
   using base::num_passes;
   using base::prefix_sum;
+  using base::sort_order;
+  using typename base::aligned_hist2d_t;
   using typename base::hist_t;
   using typename base::value_t;
   using hist2d_t = hist_t (*)[num_buckets];
@@ -1680,8 +1799,7 @@ struct radix_sort_impl_dispatcher<RadixTraits, RandIter, Allocator, Projection>
       HYBRID_ALIGNED_ALLOC_THRESHOLD(
           hist_bytes,
           std::hardware_constructive_interference_size,
-          histogram_stack_threshold_bytes),
-      hist_size
+          histogram_stack_threshold_bytes)
     };
     auto hist2d  = reinterpret_cast<hist2d_t>(hist_storage.data());
     auto *hist1d = hist2d[0];
@@ -1706,13 +1824,10 @@ struct radix_sort_impl_dispatcher<RadixTraits, RandIter, Allocator, Projection>
 
   /// Entry point (parallel MSD). Same as MSD+seq with parallel first-pass
   /// scan; recursion falls back to sequential once inside a parallel region.
-  static void sort(
-      value_t *RADIX_SORT_RESTRICT data,
-      std::size_t const n,
-      Allocator const &allocator,
-      Projection proj)
+  template <standard_allocator_for<std::iter_value_t<RandIter>> Allocator>
+  static void sort(value_t *RADIX_SORT_RESTRICT data, std::size_t const n, Projection proj, Allocator const &allocator)
   {
-    std::size_t const threads    = static_cast<std::size_t>(::omp_get_max_threads());
+    std::size_t const threads    = ::omp_in_parallel() ? std::size_t { 1 } : static_cast<std::size_t>(::omp_get_max_threads());
     std::size_t const hist_size  = threads * num_buckets;
     std::size_t const hist_bytes = hist_size * sizeof(hist_t);
     thread_chunk_info const chunk_info(threads, n % threads, n / threads);
@@ -1721,8 +1836,7 @@ struct radix_sort_impl_dispatcher<RadixTraits, RandIter, Allocator, Projection>
       HYBRID_ALIGNED_ALLOC_THRESHOLD(
           hist_bytes,
           std::hardware_constructive_interference_size,
-          histogram_stack_threshold_bytes),
-      hist_size
+          histogram_stack_threshold_bytes)
     };
     std::memset(hist_storage.data(), 0, hist_bytes);
     auto hist2d = reinterpret_cast<hist2d_t>(hist_storage.data());
@@ -1736,9 +1850,147 @@ struct radix_sort_impl_dispatcher<RadixTraits, RandIter, Allocator, Projection>
     auto const passes = (msb + bits_per_pass) / bits_per_pass;
     if (passes == num_passes && prefix_sum(hist2d, threads) > 1) {
       base::template do_scatter<true>(data, chunk_info, buffer, first_pass, hist2d, proj);
-      recurse_buckets(data, n, buffer, first_pass, hist2d, chunk_info, proj);
+      if constexpr (num_passes == 1) {
+        std::move(buffer, buffer + n, data);
+      } else {
+        recurse_buckets(data, n, buffer, first_pass, hist2d, chunk_info, proj);
+      }
     } else {
       do_msd_recursion(data, n, buffer, passes - 1, chunk_info, proj);
+    }
+  }
+
+  /// American-flag partition for one MSD pass. The last thread row holds the
+  /// global bucket end offsets; the row after it is used as scratch.
+  template <bool IsSignBitHandling = is_sign_handling_on_first_pass>
+  static void inplace_partition(
+      value_t *RADIX_SORT_RESTRICT data,
+      std::size_t const pass,
+      hist2d_t hist2d,
+      std::size_t const threads,
+      Projection proj)
+  {
+    auto *RADIX_SORT_RESTRICT hist1d  = hist2d[threads - 1];
+    auto *RADIX_SORT_RESTRICT end_pos = hist2d[threads];
+    std::memcpy(end_pos, hist1d, num_buckets * sizeof(hist_t));
+    std::memcpy(hist1d + 1, end_pos, (num_buckets - 1) * sizeof(hist_t));
+    hist1d[0] = 0;
+
+    for (std::size_t i = 0; i < num_buckets; ++i) {
+      while (hist1d[i] < end_pos[i]) {
+        std::size_t const j = hist1d[i];
+        auto const x        = proj.template operator()<IsSignBitHandling>(data[j]);
+        auto const bucket   = nth_radix<RadixTraits>(x, pass);
+        if (bucket == i) {
+          ++hist1d[i];
+        } else {
+          std::swap(data[j], data[hist1d[bucket]]);
+          ++hist1d[bucket];
+        }
+      }
+    }
+  }
+
+  /// Parallel bucket recursion mirroring the stable MSD par path.
+  static void inplace_recurse_buckets(
+      value_t *RADIX_SORT_RESTRICT data,
+      std::size_t const pass,
+      hist2d_t hist2d,
+      thread_chunk_info const info,
+      Projection proj)
+  {
+    auto *RADIX_SORT_RESTRICT hist1d = hist2d[info.threads - 1];
+
+#  pragma omp parallel for schedule(dynamic, 1) \
+      num_threads((int) info.threads) if (info.threads > 1 && !omp_in_parallel())
+    for (int i = 0; i < static_cast<int>(num_buckets); ++i) {
+      std::size_t const bucket    = static_cast<std::size_t>(i);
+      std::size_t const chunk_beg = bucket == 0 ? 0 : hist1d[bucket - 1];
+      std::size_t const chunk_end = hist1d[bucket];
+
+      if (chunk_end - chunk_beg > 1) {
+        inplace_msd_recursion(data + chunk_beg, chunk_end - chunk_beg, pass - 1, info, proj);
+      }
+    }
+  }
+
+  /// Same recursive structure as the stable MSD path, but the scatter is
+  /// replaced by an in-place American-flag partition.
+  static void inplace_msd_recursion(
+      value_t *data,
+      std::size_t const n,
+      std::size_t const pass,
+      thread_chunk_info const info,
+      Projection proj)
+  {
+    std::size_t const threads = omp_in_parallel() ? std::size_t { 1 } : info.threads;
+    std::size_t const hist_size = (threads + 1) * num_buckets;
+    std::size_t const hist_bytes = hist_size * sizeof(hist_t);
+
+    histogram_heap_holder<hist_t, true> hist_storage {
+      HYBRID_ALIGNED_ALLOC_THRESHOLD(
+          hist_bytes,
+          std::hardware_constructive_interference_size,
+          histogram_stack_threshold_bytes)
+    };
+    auto hist2d = reinterpret_cast<hist2d_t>(hist_storage.data());
+
+    if (n <= msd_fallback_to_lsd_threshold || pass < 1) {
+      std::sort(data, data + n, [proj](auto const &a, auto const &b) {
+        if constexpr (sort_order == radix_sort_order::ascending) {
+          return proj.template operator()<false>(a) < proj.template operator()<false>(b);
+        } else {
+          return proj.template operator()<false>(b) < proj.template operator()<false>(a);
+        }
+      });
+      return;
+    }
+
+    std::memset(hist_storage.data(), 0, hist_bytes);
+    thread_chunk_info const sub_info(threads, n % threads, n / threads);
+    build_histogram(data, sub_info, hist2d, pass, proj);
+
+    if (prefix_sum(hist2d, threads) <= 1) {
+      inplace_msd_recursion(data, n, pass - 1, info, proj);
+      return;
+    }
+
+    // After prefix_sum, the last thread's row contains the global bucket
+    // end offsets; the extra row is used as inplace_partition scratch.
+    inplace_partition<false>(data, pass, hist2d, threads, proj);
+    inplace_recurse_buckets(data, pass, hist2d, sub_info, proj);
+  }
+
+  /// In-place MSD entry point for the parallel dispatcher. The top-level
+  /// partition is serial; bucket subtrees are distributed across threads.
+  static void sort(value_t *data, std::size_t const n, Projection proj)
+  requires (RadixTraits::sort_stability == radix_sort_stability::unstable)
+  {
+    std::size_t const threads    = ::omp_in_parallel() ? std::size_t { 1 } : static_cast<std::size_t>(::omp_get_max_threads());
+    std::size_t const hist_size  = (threads + 1) * num_buckets; // see struct `seq_radix_histogram2d` document
+    std::size_t const hist_bytes = hist_size * sizeof(hist_t);
+    thread_chunk_info const chunk_info(threads, n % threads, n / threads);
+
+    histogram_heap_holder<hist_t, true> hist_storage {
+      HYBRID_ALIGNED_ALLOC_THRESHOLD(
+          hist_bytes,
+          std::hardware_constructive_interference_size,
+          histogram_stack_threshold_bytes)
+    };
+    std::memset(hist_storage.data(), 0, hist_bytes);
+    auto hist2d = reinterpret_cast<hist2d_t>(hist_storage.data());
+
+    auto [msb, sorted] = first_pass_scan(data, chunk_info, hist2d, proj);
+    if (sorted) return;
+
+    auto const passes = (msb + bits_per_pass) / bits_per_pass;
+    if (passes == num_passes && base::prefix_sum(hist2d, threads) > 1) {
+      inplace_partition(data, first_pass, hist2d, threads, proj);
+      if constexpr (num_passes > 1) {
+        inplace_recurse_buckets(data, first_pass, hist2d, chunk_info, proj);
+      }
+    } else {
+      inplace_msd_recursion(data, n, passes - 1, chunk_info, proj);
     }
   }
 };
@@ -1747,52 +1999,55 @@ struct radix_sort_impl_dispatcher<RadixTraits, RandIter, Allocator, Projection>
 // Selects and invokes the correct radix_sort_impl_dispatcher.
 template <
     typename RadixTraits,
-    stable_radix_sort_detail::radix_sort_iterator RandIter,
-    stable_radix_sort_detail::standard_allocator_for<std::iter_value_t<RandIter>> Allocator,
-    unsigned_integral_projection<std::iter_value_t<RandIter>> Projection>
-constexpr void stable_radix_sort_impl(
-    RandIter first,
-    RandIter last,
-    Allocator const &allocator,
-    Projection proj)
+    radix_sort_detail::radix_sort_iterator RandIter,
+    unsigned_integral_projection<std::iter_value_t<RandIter>> Projection,
+    typename... Args>
+requires (sizeof...(Args) <= 1) &&
+         (sizeof...(Args) == 0 ||                      // unstable no allocator
+          radix_sort_detail::standard_allocator_for<   // stable with allocator
+              std::remove_cvref_t<std::tuple_element_t<0, std::tuple<Args...>>>,
+              std::iter_value_t<RandIter>>)
+constexpr void radix_sort_impl(RandIter first, RandIter last, Projection proj, Args &&...args)
 {
-  static_assert(
-      !(RadixTraits::nans_assumption == radix_nans_assumption::non_existence &&
-        RadixTraits::nans_pos_handling != radix_nans_pos_handling::unhandled),
-      "If you assumed there are no NaNs, then you shouldn't change the default settings for NaN positions.");
-
-  static_assert(
-      !(RadixTraits::bits_per_pass == 16U &&
-        sizeof(typename RadixTraits::uint_t) == 1U),
-      "Do not set radix_sort_options.bits_per_pass = radix_bits_per_pass::bits16 (two-byte) for one-byte data!");
-
-  static_assert(
-      !(RadixTraits::sort_strategy == radix_sort_strategy::msd &&
-        RadixTraits::num_passes <= 1),
-      "MSD sort with only one pass is equivalent to counting sort; "
-      "use LSD strategy (radix_sort_strategy::lsd) for single-pass sorting, "
-      "or ensure at least 2 passes for MSD to avoid unsigned underflow in recurse_buckets (pass(0) - 1).");
-
 #ifndef _OPENMP
   static_assert(
-      RadixTraits::execution_policy != radix_execution_policy::par,
+      RadixTraits::execution_policy != radix_execution_policy::par ||
+          std::same_as<std::iter_value_t<RandIter>, bool>,
       "parallel policy requires _OPENMP defined");
 #endif
 
   assert(first <= last && "Invalid iterator range: first must be <= last");
 
+  constexpr bool is_ascending = RadixTraits::sort_order == radix_sort_order::ascending;
+  std::size_t const size = static_cast<std::size_t>(last - first);
+
   // 1. Special case: boolean elements use a dedicated O(n) partition routine.
   if constexpr (std::same_as<std::iter_value_t<RandIter>, bool>) {
-    // Invert order if descending is requested.
-    sort_bool<RandIter, RadixTraits::sort_order != radix_sort_order::ascending>(first, last);
+    if constexpr (RadixTraits::execution_policy == radix_execution_policy::par) {
+      // OpenMP builds partition in parallel; non-OpenMP builds fall back to
+      // std::partition inside the parallel-policy overload.
+      sort_bool<RandIter, !is_ascending>(std::execution::par, first, last);
+    } else if (size <= 16 * 1024) {
+      std::partition(first, last, [](bool x) { return x == !is_ascending; });
+    } else {
+      sort_bool<RandIter, !is_ascending>(std::execution::seq, first, last);
+    }
   } else {
-    std::size_t const size = static_cast<std::size_t>(last - first);
+    static_assert(
+        !(RadixTraits::bits_per_pass == 16U &&
+          sizeof(typename RadixTraits::uint_t) == 1U),
+        "Do not set radix_sort_options.bits_per_pass = radix_bits_per_pass::bits16 (two-byte) for one-byte data!");
+
+    static_assert(
+        !(RadixTraits::sort_stability == radix_sort_stability::unstable &&
+          RadixTraits::sort_strategy == radix_sort_strategy::lsd),
+        "Unstable sort is only implemented for MSD radix sort.");
 
     // 2. Small-array fallback: insertion sort avoids radix-sort overhead.
     if (size <= kRadixSortThreshold) [[unlikely]] {
       // Use projection as key extractor; compare according to sort_order.
-      insertion_sort(first, last, [proj](auto const &a, auto const &b) {
-        if constexpr (RadixTraits::sort_order == radix_sort_order::ascending) {
+      insertion_sort(first, last, [proj = std::move(proj)](auto const &a, auto const &b) {
+        if constexpr (is_ascending) {
           return proj(a) < proj(b);
         } else {
           return proj(b) < proj(a);
@@ -1803,11 +2058,10 @@ constexpr void stable_radix_sort_impl(
 
     // 3. Regular path: Dispatch to the selected strategy
     //    (LSD/seq or LSD/par or MSD/seq or MSD/par).
-    radix_sort_impl_dispatcher<RadixTraits, RandIter, Allocator, Projection>::sort(std::to_address(first), size, allocator, proj);
+    radix_sort_impl_dispatcher<RadixTraits, RandIter, Projection>::sort(std::to_address(first), size, std::move(proj), std::forward<Args>(args)...);
   }
 }
-
-} // namespace stable_radix_sort_detail
+} // namespace radix_sort_detail
 
 ///< Public API
 
@@ -1829,16 +2083,16 @@ constexpr void stable_radix_sort_impl(
  *                      iterators of contiguous iterators and bool proxy ranges
  *                      (e.g. `std::vector<bool>` / `std::deque<bool>`) are also
  *                      supported.
+ * @tparam KeyMap        A callable `value_t -> arithmetic` (default: identity).
  * @tparam Allocator     Allocator type (must satisfy `standard_allocator`;
  *                      its `pointer` may be a fancy pointer). Fancy pointers
  *                      must be default-constructible, comparable to `{}`, and
  *                      support `std::to_address`.
- * @tparam KeyMap        A callable `value_t -> arithmetic` (default: identity).
  * @param first          Inclusive start of the range.
  * @param last           Exclusive end of the range.
+ * @param key_map         Key extraction functor.
  * @param allocator      Allocator instance for the temporary element buffer.
  *                      Histogram scratch storage uses the hybrid allocator.
- * @param key_map         Key extraction functor.
  *
  * @example
  * @code
@@ -1847,44 +2101,38 @@ constexpr void stable_radix_sort_impl(
  *   constexpr radix_sort_options opts{
  *       .sort_strategy = radix_sort_strategy::msd,
  *       .sort_order = radix_sort_order::descending};
- *   stdex::stable_radix_sort<opts>(items.begin(), items.end(),
- *                           std::allocator<Item>{},
- *                           [](const Item& x) { return x.score; });
+ *   stdex::stable_radix_sort<opts>(items.begin(), items.end());
  * @endcode
  */
 template <
     radix_sort_options RadixOptions,
-    stable_radix_sort_detail::radix_sort_iterator RandIter,
-    stable_radix_sort_detail::standard_allocator_for<std::iter_value_t<RandIter>> Allocator,
-    stable_radix_sort_detail::arithmetic_key_map<std::iter_value_t<RandIter>> KeyMap =
-        stable_radix_sort_detail::radix_key_map_fn>
-constexpr void stable_radix_sort(
-    RandIter first,
-    RandIter last,
-    Allocator const &allocator,
-    KeyMap key_map = {})
+    radix_sort_detail::radix_sort_iterator RandIter,
+    radix_sort_detail::arithmetic_key_map<std::iter_value_t<RandIter>> KeyMap = radix_key_identity_fn,
+    radix_sort_detail::standard_allocator_for<std::iter_value_t<RandIter>> Allocator = std::allocator<std::iter_value_t<RandIter>>>
+constexpr void stable_radix_sort(RandIter first, RandIter last, KeyMap key_map = {}, Allocator const &allocator = {})
 {
   using value_t = std::iter_value_t<RandIter>;
 
   // Construct the projection functor that maps value -> unsigned key.
-  auto projection = stable_radix_sort_detail::radix_uint_projection.template
+  auto projection = radix_sort_detail::radix_uint_projection.template
                     operator()<RadixOptions.nans_pos_handling>(std::in_place_type<value_t>, std::move(key_map));
 
   // Reverse iterators invert semantic order, so adjust the options before
   // passing the underlying base iterators to the implementation.
   constexpr auto adjusted_options = [] {
     radix_sort_options opts = RadixOptions;
-    opts.sort_order         = stable_radix_sort_detail::radix_real_sort_order<RandIter, RadixOptions.sort_order>::value;
+    opts.sort_stability     = radix_sort_stability::stable;
+    opts.sort_order         = radix_sort_detail::radix_real_sort_order<RandIter, RadixOptions.sort_order>::value;
     return opts;
   }();
 
-  using radix_traits = stable_radix_sort_detail::radix_sort_traits<adjusted_options, value_t, KeyMap>;
+  using radix_traits = radix_sort_detail::radix_sort_traits<adjusted_options, value_t, KeyMap>;
 
   // If the iterator is a reverse_iterator, unwrap to base and swap first/last.
-  if constexpr (stable_radix_sort_detail::is_reverse_iterator_v<RandIter>) {
-    stable_radix_sort_detail::stable_radix_sort_impl<radix_traits>(last.base(), first.base(), allocator, std::move(projection));
+  if constexpr (radix_sort_detail::is_reverse_iterator_v<RandIter>) {
+    radix_sort_detail::radix_sort_impl<radix_traits>(last.base(), first.base(), std::move(projection), allocator);
   } else {
-    stable_radix_sort_detail::stable_radix_sort_impl<radix_traits>(first, last, allocator, std::move(projection));
+    radix_sort_detail::radix_sort_impl<radix_traits>(first, last, std::move(projection), allocator);
   }
 }
 
@@ -1912,48 +2160,16 @@ constexpr void stable_radix_sort(
  */
 template <
     radix_sort_options RadixOptions,
-    stable_radix_sort_detail::radix_sort_iterator RandIter,
-    stable_radix_sort_detail::arithmetic_key_map<std::iter_value_t<RandIter>> KeyMap =
-        stable_radix_sort_detail::radix_key_map_fn>
-constexpr void stable_radix_sort(
-    RandIter first,
-    RandIter last,
-    std::span<std::iter_value_t<RandIter>> sort_buffer,
-    KeyMap key_map = {})
+    radix_sort_detail::radix_sort_iterator RandIter,
+    radix_sort_detail::arithmetic_key_map<std::iter_value_t<RandIter>> KeyMap = radix_key_identity_fn>
+constexpr void stable_radix_sort(RandIter first, RandIter last, KeyMap key_map, std::span<std::iter_value_t<RandIter>> sort_buffer)
 {
   using value_t = std::iter_value_t<RandIter>;
   assert(sort_buffer.size() == static_cast<std::size_t>(std::distance(first, last)));
-  stable_radix_sort_detail::fixed_buffer_allocator<value_t> allocator {
+  radix_sort_detail::fixed_buffer_allocator<value_t> allocator {
     sort_buffer.data(), sort_buffer.size()
   };
-  stable_radix_sort<RadixOptions>(first, last, allocator, std::move(key_map));
-}
-
-/**
- * @brief Radix sort with explicit options but defaulted allocator.
- *
- * @details
- * Convenience overload that uses `std::allocator<value_t>` internally.
- * All other parameters are the same as the four‑argument overload.
- *
- * @tparam RadixOptions  Compile‑time sorting options.
- * @tparam RandIter      Contiguous random-access iterator type (see the general
- *                      overload for the supported special cases).
- * @tparam KeyMap        A callable `value_t -> arithmetic` (default: identity).
- * @param first          Inclusive start of the range.
- * @param last           Exclusive end of the range.
- * @param key_map         Key extraction functor.
- */
-template <
-    radix_sort_options RadixOptions,
-    stable_radix_sort_detail::radix_sort_iterator RandIter,
-    stable_radix_sort_detail::arithmetic_key_map<std::iter_value_t<RandIter>> KeyMap =
-        stable_radix_sort_detail::radix_key_map_fn>
-constexpr void stable_radix_sort(RandIter first, RandIter last, KeyMap key_map = {})
-{
-  using value_t = typename std::iter_value_t<RandIter>;
-  std::allocator<value_t> allocator {};
-  stable_radix_sort<RadixOptions>(first, last, allocator, std::move(key_map));
+  stable_radix_sort<RadixOptions>(first, last, std::move(key_map), allocator);
 }
 
 /**
@@ -1972,17 +2188,91 @@ constexpr void stable_radix_sort(RandIter first, RandIter last, KeyMap key_map =
  * @param key_map    Key extraction functor.
  */
 template <
-    stable_radix_sort_detail::radix_sort_iterator RandIter,
-    stable_radix_sort_detail::arithmetic_key_map<std::iter_value_t<RandIter>> KeyMap =
-        stable_radix_sort_detail::radix_key_map_fn>
-constexpr void stable_radix_sort(RandIter first, RandIter last, KeyMap key_map = {})
+    radix_sort_detail::radix_sort_iterator RandIter,
+    radix_sort_detail::arithmetic_key_map<std::iter_value_t<RandIter>> KeyMap        = radix_key_identity_fn,
+    radix_sort_detail::standard_allocator_for<std::iter_value_t<RandIter>> Allocator = std::allocator<std::iter_value_t<RandIter>>>
+constexpr void stable_radix_sort(RandIter first, RandIter last, KeyMap key_map = {}, Allocator const &allocator = {})
 {
-  using value_t = typename std::iter_value_t<RandIter>;
-  std::allocator<value_t> allocator {};
   constexpr radix_sort_options options {};
-  stable_radix_sort<options>(first, last, allocator, std::move(key_map));
+  stable_radix_sort<options>(first, last, std::move(key_map), allocator);
 }
 
+/**
+ * @brief In-place unstable radix sort of `[first, last)` with full option control.
+ *
+ * @details
+ * Forces `msd` + `unstable`, using the in-place MSD dispatcher: no element
+ * buffer is allocated, partitioning uses cycle permutation on the input range,
+ * and only the per-pass histogram (bounded by `histogram_stack_threshold_bytes`)
+ * is allocated. Small or digit-exhausted buckets fall back to `std::sort`.
+ *
+ * Equal keys are **not** guaranteed to keep their relative order.
+ * Reverse iterators are handled transparently (base iterators + inverted order).
+ *
+ * @tparam RadixOptions  Compile-time options. `sort_strategy` / `sort_stability`
+ *                       are overridden to `msd` / `unstable`; order, NaN
+ *                       handling, `bits_per_pass`, fallback threshold,
+ *                       histogram thresholds and `execution_policy` are honored.
+ * @tparam RandIter      Contiguous random-access iterator (reverse and bool
+ *                       proxy ranges supported).
+ * @tparam KeyMap        Callable `value_t -> arithmetic` (default: identity).
+ * @param first          Inclusive start.
+ * @param last           Exclusive end.
+ * @param key_map        Key extraction functor.
+ *
+ * @warning Mutates `[first, last)` in place; existing iterators/pointers into
+ *          the range remain valid locations but now refer to different elements.
+ */
+template <
+    radix_sort_options RadixOptions,
+    radix_sort_detail::radix_sort_iterator RandIter,
+    radix_sort_detail::arithmetic_key_map<std::iter_value_t<RandIter>> KeyMap = radix_key_identity_fn>
+constexpr void unstable_radix_sort(RandIter first, RandIter last, KeyMap key_map = {})
+{
+  using value_t = std::iter_value_t<RandIter>;
+
+  auto projection = radix_sort_detail::radix_uint_projection.template
+                    operator()<RadixOptions.nans_pos_handling>(std::in_place_type<value_t>, std::move(key_map));
+
+  constexpr auto adjusted_options = [] {
+    radix_sort_options opts = RadixOptions;
+    opts.sort_strategy      = radix_sort_strategy::msd;
+    opts.sort_stability     = radix_sort_stability::unstable;
+    opts.sort_order         = radix_sort_detail::radix_real_sort_order<RandIter, RadixOptions.sort_order>::value;
+    return opts;
+  }();
+
+  using radix_traits = radix_sort_detail::radix_sort_traits<adjusted_options, value_t, KeyMap>;
+
+  if constexpr (radix_sort_detail::is_reverse_iterator_v<RandIter>) {
+    radix_sort_detail::radix_sort_impl<radix_traits>(last.base(), first.base(), std::move(projection));
+  } else {
+    radix_sort_detail::radix_sort_impl<radix_traits>(first, last, std::move(projection));
+  }
+}
+
+/**
+ * @brief In-place unstable radix sort of `[first, last)` with default options.
+ *
+ * @details
+ * Equivalent to `unstable_radix_sort<radix_sort_options{}>(...)`: in-place
+ * MSD, ascending, 8-bit passes, sequential. Equal keys are **not** guaranteed
+ * to keep their relative order — use `stable_radix_sort` if stability matters.
+ *
+ * @tparam RandIter      Contiguous random-access iterator.
+ * @tparam KeyMap        Callable `value_t -> arithmetic` (default: identity).
+ * @param first          Inclusive start.
+ * @param last           Exclusive end.
+ * @param key_map        Key extraction functor.
+ */
+template <
+    radix_sort_detail::radix_sort_iterator RandIter,
+    radix_sort_detail::arithmetic_key_map<std::iter_value_t<RandIter>> KeyMap = radix_key_identity_fn>
+constexpr void unstable_radix_sort(RandIter first, RandIter last, KeyMap key_map = {})
+{
+  constexpr radix_sort_options options {};
+  unstable_radix_sort<options>(first, last, std::move(key_map));
+}
 } // namespace stdex
 
 #pragma pop_macro("RADIX_SORT_ALWAYS_INLINE")

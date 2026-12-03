@@ -20,7 +20,7 @@ function(stdex_add_test target)
     endif()
 endfunction()
 
-stdex_add_test(test_stable_radix_sort test_stable_radix_sort.cpp)
+stdex_add_test(test_radix_sort test_radix_sort.cpp)
 stdex_add_test(test_hybrid_alloc test_hybrid_alloc.cpp)
 
 # field_variant.hpp requires C++26 reflection (P2996: <meta>,

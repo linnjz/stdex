@@ -36,7 +36,7 @@
 #include <vector>
 
 #include "int128.hpp"
-#include "stable_radix_sort.hpp"
+#include "radix_sort.hpp"
 
 namespace
 {
@@ -130,6 +130,41 @@ constexpr stdex::radix_sort_options kMsdSeqDesc = [] {
   return opts;
 }();
 
+constexpr stdex::radix_sort_options kMsdBits16Asc = [] {
+  auto opts          = stdex::radix_sort_options {};
+  opts.sort_strategy = stdex::radix_sort_strategy::msd;
+  opts.bits_per_pass = stdex::radix_bits_per_pass::bits16;
+  return opts;
+}();
+
+constexpr stdex::radix_sort_options kUnstableAsc = [] {
+  auto opts            = stdex::radix_sort_options {};
+  opts.sort_stability  = stdex::radix_sort_stability::unstable;
+  return opts;
+}();
+
+constexpr stdex::radix_sort_options kUnstableDesc = [] {
+  auto opts            = stdex::radix_sort_options {};
+  opts.sort_stability  = stdex::radix_sort_stability::unstable;
+  opts.sort_order      = stdex::radix_sort_order::descending;
+  return opts;
+}();
+
+constexpr stdex::radix_sort_options kUnstableBits16Asc = [] {
+  auto opts            = stdex::radix_sort_options {};
+  opts.sort_stability  = stdex::radix_sort_stability::unstable;
+  opts.bits_per_pass   = stdex::radix_bits_per_pass::bits16;
+  return opts;
+}();
+
+constexpr stdex::radix_sort_options kUnstableBits16Desc = [] {
+  auto opts            = stdex::radix_sort_options {};
+  opts.sort_stability  = stdex::radix_sort_stability::unstable;
+  opts.sort_order      = stdex::radix_sort_order::descending;
+  opts.bits_per_pass   = stdex::radix_bits_per_pass::bits16;
+  return opts;
+}();
+
 #ifdef _OPENMP
 constexpr stdex::radix_sort_options kLsdParAsc = [] {
   auto opts             = stdex::radix_sort_options {};
@@ -156,6 +191,29 @@ constexpr stdex::radix_sort_options kMsdParDesc = [] {
   opts.sort_strategy    = stdex::radix_sort_strategy::msd;
   opts.execution_policy = stdex::radix_execution_policy::par;
   opts.sort_order       = stdex::radix_sort_order::descending;
+  return opts;
+}();
+
+constexpr stdex::radix_sort_options kMsdParBits16Asc = [] {
+  auto opts             = stdex::radix_sort_options {};
+  opts.sort_strategy    = stdex::radix_sort_strategy::msd;
+  opts.execution_policy = stdex::radix_execution_policy::par;
+  opts.bits_per_pass    = stdex::radix_bits_per_pass::bits16;
+  return opts;
+}();
+
+constexpr stdex::radix_sort_options kUnstableParAsc = [] {
+  auto opts             = stdex::radix_sort_options {};
+  opts.sort_stability   = stdex::radix_sort_stability::unstable;
+  opts.execution_policy = stdex::radix_execution_policy::par;
+  return opts;
+}();
+
+constexpr stdex::radix_sort_options kUnstableParBits16Asc = [] {
+  auto opts             = stdex::radix_sort_options {};
+  opts.sort_stability   = stdex::radix_sort_stability::unstable;
+  opts.execution_policy = stdex::radix_execution_policy::par;
+  opts.bits_per_pass    = stdex::radix_bits_per_pass::bits16;
   return opts;
 }();
 #endif
@@ -271,6 +329,44 @@ bool test_matches_expected(std::vector<T> const &input)
   return true;
 }
 
+template <stdex::radix_sort_options Opts, typename T>
+bool test_matches_expected_unstable(std::vector<T> const &input)
+{
+  constexpr test_nan_position nan_pos = [] {
+    if constexpr (Opts.nans_pos_handling == stdex::radix_nans_pos_handling::at_first) {
+      return test_nan_position::first;
+    } else if constexpr (Opts.nans_pos_handling == stdex::radix_nans_pos_handling::at_last) {
+      return test_nan_position::last;
+    } else {
+      return test_nan_position::none;
+    }
+  }();
+  constexpr bool descending = Opts.sort_order == stdex::radix_sort_order::descending;
+
+  auto actual   = input;
+  auto expected = input;
+  std::stable_sort(expected.begin(), expected.end(), [](T const &a, T const &b) {
+    return descending ? test_total_less(b, a, nan_pos) : test_total_less(a, b, nan_pos);
+  });
+  stdex::unstable_radix_sort<Opts>(actual.begin(), actual.end());
+  if (actual.size() != expected.size()) {
+    std::fprintf(stderr, "FAIL: unstable size mismatch\n");
+    return false;
+  }
+  for (std::size_t i = 0; i < actual.size(); ++i) {
+    if constexpr (std::is_floating_point_v<T>) {
+      // Unstable sorting may permute NaNs with different payloads; only their
+      // placement relative to non-NaN values is part of the contract.
+      if (std::isnan(actual[i]) && std::isnan(expected[i])) continue;
+    }
+    if (!test_same_value(actual[i], expected[i])) {
+      std::fprintf(stderr, "FAIL: unstable mismatch at index %zu\n", i);
+      return false;
+    }
+  }
+  return true;
+}
+
 struct Item
 {
   double score;
@@ -375,7 +471,8 @@ bool test_sorted_skips_element_scratch(std::vector<T> const &input)
 {
   test_counting_state state;
   auto v = input;
-  stdex::stable_radix_sort<Opts>(v.begin(), v.end(), test_counting_alloc<T> { state });
+  stdex::stable_radix_sort<Opts>(
+      v.begin(), v.end(), stdex::radix_key_identity, test_counting_alloc<T> { state });
   return state.allocations == 0 && state.deallocations == 0 && v == input;
 }
 
@@ -384,7 +481,8 @@ bool test_unsorted_allocates_element_scratch(std::vector<T> const &input)
 {
   test_counting_state state;
   auto v = input;
-  stdex::stable_radix_sort<Opts>(v.begin(), v.end(), test_counting_alloc<T> { state });
+  stdex::stable_radix_sort<Opts>(
+      v.begin(), v.end(), stdex::radix_key_identity, test_counting_alloc<T> { state });
   return state.allocations == 1 && state.deallocations == 1;
 }
 
@@ -392,13 +490,13 @@ bool test_unsorted_allocates_element_scratch(std::vector<T> const &input)
 template <stdex::radix_sort_options Opts, typename T>
 std::size_t test_parallel_first_pass_msb(std::vector<T> const &v)
 {
-  using traits = stdex::stable_radix_sort_detail::radix_sort_traits<
-      Opts, T, stdex::stable_radix_sort_detail::radix_key_map_fn>;
-  auto projection = stdex::stable_radix_sort_detail::radix_uint_projection
+  using traits = stdex::radix_sort_detail::radix_sort_traits<
+      Opts, T, stdex::radix_key_identity_fn>;
+  auto projection = stdex::radix_sort_detail::radix_uint_projection
                         .template operator()<Opts.nans_pos_handling>(
-                            std::in_place_type<T>, stdex::stable_radix_sort_detail::radix_key_map);
+                            std::in_place_type<T>, stdex::radix_key_identity);
   using projection_t = decltype(projection);
-  using helper       = stdex::stable_radix_sort_detail::radix_sort_par_helpers<traits, std::allocator<T>, projection_t>;
+  using helper       = stdex::radix_sort_detail::radix_sort_par_helpers<traits, projection_t>;
 
   std::size_t const threads   = static_cast<std::size_t>(::omp_get_max_threads());
   std::size_t const hist_size = threads * traits::num_buckets;
@@ -406,7 +504,7 @@ std::size_t test_parallel_first_pass_msb(std::vector<T> const &v)
   using hist2d_t = typename traits::hist_t (*)[traits::num_buckets];
   auto *hist2d   = reinterpret_cast<hist2d_t>(hist.data());
 
-  stdex::stable_radix_sort_detail::thread_chunk_info const info(threads, v.size() % threads, v.size() / threads);
+  stdex::radix_sort_detail::thread_chunk_info const info(threads, v.size() % threads, v.size() / threads);
   auto const [msb, sorted] = helper::first_pass_scan(v.data(), info, hist2d, projection);
   (void) sorted;
   return msb;
@@ -415,8 +513,8 @@ std::size_t test_parallel_first_pass_msb(std::vector<T> const &v)
 template <stdex::radix_sort_options Opts, typename T>
 std::size_t test_raw_first_pass_msb(std::vector<T> const &v)
 {
-  using traits = stdex::stable_radix_sort_detail::radix_sort_traits<
-      Opts, T, stdex::stable_radix_sort_detail::radix_key_map_fn>;
+  using traits = stdex::radix_sort_detail::radix_sort_traits<
+      Opts, T, stdex::radix_key_identity_fn>;
   typename traits::uint_t combined {};
   for (auto const &x : v) combined |= std::bit_cast<typename traits::uint_t>(x);
   return stdex::highest_one_bit_index(combined);
@@ -484,8 +582,8 @@ struct test_throwing_value
 };
 
 static_assert(std::same_as<test_fancy_alloc<uint32_t>::pointer, test_fancy_ptr<uint32_t>>);
-static_assert(stdex::stable_radix_sort_detail::standard_allocator<test_fancy_alloc<uint32_t>>);
-static_assert(stdex::stable_radix_sort_detail::standard_allocator<test_counting_alloc<uint32_t>>);
+static_assert(stdex::radix_sort_detail::standard_allocator<test_fancy_alloc<uint32_t>>);
+static_assert(stdex::radix_sort_detail::standard_allocator<test_counting_alloc<uint32_t>>);
 
 template <class It>
 concept accepts_default_radix_sort = requires (It first, It last) {
@@ -501,10 +599,10 @@ static_assert(!accepts_default_radix_sort<std::vector<bool>::const_iterator>);
 static_assert(!accepts_default_radix_sort<const uint32_t *>);
 static_assert(!accepts_default_radix_sort<std::reverse_iterator<const uint32_t *>>);
 
-static_assert(stdex::stable_radix_sort_detail::radix_sort_iterator<std::vector<bool>::iterator>);
-static_assert(stdex::stable_radix_sort_detail::radix_sort_iterator<std::deque<bool>::iterator>);
-static_assert(!stdex::stable_radix_sort_detail::radix_sort_iterator<std::vector<bool>::const_iterator>);
-static_assert(!stdex::stable_radix_sort_detail::radix_sort_iterator<const uint32_t *>);
+static_assert(stdex::radix_sort_detail::radix_sort_iterator<std::vector<bool>::iterator>);
+static_assert(stdex::radix_sort_detail::radix_sort_iterator<std::deque<bool>::iterator>);
+static_assert(!stdex::radix_sort_detail::radix_sort_iterator<std::vector<bool>::const_iterator>);
+static_assert(!stdex::radix_sort_detail::radix_sort_iterator<const uint32_t *>);
 
 int g_tests_run    = 0;
 int g_tests_passed = 0;
@@ -675,7 +773,6 @@ static void test_float_nan_positions()
   for (std::size_t i = 0; i < 1000; ++i) v.push_back(std::bit_cast<float>(patterns[i % std::size(patterns)]));
 
   constexpr auto with_nans = [](stdex::radix_sort_options base, stdex::radix_nans_pos_handling pos) {
-    base.nans_assumption   = stdex::radix_nans_assumption::existence;
     base.nans_pos_handling = pos;
     return base;
   };
@@ -1440,7 +1537,8 @@ static void test_fancy_pointer_allocator()
     auto expected = v;
     std::stable_sort(expected.begin(), expected.end());
     test_allocation_stats stats;
-    stdex::stable_radix_sort<kLsdSeqAsc>(v.begin(), v.end(), test_fancy_alloc<uint32_t> { stats });
+    stdex::stable_radix_sort<kLsdSeqAsc>(
+        v.begin(), v.end(), stdex::radix_key_identity, test_fancy_alloc<uint32_t> { stats });
     if (v != expected || stats.allocations != 1 || stats.deallocations != 1) {
       FAIL_MSG("fancy pointer allocator mismatch");
       return;
@@ -1463,8 +1561,8 @@ static void test_fancy_pointer_allocator()
     auto const d_before  = test_tracked_value::destructions;
     test_allocation_stats stats;
     stdex::stable_radix_sort<kMsdSeqAsc>(
-        v.begin(), v.end(), test_fancy_alloc<test_tracked_value> { stats },
-        [](test_tracked_value const &x) { return x.key; });
+        v.begin(), v.end(), [](test_tracked_value const &x) { return x.key; },
+        test_fancy_alloc<test_tracked_value> { stats });
 
     bool sorted = true;
     for (std::size_t i = 0; i < v.size(); ++i) sorted = sorted && (v[i].key == expected[i]);
@@ -1490,8 +1588,8 @@ static void test_fancy_pointer_allocator()
     bool threw = false;
     try {
       stdex::stable_radix_sort<kLsdSeqAsc>(
-          v.begin(), v.end(), test_fancy_alloc<test_throwing_value> { stats },
-          [](test_throwing_value const &x) { return x.key; });
+          v.begin(), v.end(), [](test_throwing_value const &x) { return x.key; },
+          test_fancy_alloc<test_throwing_value> { stats });
     } catch (std::runtime_error const &) {
       threw = true;
     }
@@ -1674,7 +1772,7 @@ static void test_external_sort_buffer()
   std::stable_sort(expected.begin(), expected.end());
 
   stdex::stable_radix_sort<stdex::radix_sort_options {}>(
-      values.begin(), values.end(), std::span<std::uint32_t>(scratch));
+      values.begin(), values.end(), stdex::radix_key_identity, std::span<std::uint32_t>(scratch));
   if (values != expected) {
     FAIL_MSG("external buffer ascending");
     return;
@@ -1682,7 +1780,7 @@ static void test_external_sort_buffer()
 
   std::reverse(values.begin(), values.end());
   stdex::stable_radix_sort<stdex::radix_sort_options {}>(
-      values.begin(), values.end(), std::span<std::uint32_t>(scratch));
+      values.begin(), values.end(), stdex::radix_key_identity, std::span<std::uint32_t>(scratch));
   if (values != expected) {
     FAIL_MSG("external buffer reuse");
     return;
@@ -1691,7 +1789,7 @@ static void test_external_sort_buffer()
   std::vector<std::uint32_t> empty;
   std::vector<std::uint32_t> empty_scratch;
   stdex::stable_radix_sort<stdex::radix_sort_options {}>(
-      empty.begin(), empty.end(), std::span<std::uint32_t>(empty_scratch));
+      empty.begin(), empty.end(), stdex::radix_key_identity, std::span<std::uint32_t>(empty_scratch));
   if (!empty.empty()) {
     FAIL_MSG("external buffer empty");
     return;
@@ -1701,11 +1799,229 @@ static void test_external_sort_buffer()
 }
 
 // ============================================================================
+// MSD single-pass and unstable coverage
+// ============================================================================
+static void test_stable_msd_single_pass()
+{
+  TEST_RADIX(StableMsdSinglePass);
+  bool ok = true;
+
+  ok = test_matches_expected<kMsdSeqAsc>(generateRandom<std::uint8_t>(2000)) && ok;
+  ok = test_matches_expected<kMsdSeqAsc>(generateRandom<std::int8_t>(2000)) && ok;
+  ok = test_matches_expected<kMsdBits16Asc>(generateRandom<std::uint16_t>(2000)) && ok;
+
+#ifdef _OPENMP
+  ok = test_matches_expected<kMsdParAsc>(generateRandom<std::uint8_t>(2000)) && ok;
+  ok = test_matches_expected<kMsdParBits16Asc>(generateRandom<std::uint16_t>(2000)) && ok;
+#endif
+
+  if (!ok) {
+    FAIL_MSG("stable MSD single-pass mismatch");
+    return;
+  }
+  PASS();
+}
+
+static void test_unstable_paths()
+{
+  TEST_RADIX(UnstablePaths);
+  bool ok = true;
+
+  ok = test_matches_expected_unstable<kUnstableAsc>(generateRandom<std::uint8_t>(2000)) && ok;
+  ok = test_matches_expected_unstable<kUnstableAsc>(generateRandom<std::int8_t>(2000)) && ok;
+  ok = test_matches_expected_unstable<kUnstableAsc>(generateRandom<std::uint16_t>(3000)) && ok;
+  ok = test_matches_expected_unstable<kUnstableBits16Asc>(generateRandom<std::uint16_t>(2000)) && ok;
+  ok = test_matches_expected_unstable<kUnstableAsc>(generateRandom<std::uint32_t>(5000)) && ok;
+  ok = test_matches_expected_unstable<kUnstableDesc>(generateRandom<std::int32_t>(5000)) && ok;
+  ok = test_matches_expected_unstable<kUnstableAsc>(generateRandom<std::uint64_t>(5000)) && ok;
+  ok = test_matches_expected_unstable<kUnstableBits16Desc>(generateRandom<std::uint64_t>(5000)) && ok;
+  ok = test_matches_expected_unstable<kUnstableDesc>(generateRandom<float>(3000)) && ok;
+  ok = test_matches_expected_unstable<kUnstableAsc>(generateRandom<double>(3000)) && ok;
+
+  std::vector<float> signed_zeros;
+  for (int i = 0; i < 1000; ++i) signed_zeros.push_back((i % 2 == 0) ? 0.0f : -0.0f);
+  ok = test_matches_expected_unstable<kUnstableAsc>(signed_zeros) && ok;
+  ok = test_matches_expected_unstable<kUnstableDesc>(signed_zeros) && ok;
+
+  // Force the bits16 histogram onto the heap; this also guards the
+  // hist_bytes/stack-threshold calculation.
+  constexpr auto kHeapBits16 = [] {
+    auto opts                         = stdex::radix_sort_options {};
+    opts.sort_stability               = stdex::radix_sort_stability::unstable;
+    opts.bits_per_pass                = stdex::radix_bits_per_pass::bits16;
+    opts.histogram_storage_type       = stdex::radix_histogram_storage_type::uint64;
+    opts.histogram_stack_threshold_bytes = 0;
+    return opts;
+  }();
+  ok = test_matches_expected_unstable<kHeapBits16>(generateRandom<std::uint64_t>(2000)) && ok;
+
+  // Exercise the small-subproblem comparison-sort fallback.
+  constexpr auto kSmallFallback = [] {
+    auto opts                          = stdex::radix_sort_options {};
+    opts.sort_stability                = stdex::radix_sort_stability::unstable;
+    opts.msd_fallback_to_lsd_threshold = 32;
+    return opts;
+  }();
+  ok = test_matches_expected_unstable<kSmallFallback>(generateRandom<std::uint32_t>(10000)) && ok;
+
+  // NaN placement on the unstable path.
+  constexpr auto kUnstableNanFirst = [] {
+    auto opts              = stdex::radix_sort_options {};
+    opts.sort_stability    = stdex::radix_sort_stability::unstable;
+    opts.nans_pos_handling = stdex::radix_nans_pos_handling::at_first;
+    return opts;
+  }();
+  constexpr auto kUnstableNanLast = [] {
+    auto opts              = stdex::radix_sort_options {};
+    opts.sort_stability    = stdex::radix_sort_stability::unstable;
+    opts.nans_pos_handling = stdex::radix_nans_pos_handling::at_last;
+    return opts;
+  }();
+  std::vector<float> nan_values;
+  // Keep signed zero out of the at_first/at_last NaN vectors: those policies
+  // reserve a transformed key slot, while the dedicated signed-zero test
+  // covers the unhandled policy separately.
+  constexpr std::uint32_t nan_patterns[] = {
+    0x00000000U, 0x7F800000U, 0xFF800000U,
+    0x7FC00001U, 0xFFC00000U, 0x0000FFFFU, 0x7F7FFFFFU
+  };
+  for (std::size_t i = 0; i < 1000; ++i) nan_values.push_back(std::bit_cast<float>(nan_patterns[i % std::size(nan_patterns)]));
+  ok = test_matches_expected_unstable<kUnstableNanFirst>(nan_values) && ok;
+  ok = test_matches_expected_unstable<kUnstableNanLast>(nan_values) && ok;
+
+  // Reverse iterator path (ascending on rbegin/rend == descending result).
+  {
+    auto v        = generateRandom<std::int32_t>(2000);
+    auto expected = v;
+    std::sort(expected.begin(), expected.end(), std::greater<> {});
+    stdex::unstable_radix_sort(v.rbegin(), v.rend());
+    ok = (v == expected) && ok;
+  }
+
+  // bool proxy and real-reference paths, including the >16K sort_bool path.
+  {
+    std::vector<bool> v;
+    for (int i = 0; i < 20000; ++i) v.push_back((i * 37) % 5 < 2);
+    auto expected = v;
+    std::sort(expected.begin(), expected.end());
+    stdex::unstable_radix_sort(v.begin(), v.end());
+    ok = (v == expected) && ok;
+  }
+  {
+    std::deque<bool> v;
+    for (int i = 0; i < 20000; ++i) v.push_back((i * 37) % 5 < 2);
+    auto expected = v;
+    std::sort(expected.begin(), expected.end());
+    stdex::unstable_radix_sort(v.begin(), v.end());
+    ok = (v == expected) && ok;
+  }
+
+#ifdef _OPENMP
+  ok = test_matches_expected_unstable<kUnstableParAsc>(generateRandom<std::uint32_t>(20000)) && ok;
+  ok = test_matches_expected_unstable<kUnstableParBits16Asc>(generateRandom<std::uint64_t>(5000)) && ok;
+  {
+    std::vector<bool> v;
+    for (int i = 0; i < 20000; ++i) v.push_back((i * 37) % 5 < 2);
+    auto expected = v;
+    std::sort(expected.begin(), expected.end());
+    stdex::unstable_radix_sort<kUnstableParAsc>(v.begin(), v.end());
+    ok = (v == expected) && ok;
+  }
+#endif
+
+  if (!ok) {
+    FAIL_MSG("unstable radix sort mismatch");
+    return;
+  }
+  PASS();
+}
+
+static void test_unstable_128bit()
+{
+  TEST_RADIX(Unstable128Bit);
+  bool ok = true;
+
+  {
+    auto v        = generate128<stdex::uint128_t>(1000);
+    auto expected = v;
+    std::sort(expected.begin(), expected.end());
+    stdex::unstable_radix_sort(v.begin(), v.end());
+    ok = (v == expected) && ok;
+  }
+  {
+    auto v        = generate128<stdex::int128_t>(1000);
+    auto expected = v;
+    std::sort(expected.begin(), expected.end(), std::greater<> {});
+    constexpr auto kDesc = [] {
+      auto opts        = stdex::radix_sort_options {};
+      opts.sort_order  = stdex::radix_sort_order::descending;
+      return opts;
+    }();
+    stdex::unstable_radix_sort<kDesc>(v.begin(), v.end());
+    ok = (v == expected) && ok;
+  }
+
+  if (!ok) {
+    FAIL_MSG("unstable 128-bit mismatch");
+    return;
+  }
+  PASS();
+}
+
+#ifdef _OPENMP
+static void test_parallel_nested_calls()
+{
+  TEST_RADIX(ParallelNestedCalls);
+  bool ok = true;
+
+  {
+    auto v        = generateRandom<std::uint32_t>(5000);
+    auto expected = v;
+    std::sort(expected.begin(), expected.end());
+#pragma omp parallel num_threads(2)
+    {
+#pragma omp single
+      stdex::stable_radix_sort<kLsdParAsc>(v.begin(), v.end());
+    }
+    ok = (v == expected) && ok;
+  }
+  {
+    auto v        = generateRandom<std::uint32_t>(5000);
+    auto expected = v;
+    std::sort(expected.begin(), expected.end());
+#pragma omp parallel num_threads(2)
+    {
+#pragma omp single
+      stdex::stable_radix_sort<kMsdParAsc>(v.begin(), v.end());
+    }
+    ok = (v == expected) && ok;
+  }
+  {
+    auto v        = generateRandom<std::uint32_t>(5000);
+    auto expected = v;
+    std::sort(expected.begin(), expected.end());
+#pragma omp parallel num_threads(2)
+    {
+#pragma omp single
+      stdex::unstable_radix_sort<kUnstableParAsc>(v.begin(), v.end());
+    }
+    ok = (v == expected) && ok;
+  }
+
+  if (!ok) {
+    FAIL_MSG("nested parallel radix sort mismatch");
+    return;
+  }
+  PASS();
+}
+#endif
+
+// ============================================================================
 // main
 // ============================================================================
 int main()
 {
-  std::printf("=== stable_radix_sort tests ===\n\n");
+  std::printf("=== radix_sort tests ===\n\n");
 
   test_empty();
   test_single_element();
@@ -1747,6 +2063,13 @@ int main()
   test_signed_zero();
   test_fancy_pointer_allocator();
   test_external_sort_buffer();
+
+  test_stable_msd_single_pass();
+  test_unstable_paths();
+  test_unstable_128bit();
+#ifdef _OPENMP
+  test_parallel_nested_calls();
+#endif
 
   test_uint128_keys();
   test_int128_keys();

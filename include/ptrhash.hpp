@@ -49,7 +49,7 @@
 #include "inplace_vector.hpp"
 #include "int128.hpp"
 #include "random.hpp"
-#include "stable_radix_sort.hpp"
+#include "radix_sort.hpp"
 #include "uninitialized_buffer.hpp"
 
 namespace stdex
@@ -1500,7 +1500,7 @@ private:
     hash_buffer_type hashes = make_hash_buffer_(key_count_);
     // Fixed-capacity storage has no allocator-backed fallback, so it always
     // provides the explicit radix buffer instead of letting the sorter allocate.
-    bool const uses_external_radix_buffer = (storage_policy == ptr_hash_storage_policy::stack) || key_count_ > stable_radix_sort_detail::kRadixSortThreshold;
+    bool const uses_external_radix_buffer = (storage_policy == ptr_hash_storage_policy::stack) || key_count_ > kRadixSortThreshold;
     hash_buffer_type radix_sort_buffer = make_hash_buffer_(uses_external_radix_buffer ? key_count_ : std::uint32_t { 0 });
 
     splitmix64 seed_eng(161803); // PI: 314159 / PHI: 161803
@@ -1516,10 +1516,15 @@ private:
         stable_radix_sort<radix_sort_options {}>(
             hashes.data(),
             hashes.data() + key_count_,
+            radix_key_identity,
             std::span<std::uint64_t> { radix_sort_buffer.data(), radix_sort_buffer.size() });
       } else {
         if constexpr (storage_policy == ptr_hash_storage_policy::heap) {
-          stable_radix_sort<radix_sort_options {}>(hashes.data(), hashes.data() + key_count_, rebind_alloc_t<std::uint64_t> { index_table_.get_allocator() });
+          stable_radix_sort<radix_sort_options {}>(
+              hashes.data(),
+              hashes.data() + key_count_,
+              radix_key_identity,
+              rebind_alloc_t<std::uint64_t> { index_table_.get_allocator() });
         } else {
           stable_radix_sort<radix_sort_options {}>(hashes.data(), hashes.data() + key_count_);
         }
