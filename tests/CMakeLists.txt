@@ -64,14 +64,20 @@ stdex_add_test(test_hash_table test_hash_table.cpp
 stdex_add_test(test_hash test_hash.cpp)
 stdex_add_test(test_ptrhash test_ptrhash.cpp)
 stdex_add_test(test_minimal_perfect_hash test_minimal_perfect_hash.cpp)
+
 stdex_add_test(test_inplace_vector test_inplace_vector.cpp)
 stdex_add_test(test_inplace_array test_inplace_array.cpp)
+
+stdex_add_test(test_inline_storage test_inline_storage.cpp)
+stdex_add_test(test_inlined_bitset test_inlined_bitset.cpp)
 stdex_add_test(test_inlined_vector test_inlined_vector.cpp)
 
 stdex_add_test(test_bit test_bit.cpp)
 stdex_add_test(test_fastmod test_fastmod.cpp)
 stdex_add_test(test_int128 test_int128.cpp)
 stdex_add_test(test_fancy_pointer_iterator test_fancy_pointer_iterator.cpp)
+
+stdex_add_test(test_constant_wrapper test_constant_wrapper.cpp)
 
 stdex_add_test(test_union_storage test_union_storage.cpp)
 stdex_add_test(test_variant test_variant.cpp)
@@ -80,9 +86,6 @@ stdex_add_test(test_expected test_expected.cpp)
 
 stdex_add_test(test_uninitialized_algorithms test_uninitialized_algorithms.cpp)
 stdex_add_test(test_uninitialized_buffer test_uninitialized_buffer.cpp)
-
-stdex_add_test(test_inline_storage test_inline_storage.cpp)
-stdex_add_test(test_inlined_bitset test_inlined_bitset.cpp)
 
 # LinnSingleton lives outside include/ and its cross-TU / short-macro checks
 # need several translation units.

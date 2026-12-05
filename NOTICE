@@ -223,6 +223,8 @@ Design references (no code copied)
 
   include/fixed_string.hpp follows P3094R5 ("std::basic_fixed_string").
 
+  include/constant_wrapper.hpp follows P2781R9 ("std::constant_wrapper").
+  
   include/expected.hpp follows P0323R12 ("std::expected"), with P3379R0
   constrained equality and P3413R0 value_or_else.
 
