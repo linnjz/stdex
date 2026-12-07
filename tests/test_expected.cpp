@@ -139,13 +139,73 @@ static_assert(std::is_copy_constructible_v<expected<throwing_move_type, throwing
 static_assert(!std::is_copy_assignable_v<expected<throwing_move_type, throwing_move_type>>);
 static_assert(!std::is_move_assignable_v<expected<throwing_move_type, throwing_move_type>>);
 
+// Non-copyable error: only error_or() and the noexcept observers may be used;
+// value() requires E to be copy constructible ([expected.void.obs]/6).
+struct move_only_error
+{
+  int value;
+  explicit move_only_error(int v = 0)
+      : value(v)
+  {
+  }
+  move_only_error(move_only_error const &)                 = delete;
+  move_only_error &operator= (move_only_error const &)     = delete;
+  move_only_error(move_only_error &&) noexcept             = default;
+  move_only_error &operator= (move_only_error &&) noexcept = default;
+};
+
+// Only invocable with a mutable lvalue error; the const& overloads must lose.
+struct lvalue_or_else_callable
+{
+  expected<int, std::string> operator() (std::string &e) const
+  {
+    return expected<int, std::string>(static_cast<int>(e.size()));
+  }
+};
+
+struct lvalue_transform_error_callable
+{
+  int operator() (std::string &e) const { return static_cast<int>(e.size()); }
+};
+
+struct const_rvalue_or_else_callable
+{
+  expected<int, std::string> operator() (std::string const &&e) const
+  {
+    return expected<int, std::string>(static_cast<int>(e.size()));
+  }
+};
+
+struct const_rvalue_transform_error_callable
+{
+  int operator() (std::string const &&e) const { return static_cast<int>(e.size()); }
+};
+
+struct dual_value_or_else_callable
+{
+  int operator() () const { return 1; }
+  int operator() (std::string const &e) const { return static_cast<int>(e.size()); }
+};
+
 static_assert(std::is_same_v<expected<int, std::string>::value_type, int>);
 static_assert(std::is_same_v<expected<int, std::string>::error_type, std::string>);
 static_assert(std::is_same_v<expected<int, std::string>::unexpected_type, unexpected<std::string>>);
 static_assert(std::is_same_v<expected<int, std::string>::rebind<long>, expected<long, std::string>>);
 static_assert(std::is_same_v<expected<void, int>::value_type, void>);
+static_assert(std::is_same_v<expected<const void, int>::value_type, const void>);
+static_assert(std::is_same_v<expected<volatile void, int>::value_type, volatile void>);
 static_assert(std::is_trivially_destructible_v<expected<int, int>>);
 static_assert(std::is_copy_constructible_v<expected<std::string, int>>);
+
+// P3379: the unexpected comparison must be constrained, not a hard error.
+template <class E>
+concept expected_unexpected_comparable =
+    requires (expected<int, E> const &e, unexpected<int> const &u) { e == u; };
+template <class E>
+concept unexpected_expected_comparable =
+    requires (expected<int, E> const &e, unexpected<int> const &u) { u == e; };
+static_assert(!expected_unexpected_comparable<throwing_move_type>);
+static_assert(!unexpected_expected_comparable<throwing_move_type>);
 
 constexpr int expected_constexpr()
 {
@@ -191,6 +251,14 @@ static void test_value_and_error()
   CHECK(!called);
   CHECK(ev.value_or_else([](std::string const &s) { return static_cast<int>(s.size()); }) == 1);
 
+  // value_or_construct (P3413R0): construct the fallback from ctor args, lazily.
+  CHECK(expected<int, std::string>(3).value_or_construct(9) == 3);
+  CHECK(expected<int, std::string>(unexpect, std::string("x")).value_or_construct(9) == 9);
+  CHECK(expected<std::string, int>(std::string("v")).value_or_construct("z") == "v");
+  CHECK(expected<std::string, int>(unexpect, 1).value_or_construct(3u, 'y') == "yyy");
+  CHECK(expected<std::string, int>(unexpect, 1).value_or_construct({'o', 'k'}) == "ok");
+  CHECK(std::move(ok).value_or_construct(7) == 4); // ok holds 4 -> moved out
+
   bool caught = false;
   try {
     (void) ev.value();
@@ -209,8 +277,9 @@ static void test_value_and_error()
 
   ok = unexpected<std::string>("x");
   CHECK(!ok && ok.error() == "x");
+  CHECK(ok.has_error());
   ok = 3;
-  CHECK(ok.has_value() && *ok == 3);
+  CHECK(ok.has_value() && !ok.has_error() && *ok == 3);
 }
 
 static void test_monadic()
@@ -249,9 +318,11 @@ static void test_void_expected()
   SECTION("expected<void, E>: success / error / monadic");
   void_expected v1;
   CHECK(v1.has_value());
+  CHECK(!v1.has_error());
   v1.value();
   void_expected v2(unexpect, 7);
   CHECK(!v2 && v2.error() == 7);
+  CHECK(v2.has_error());
   v2.emplace();
   CHECK(v2.has_value());
   v2 = unexpected<int>(9);
@@ -265,6 +336,72 @@ static void test_void_expected()
   CHECK(void_expected(unexpect, 2) == unexpected<int>(2));
   CHECK(void_expected(unexpect, 2).transform_error([](int e) { return e + 1; }).error() == 3);
   CHECK(void_expected(unexpect, 2).or_else([](int const &) { return void_expected(); }).has_value());
+}
+
+static void test_move_only_error()
+{
+  SECTION("expected: move-only error type");
+  // error_or() && and the noexcept observers only require movability.
+  expected<void, move_only_error> verr(unexpect, 7);
+  CHECK(std::move(verr).error_or(move_only_error(3)).value == 7);
+
+  expected<void, move_only_error> vok;
+  CHECK(std::move(vok).error_or(move_only_error(3)).value == 3);
+
+  expected<int, move_only_error> terr(unexpect, 5);
+  CHECK(std::move(terr).error().value == 5);
+}
+
+static void test_lvalue_callables()
+{
+  SECTION("expected: lvalue-only / const-rvalue-only callables");
+  expected<int, std::string> e(unexpect, "abc");
+  CHECK(*e.or_else(lvalue_or_else_callable {}) == 3);
+  CHECK(e.transform_error(lvalue_transform_error_callable {}).error() == 3);
+  CHECK(!e.has_value() && e.error() == "abc");
+
+  CHECK(*std::move(std::as_const(e)).or_else(const_rvalue_or_else_callable {}) == 3);
+  CHECK(std::move(std::as_const(e)).transform_error(const_rvalue_transform_error_callable {}).error() == 3);
+
+  expected<void, std::string> ve(unexpect, "abcd");
+  CHECK(ve.or_else([](std::string &s) { return expected<void, std::string>(unexpect, s.substr(0, 2)); }).error() == "ab");
+  CHECK(ve.transform_error([](std::string &s) { return static_cast<int>(s.size()); }).error() == 4);
+  CHECK(std::move(std::as_const(ve)).or_else([](std::string const &&) { return expected<void, std::string>(); }).has_value());
+  CHECK(std::move(std::as_const(ve)).transform_error([](std::string const &&s) { return static_cast<int>(s.size()); }).error() == 4);
+
+  // Both forms are invocable: the error-fed form wins (no overload ambiguity).
+  CHECK(expected<int, std::string>(unexpect, "abc").value_or_else(dual_value_or_else_callable {}) == 3);
+}
+
+static void test_cv_void_expected()
+{
+  SECTION("expected: cv void partial specialization");
+  expected<const void, int> v;
+  CHECK(v.has_value());
+
+  expected<const void, int> e(unexpect, 4);
+  CHECK(!e.has_value() && e.error() == 4);
+  CHECK(std::move(e).error_or(7) == 4);
+  CHECK(e.transform_error([](int x) { return x + 1; }).error() == 5);
+
+  expected<const void, int> cvfrom = expected<void, int>(unexpect, 6);
+  CHECK(!cvfrom.has_value() && cvfrom.error() == 6);
+  expected<void, int> vfrom = expected<const void, int>(unexpect, 8);
+  CHECK(!vfrom.has_value() && vfrom.error() == 8);
+  CHECK(expected<const void, int>() == expected<void, int>());
+
+  expected<const void, int> oe(unexpect, 1);
+  CHECK(oe.or_else([](int &) { return expected<const void, int>(); }).has_value());
+
+  expected<const void, int> s1(unexpect, 1);
+  expected<const void, int> s2(unexpect, 2);
+  swap(s1, s2);
+  CHECK(s1.error() == 2 && s2.error() == 1);
+
+  expected<volatile void, int> vv;
+  CHECK(vv.has_value());
+  vv = unexpected<int>(3);
+  CHECK(!vv.has_value() && vv.error() == 3);
 }
 
 static void test_standard_parity()
@@ -410,6 +547,9 @@ int main()
   test_monadic();
   test_comparison_swap();
   test_void_expected();
+  test_move_only_error();
+  test_lvalue_callables();
+  test_cv_void_expected();
   test_standard_parity();
   test_fuzz_expected();
   test_exception_safety();

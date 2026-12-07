@@ -31,12 +31,53 @@
 
 #include "union_storage.hpp" // union_storage
 
+/// expected is [[nodiscard]] by default so an unobserved result cannot be
+/// silently dropped. Define this before inclusion for std::expected-compatible
+/// (discardable) behavior.
+#if defined(STDEX_EXPECTED_NO_NODISCARD)
+#  define STDEX_EXPECTED_NODISCARD
+#else
+#  define STDEX_EXPECTED_NODISCARD [[nodiscard]]
+#endif
+
+/// operator*/operator->/error() keep their standard precondition contract.
+/// In debug builds it is an assert; defining STDEX_EXPECTED_HARDENING turns it
+/// into an unconditional abort so release builds fail fast instead of invoking UB.
+#if defined(STDEX_EXPECTED_HARDENING)
+#  define STDEX_EXPECTED_CHECK(expr) ((expr) ? static_cast<void>(0) : std::abort())
+#else
+#  define STDEX_EXPECTED_CHECK(expr) assert(expr)
+#endif
+
 namespace stdex
 {
 template <class E>
 class unexpected;
 template <class T, class E>
 class expected;
+
+namespace expected_detail
+{
+template <class T>
+struct is_unexpected : std::false_type
+{
+};
+
+template <class E>
+struct is_unexpected<unexpected<E>> : std::true_type
+{
+};
+
+template <class T>
+inline constexpr bool is_unexpected_v = is_unexpected<std::remove_cvref_t<T>>::value;
+
+/// E must be a cv-unqualified, non-array object type and not an unexpected
+/// specialization ([expected.un.general]).
+template <class E>
+inline constexpr bool is_valid_error_type =
+    std::is_object_v<E> && !std::is_array_v<E> && !std::is_const_v<E> && !std::is_volatile_v<E> &&
+    !is_unexpected_v<E>;
+} // namespace expected_detail
 
 /// Tag selecting the unexpected (error) constructor.
 struct unexpect_t
@@ -86,7 +127,8 @@ public:
 template <class E>
 class unexpected
 {
-  static_assert(!std::is_reference_v<E> && !std::is_array_v<E>, "unexpected<E> requires a non-reference, non-array E");
+  static_assert(expected_detail::is_valid_error_type<E>,
+                "unexpected<E> requires a cv-unqualified, non-array object type that is not an unexpected specialization");
 
   E err_;
 
@@ -159,18 +201,6 @@ struct is_expected<expected<T, E>> : std::true_type
 template <class T>
 inline constexpr bool is_expected_v = is_expected<std::remove_cvref_t<T>>::value;
 
-template <class T>
-struct is_unexpected : std::false_type
-{
-};
-
-template <class E>
-struct is_unexpected<unexpected<E>> : std::true_type
-{
-};
-template <class T>
-inline constexpr bool is_unexpected_v = is_unexpected<std::remove_cvref_t<T>>::value;
-
 /// True iff X exposes an `error_type` equal to E. Enforces that and_then's
 /// returned expected shares this expected's error type, SFINAE-safely (an
 /// X without error_type yields false rather than a hard error).
@@ -184,10 +214,12 @@ struct same_error_type<X, E, std::void_t<typename X::error_type>> : std::is_same
 };
 
 template <class E>
-[[noreturn]] inline void throw_bad_expected_access(E e)
+[[noreturn]] inline void throw_bad_expected_access(E &&e)
 {
-#if defined(_CPPUNWIND) || defined(__EXCEPTIONS)
-  throw bad_expected_access<std::remove_cv_t<E>>(std::move(e));
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
+  // Callers enforce E's copy-constructibility; [except.throw]/5 requires the
+  // exception type to be copy-initializable from a const lvalue.
+  throw bad_expected_access<std::remove_cvref_t<E>>(std::forward<E>(e));
 #else
   (void) e;
   std::abort();
@@ -205,15 +237,15 @@ template <class E>
  * the object unchanged (strong exception guarantee) whenever the alternatives allow it.
  */
 template <class T, class E>
-class expected
+class STDEX_EXPECTED_NODISCARD expected
 {
   static_assert(!std::is_reference_v<T>, "expected<T,E> requires non-reference T");
   static_assert(!std::is_function_v<T> && !std::is_array_v<T>, "expected<T,E> requires a non-function, non-array T");
-  static_assert(!std::is_reference_v<E>, "expected<T,E> requires non-reference E");
-  static_assert(!std::is_array_v<E>, "expected<T,E> requires a non-array E");
   static_assert(!std::is_same_v<std::remove_cv_t<T>, std::in_place_t>, "T must not be std::in_place_t");
   static_assert(!std::is_same_v<std::remove_cv_t<T>, unexpect_t>, "T must not be unexpect_t");
-  static_assert(!expected_detail::is_unexpected_v<std::remove_cv_t<E>>, "E must not be an unexpected specialization");
+  static_assert(!expected_detail::is_unexpected_v<T>, "T must not be an unexpected specialization");
+  static_assert(expected_detail::is_valid_error_type<E>,
+                "expected<T,E> requires E to be a cv-unqualified, non-array object type that is not an unexpected specialization");
 
   static constexpr std::size_t val_index = 0;
   static constexpr std::size_t err_index = 1;
@@ -474,42 +506,43 @@ public:
 
   /// ---- observers ----
   constexpr bool has_value() const noexcept { return s_.index() == val_index; }
+  constexpr bool has_error() const noexcept { return !has_value(); }
 
   constexpr explicit operator bool() const noexcept { return has_value(); }
 
   [[nodiscard]] constexpr T const *operator->() const noexcept
   {
-    assert(has_value());
+    STDEX_EXPECTED_CHECK(has_value());
     return std::addressof(s_.template get<val_index>());
   }
 
   [[nodiscard]] constexpr T *operator->() noexcept
   {
-    assert(has_value());
+    STDEX_EXPECTED_CHECK(has_value());
     return std::addressof(s_.template get<val_index>());
   }
 
   [[nodiscard]] constexpr T const &operator* () const & noexcept
   {
-    assert(has_value());
+    STDEX_EXPECTED_CHECK(has_value());
     return s_.template get<val_index>();
   }
 
   [[nodiscard]] constexpr T &operator* () & noexcept
   {
-    assert(has_value());
+    STDEX_EXPECTED_CHECK(has_value());
     return s_.template get<val_index>();
   }
 
   [[nodiscard]] constexpr T &&operator* () && noexcept
   {
-    assert(has_value());
+    STDEX_EXPECTED_CHECK(has_value());
     return std::move(s_.template get<val_index>());
   }
 
   [[nodiscard]] constexpr T const &&operator* () const && noexcept
   {
-    assert(has_value());
+    STDEX_EXPECTED_CHECK(has_value());
     return std::move(s_.template get<val_index>());
   }
 
@@ -533,7 +566,8 @@ public:
 
   [[nodiscard]] constexpr T &&value() &&
   {
-    static_assert(std::is_move_constructible_v<E>, "expected::value() &&: E must be move constructible");
+    static_assert(std::is_copy_constructible_v<E> && std::is_move_constructible_v<E>,
+                  "expected::value() &&: E must be copy- and move-constructible");
     if (!has_value()) [[unlikely]] {
       expected_detail::throw_bad_expected_access(std::move(s_.template get<err_index>()));
     }
@@ -543,6 +577,7 @@ public:
   [[nodiscard]] constexpr T const &&value() const &&
   {
     static_assert(std::is_copy_constructible_v<E>, "expected::value() const&&: E must be copy constructible");
+    static_assert(std::is_constructible_v<E, const E&&>, "expected::value() const&&: E must be constructible from const E&&");
     if (!has_value()) [[unlikely]] {
       expected_detail::throw_bad_expected_access(std::move(s_.template get<err_index>()));
     }
@@ -551,25 +586,25 @@ public:
 
   [[nodiscard]] constexpr E const &error() const & noexcept
   {
-    assert(!has_value());
+    STDEX_EXPECTED_CHECK(!has_value());
     return s_.template get<err_index>();
   }
 
   [[nodiscard]] constexpr E &error() & noexcept
   {
-    assert(!has_value());
+    STDEX_EXPECTED_CHECK(!has_value());
     return s_.template get<err_index>();
   }
 
   [[nodiscard]] constexpr E &&error() && noexcept
   {
-    assert(!has_value());
+    STDEX_EXPECTED_CHECK(!has_value());
     return std::move(s_.template get<err_index>());
   }
 
   [[nodiscard]] constexpr E const &&error() const && noexcept
   {
-    assert(!has_value());
+    STDEX_EXPECTED_CHECK(!has_value());
     return std::move(s_.template get<err_index>());
   }
 
@@ -601,54 +636,97 @@ public:
     return std::forward<U>(default_value);
   }
 
+  /// ---- value_or_construct (P3413R0): construct the fallback in place from
+  /// constructor arguments, only on the no-value path (companion to
+  /// value_or_else). Building directly from args constructs the fallback in
+  /// place, avoiding an intermediate temporary T that would then be moved. ----
+  template <class... Args>
+  [[nodiscard]] constexpr T value_or_construct(Args &&...args) const &
+  {
+    static_assert(std::is_copy_constructible_v<T>, "expected::value_or_construct: T must be copy constructible");
+    static_assert(std::is_constructible_v<T, Args...>,
+                  "expected::value_or_construct: T must be constructible from Args (P3413R0)");
+    if (has_value()) {
+      return s_.template get<val_index>();
+    }
+    return T(std::forward<Args>(args)...);
+  }
+
+  template <class... Args>
+  [[nodiscard]] constexpr T value_or_construct(Args &&...args) &&
+  {
+    static_assert(std::is_move_constructible_v<T>, "expected::value_or_construct: T must be move constructible");
+    static_assert(std::is_constructible_v<T, Args...>,
+                  "expected::value_or_construct: T must be constructible from Args (P3413R0)");
+    if (has_value()) {
+      return std::move(s_.template get<val_index>());
+    }
+    return T(std::forward<Args>(args)...);
+  }
+
+  template <class U, class... Args>
+  [[nodiscard]] constexpr T value_or_construct(std::initializer_list<U> il, Args &&...args) const &
+  {
+    static_assert(std::is_copy_constructible_v<T>, "expected::value_or_construct: T must be copy constructible");
+    static_assert(std::is_constructible_v<T, std::initializer_list<U> &, Args...>,
+                  "expected::value_or_construct: T must be constructible from (initializer_list, Args) (P3413R0)");
+    if (has_value()) {
+      return s_.template get<val_index>();
+    }
+    return T(il, std::forward<Args>(args)...);
+  }
+
+  template <class U, class... Args>
+  [[nodiscard]] constexpr T value_or_construct(std::initializer_list<U> il, Args &&...args) &&
+  {
+    static_assert(std::is_move_constructible_v<T>, "expected::value_or_construct: T must be move constructible");
+    static_assert(std::is_constructible_v<T, std::initializer_list<U> &, Args...>,
+                  "expected::value_or_construct: T must be constructible from (initializer_list, Args) (P3413R0)");
+    if (has_value()) {
+      return std::move(s_.template get<val_index>());
+    }
+    return T(il, std::forward<Args>(args)...);
+  }
+
   /// ---- value_or_else (P3413R0): lazy fallback. Accepts either a nullary
-  /// callable (as proposed by P3413) or an error-fed callable f(error()). ----
+  /// callable (as proposed by P3413) or an error-fed callable f(error());
+  /// the error-fed form wins when both are invocable. ----
   template <class F>
-  requires (std::invocable<F> && !std::invocable<F, E const &>)
+  requires (std::invocable<F> || std::invocable<F, E const &>)
   [[nodiscard]] constexpr T value_or_else(F &&f) const &
   {
     static_assert(std::is_copy_constructible_v<T>, "expected::value_or_else: T must be copy constructible");
     if (has_value()) {
       return s_.template get<val_index>();
     }
-    return std::invoke(std::forward<F>(f));
+    if constexpr (std::invocable<F, E const &>) {
+      static_assert(std::is_convertible_v<std::invoke_result_t<F, E const &>, T>,
+                    "expected::value_or_else: f(error()) must be convertible to T (P3413R0)");
+      return std::invoke(std::forward<F>(f), s_.template get<err_index>());
+    } else {
+      static_assert(std::is_convertible_v<std::invoke_result_t<F>, T>,
+                    "expected::value_or_else: f() must be convertible to T (P3413R0)");
+      return std::invoke(std::forward<F>(f));
+    }
   }
 
   template <class F>
-  requires (std::invocable<F> && !std::invocable<F, E &&>)
+  requires (std::invocable<F> || std::invocable<F, E &&>)
   [[nodiscard]] constexpr T value_or_else(F &&f) &&
   {
     static_assert(std::is_move_constructible_v<T>, "expected::value_or_else: T must be move constructible");
     if (has_value()) {
       return std::move(s_.template get<val_index>());
     }
-    return std::invoke(std::forward<F>(f));
-  }
-
-  template <class F>
-  requires std::invocable<F, E const &>
-  [[nodiscard]] constexpr T value_or_else(F &&f) const &
-  {
-    static_assert(std::is_copy_constructible_v<T>, "expected::value_or_else: T must be copy constructible");
-    static_assert(std::is_convertible_v<std::invoke_result_t<F, E const &>, T>,
-                  "expected::value_or_else: f(error()) must be convertible to T (P3413R0)");
-    if (has_value()) {
-      return s_.template get<val_index>();
+    if constexpr (std::invocable<F, E &&>) {
+      static_assert(std::is_convertible_v<std::invoke_result_t<F, E &&>, T>,
+                    "expected::value_or_else: f(error()) must be convertible to T (P3413R0)");
+      return std::invoke(std::forward<F>(f), std::move(s_.template get<err_index>()));
+    } else {
+      static_assert(std::is_convertible_v<std::invoke_result_t<F>, T>,
+                    "expected::value_or_else: f() must be convertible to T (P3413R0)");
+      return std::invoke(std::forward<F>(f));
     }
-    return std::invoke(std::forward<F>(f), s_.template get<err_index>());
-  }
-
-  template <class F>
-  requires std::invocable<F, E &&>
-  [[nodiscard]] constexpr T value_or_else(F &&f) &&
-  {
-    static_assert(std::is_move_constructible_v<T>, "expected::value_or_else: T must be move constructible");
-    static_assert(std::is_convertible_v<std::invoke_result_t<F, E &&>, T>,
-                  "expected::value_or_else: f(error()) must be convertible to T (P3413R0)");
-    if (has_value()) {
-      return std::move(s_.template get<val_index>());
-    }
-    return std::invoke(std::forward<F>(f), std::move(s_.template get<err_index>()));
   }
 
   template <class G = E>
@@ -795,7 +873,20 @@ public:
   }
 
   template <class F>
-  requires (std::is_copy_constructible_v<T>)
+  requires (std::is_constructible_v<T, T &>)
+  [[nodiscard]] constexpr auto or_else(F &&f) &
+  {
+    using result_t = std::remove_cvref_t<std::invoke_result_t<F, E &>>;
+    static_assert(expected_detail::is_expected_v<result_t>, "expected::or_else: f must return an expected");
+    static_assert(std::is_same_v<typename result_t::value_type, T>, "expected::or_else: f's expected must have value type T");
+    if (has_value()) {
+      return result_t(std::in_place, s_.template get<val_index>());
+    }
+    return std::invoke(std::forward<F>(f), s_.template get<err_index>());
+  }
+
+  template <class F>
+  requires (std::is_constructible_v<T, T const &>)
   [[nodiscard]] constexpr auto or_else(F &&f) const &
   {
     using result_t = std::remove_cvref_t<std::invoke_result_t<F, E const &>>;
@@ -808,7 +899,7 @@ public:
   }
 
   template <class F>
-  requires (std::is_move_constructible_v<T>)
+  requires (std::is_constructible_v<T, T &&>)
   [[nodiscard]] constexpr auto or_else(F &&f) &&
   {
     using result_t = std::remove_cvref_t<std::invoke_result_t<F, E &&>>;
@@ -821,10 +912,27 @@ public:
   }
 
   template <class F>
-  requires (std::is_copy_constructible_v<T>)
-  [[nodiscard]] constexpr auto transform_error(F &&f) const &
+  requires (std::is_constructible_v<T, T const &&>)
+  [[nodiscard]] constexpr auto or_else(F &&f) const &&
   {
-    using result_t = std::remove_cv_t<std::invoke_result_t<F, E const &>>;
+    using result_t = std::remove_cvref_t<std::invoke_result_t<F, E const &&>>;
+    static_assert(expected_detail::is_expected_v<result_t>, "expected::or_else: f must return an expected");
+    static_assert(std::is_same_v<typename result_t::value_type, T>, "expected::or_else: f's expected must have value type T");
+    if (has_value()) {
+      return result_t(std::in_place, std::move(s_.template get<val_index>()));
+    }
+    return std::invoke(std::forward<F>(f), std::move(s_.template get<err_index>()));
+  }
+
+  template <class F>
+  requires (std::is_constructible_v<T, T &>)
+  [[nodiscard]] constexpr auto transform_error(F &&f) &
+  {
+    static_assert(std::invocable<F, E &>,
+                  "expected::transform_error: F must be invocable with E&");
+    using result_t = std::remove_cv_t<std::invoke_result_t<F, E &>>;
+    static_assert(expected_detail::is_valid_error_type<result_t>,
+                  "expected::transform_error: result of f(error()) must be a valid error type");
     if (has_value()) {
       return expected<T, result_t>(std::in_place, s_.template get<val_index>());
     }
@@ -833,10 +941,46 @@ public:
   }
 
   template <class F>
-  requires (std::is_move_constructible_v<T>)
+  requires (std::is_constructible_v<T, T const &>)
+  [[nodiscard]] constexpr auto transform_error(F &&f) const &
+  {
+    static_assert(std::invocable<F, E const &>,
+                  "expected::transform_error: F must be invocable with E const&");
+    using result_t = std::remove_cv_t<std::invoke_result_t<F, E const &>>;
+    static_assert(expected_detail::is_valid_error_type<result_t>,
+                  "expected::transform_error: result of f(error()) must be a valid error type");
+    if (has_value()) {
+      return expected<T, result_t>(std::in_place, s_.template get<val_index>());
+    }
+    return expected<T, result_t>(union_storage_detail::from_invoke_t<err_index> {}, std::forward<F>(f),
+                                 s_.template get<err_index>());
+  }
+
+  template <class F>
+  requires (std::is_constructible_v<T, T &&>)
   [[nodiscard]] constexpr auto transform_error(F &&f) &&
   {
+    static_assert(std::invocable<F, E &&>,
+                  "expected::transform_error: F must be invocable with E&&");
     using result_t = std::remove_cv_t<std::invoke_result_t<F, E &&>>;
+    static_assert(expected_detail::is_valid_error_type<result_t>,
+                  "expected::transform_error: result of f(error()) must be a valid error type");
+    if (has_value()) {
+      return expected<T, result_t>(std::in_place, std::move(s_.template get<val_index>()));
+    }
+    return expected<T, result_t>(union_storage_detail::from_invoke_t<err_index> {}, std::forward<F>(f),
+                                 std::move(s_.template get<err_index>()));
+  }
+
+  template <class F>
+  requires (std::is_constructible_v<T, T const &&>)
+  [[nodiscard]] constexpr auto transform_error(F &&f) const &&
+  {
+    static_assert(std::invocable<F, E const &&>,
+                  "expected::transform_error: F must be invocable with E const&&");
+    using result_t = std::remove_cv_t<std::invoke_result_t<F, E const &&>>;
+    static_assert(expected_detail::is_valid_error_type<result_t>,
+                  "expected::transform_error: result of f(error()) must be a valid error type");
     if (has_value()) {
       return expected<T, result_t>(std::in_place, std::move(s_.template get<val_index>()));
     }
@@ -950,17 +1094,17 @@ private:
 };
 
 /**
- * @brief expected<void, E>: the success side carries no state, only success/failure.
+ * @brief expected<T, E> for cv void T: the success side carries no state, only success/failure.
  *
  * Uses union_storage<E> for storage. Here "engaged (index 0)" means an error is present,
  * and "valueless" means success.
  */
-template <class E>
-class expected<void, E>
+template <class T, class E>
+requires (std::is_void_v<T>)
+class STDEX_EXPECTED_NODISCARD expected<T, E>
 {
-  static_assert(!std::is_reference_v<E>, "expected<void,E> requires non-reference E");
-  static_assert(!std::is_array_v<E>, "expected<void,E> requires a non-array E");
-  static_assert(!expected_detail::is_unexpected_v<std::remove_cv_t<E>>, "E must not be an unexpected specialization");
+  static_assert(expected_detail::is_valid_error_type<E>,
+                "expected<T,E> requires E to be a cv-unqualified, non-array object type that is not an unexpected specialization");
 
   static constexpr std::size_t err_index = 0;
 
@@ -978,7 +1122,7 @@ class expected<void, E>
   }
 
 public:
-  using value_type      = void;
+  using value_type      = T;
   using error_type      = E;
   using unexpected_type = unexpected<E>;
 
@@ -993,9 +1137,11 @@ public:
   constexpr expected(expected const &) = default;
   constexpr expected(expected &&)      = default;
 
-  template <class G>
-  requires (!std::is_same_v<G, E>) && std::is_constructible_v<E, G const &>
-  constexpr explicit(!std::is_convertible_v<G const &, E>) expected(expected<void, G> const &other)
+  template <class U, class G>
+  requires (std::is_void_v<U>) &&
+           (!std::is_same_v<U, T> || !std::is_same_v<G, E>) &&
+           std::is_constructible_v<E, G const &>
+  constexpr explicit(!std::is_convertible_v<G const &, E>) expected(expected<U, G> const &other)
       : s_()
   {
     if (!other.has_value()) {
@@ -1003,9 +1149,11 @@ public:
     }
   }
 
-  template <class G>
-  requires (!std::is_same_v<G, E>) && std::is_constructible_v<E, G>
-  constexpr explicit(!std::is_convertible_v<G, E>) expected(expected<void, G> &&other)
+  template <class U, class G>
+  requires (std::is_void_v<U>) &&
+           (!std::is_same_v<U, T> || !std::is_same_v<G, E>) &&
+           std::is_constructible_v<E, G>
+  constexpr explicit(!std::is_convertible_v<G, E>) expected(expected<U, G> &&other)
       : s_()
   {
     if (!other.has_value()) {
@@ -1132,45 +1280,55 @@ public:
   }
 
   constexpr bool has_value() const noexcept { return s_.valueless(); }
+  constexpr bool has_error() const noexcept { return !has_value(); }
 
   constexpr explicit operator bool() const noexcept { return has_value(); }
 
-  constexpr void value() const
+  constexpr void value() const &
   {
-    static_assert(std::is_copy_constructible_v<E>, "expected<void,E>::value: E must be copy constructible");
+    static_assert(std::is_copy_constructible_v<E>, "expected<void,E>::value() const&: E must be copy constructible");
     if (!has_value()) [[unlikely]] {
       expected_detail::throw_bad_expected_access(s_.template get<err_index>());
     }
   }
 
-  constexpr void operator* () const noexcept { }
+  constexpr void value() &&
+  {
+    static_assert(std::is_copy_constructible_v<E> && std::is_move_constructible_v<E>,
+                  "expected<void,E>::value() &&: E must be copy- and move-constructible");
+    if (!has_value()) [[unlikely]] {
+      expected_detail::throw_bad_expected_access(std::move(s_.template get<err_index>()));
+    }
+  }
+
+  constexpr void operator* () const noexcept { STDEX_EXPECTED_CHECK(has_value()); }
 
   constexpr E &error() & noexcept
   {
-    assert(!has_value());
+    STDEX_EXPECTED_CHECK(!has_value());
     return s_.template get<err_index>();
   }
 
   constexpr E const &error() const & noexcept
   {
-    assert(!has_value());
+    STDEX_EXPECTED_CHECK(!has_value());
     return s_.template get<err_index>();
   }
 
   constexpr E &&error() && noexcept
   {
-    assert(!has_value());
+    STDEX_EXPECTED_CHECK(!has_value());
     return std::move(s_.template get<err_index>());
   }
 
   constexpr E const &&error() const && noexcept
   {
-    assert(!has_value());
+    STDEX_EXPECTED_CHECK(!has_value());
     return std::move(s_.template get<err_index>());
   }
 
   template <class G = E>
-  [[nodiscard]] constexpr E error_or(G &&default_value) const
+  [[nodiscard]] constexpr E error_or(G &&default_value) const &
   {
     static_assert(std::is_copy_constructible_v<E>, "expected<void>::error_or: E must be copy constructible");
     static_assert(std::is_convertible_v<G, E>, "expected<void>::error_or: G must be convertible to E (LWG-4281/4406)");
@@ -1178,6 +1336,17 @@ public:
       return std::forward<G>(default_value);
     }
     return s_.template get<err_index>();
+  }
+
+  template <class G = E>
+  [[nodiscard]] constexpr E error_or(G &&default_value) &&
+  {
+    static_assert(std::is_move_constructible_v<E>, "expected<void>::error_or: E must be move constructible");
+    static_assert(std::is_convertible_v<G, E>, "expected<void>::error_or: G must be convertible to E (LWG-4281/4406)");
+    if (has_value()) {
+      return std::forward<G>(default_value);
+    }
+    return std::move(s_.template get<err_index>());
   }
 
   constexpr void emplace() noexcept
@@ -1321,12 +1490,25 @@ public:
   }
 
   template <class F>
+  [[nodiscard]] constexpr auto or_else(F &&f) &
+  {
+    using result_t = std::remove_cvref_t<std::invoke_result_t<F, E &>>;
+    static_assert(expected_detail::is_expected_v<result_t>, "expected<void>::or_else: f must return an expected");
+    static_assert(std::is_same_v<typename result_t::value_type, T>,
+                  "expected<void>::or_else: f's expected must have value type T");
+    if (has_value()) {
+      return result_t {};
+    }
+    return std::invoke(std::forward<F>(f), s_.template get<err_index>());
+  }
+
+  template <class F>
   [[nodiscard]] constexpr auto or_else(F &&f) const &
   {
     using result_t = std::remove_cvref_t<std::invoke_result_t<F, E const &>>;
     static_assert(expected_detail::is_expected_v<result_t>, "expected<void>::or_else: f must return an expected");
-    static_assert(std::is_same_v<typename result_t::value_type, void>,
-                  "expected<void>::or_else: f's expected must have value type void");
+    static_assert(std::is_same_v<typename result_t::value_type, T>,
+                  "expected<void>::or_else: f's expected must have value type T");
     if (has_value()) {
       return result_t {};
     }
@@ -1338,8 +1520,8 @@ public:
   {
     using result_t = std::remove_cvref_t<std::invoke_result_t<F, E &&>>;
     static_assert(expected_detail::is_expected_v<result_t>, "expected<void>::or_else: f must return an expected");
-    static_assert(std::is_same_v<typename result_t::value_type, void>,
-                  "expected<void>::or_else: f's expected must have value type void");
+    static_assert(std::is_same_v<typename result_t::value_type, T>,
+                  "expected<void>::or_else: f's expected must have value type T");
     if (has_value()) {
       return result_t {};
     }
@@ -1347,41 +1529,94 @@ public:
   }
 
   template <class F>
+  [[nodiscard]] constexpr auto or_else(F &&f) const &&
+  {
+    using result_t = std::remove_cvref_t<std::invoke_result_t<F, E const &&>>;
+    static_assert(expected_detail::is_expected_v<result_t>, "expected<void>::or_else: f must return an expected");
+    static_assert(std::is_same_v<typename result_t::value_type, T>,
+                  "expected<void>::or_else: f's expected must have value type T");
+    if (has_value()) {
+      return result_t {};
+    }
+    return std::invoke(std::forward<F>(f), std::move(s_.template get<err_index>()));
+  }
+
+  template <class F>
+  [[nodiscard]] constexpr auto transform_error(F &&f) &
+  {
+    static_assert(std::invocable<F, E &>,
+                  "expected::transform_error: F must be invocable with E&");
+    using result_t = std::remove_cv_t<std::invoke_result_t<F, E &>>;
+    static_assert(expected_detail::is_valid_error_type<result_t>,
+                  "expected::transform_error: result of f(error()) must be a valid error type");
+    if (has_value()) {
+      return expected<T, result_t>();
+    }
+    return expected<T, result_t>(union_storage_detail::from_invoke_t<0> {}, std::forward<F>(f),
+                                 s_.template get<err_index>());
+  }
+
+  template <class F>
   [[nodiscard]] constexpr auto transform_error(F &&f) const &
   {
+    static_assert(std::invocable<F, E const &>,
+                  "expected::transform_error: F must be invocable with E const&");
     using result_t = std::remove_cv_t<std::invoke_result_t<F, E const &>>;
+    static_assert(expected_detail::is_valid_error_type<result_t>,
+                  "expected::transform_error: result of f(error()) must be a valid error type");
     if (has_value()) {
-      return expected<void, result_t>();
+      return expected<T, result_t>();
     }
-    return expected<void, result_t>(union_storage_detail::from_invoke_t<0> {}, std::forward<F>(f),
-                                    s_.template get<err_index>());
+    return expected<T, result_t>(union_storage_detail::from_invoke_t<0> {}, std::forward<F>(f),
+                                 s_.template get<err_index>());
   }
 
   template <class F>
   [[nodiscard]] constexpr auto transform_error(F &&f) &&
   {
+    static_assert(std::invocable<F, E &&>,
+                  "expected::transform_error: F must be invocable with E&&");
     using result_t = std::remove_cv_t<std::invoke_result_t<F, E &&>>;
+    static_assert(expected_detail::is_valid_error_type<result_t>,
+                  "expected::transform_error: result of f(error()) must be a valid error type");
     if (has_value()) {
-      return expected<void, result_t>();
+      return expected<T, result_t>();
     }
-    return expected<void, result_t>(union_storage_detail::from_invoke_t<0> {}, std::forward<F>(f),
-                                    std::move(s_.template get<err_index>()));
+    return expected<T, result_t>(union_storage_detail::from_invoke_t<0> {}, std::forward<F>(f),
+                                 std::move(s_.template get<err_index>()));
+  }
+
+  template <class F>
+  [[nodiscard]] constexpr auto transform_error(F &&f) const &&
+  {
+    static_assert(std::invocable<F, E const &&>,
+                  "expected::transform_error: F must be invocable with E const&&");
+    using result_t = std::remove_cv_t<std::invoke_result_t<F, E const &&>>;
+    static_assert(expected_detail::is_valid_error_type<result_t>,
+                  "expected::transform_error: result of f(error()) must be a valid error type");
+    if (has_value()) {
+      return expected<T, result_t>();
+    }
+    return expected<T, result_t>(union_storage_detail::from_invoke_t<0> {}, std::forward<F>(f),
+                                 std::move(s_.template get<err_index>()));
   }
 
 private:
   storage_type s_;
 };
 
-template <class E>
-constexpr void swap(expected<void, E> &lhs, expected<void, E> &rhs) noexcept(noexcept(lhs.swap(rhs)))
-requires (std::is_swappable_v<E> && std::is_move_constructible_v<E>)
+template <class T, class E>
+requires (std::is_void_v<T>) &&
+         (std::is_swappable_v<E> && std::is_move_constructible_v<E>)
+constexpr void swap(expected<T, E> &lhs, expected<T, E> &rhs) noexcept(noexcept(lhs.swap(rhs)))
 {
   lhs.swap(rhs);
 }
 
-template <class E, class E2>
-requires requires (E const &a, E2 const &b) { { a == b } -> std::convertible_to<bool>; }
-constexpr bool operator== (expected<void, E> const &lhs, expected<void, E2> const &rhs)
+template <class T, class E, class T2, class E2>
+requires (std::is_void_v<T> && std::is_void_v<T2>) &&
+         requires (E const &a, E2 const &b) { { a == b } -> std::convertible_to<bool>; }
+constexpr bool operator== (expected<T, E> const &lhs, expected<T2, E2> const &rhs)
 {
   if (lhs.has_value() != rhs.has_value()) {
     return false;
@@ -1389,23 +1624,26 @@ constexpr bool operator== (expected<void, E> const &lhs, expected<void, E2> cons
   return lhs.has_value() ? true : (lhs.error() == rhs.error());
 }
 
-template <class E, class G>
-requires requires (E const &e, G const &g) { { e == g } -> std::convertible_to<bool>; }
-constexpr bool operator== (expected<void, E> const &lhs, unexpected<G> const &u)
+template <class T, class E, class G>
+requires (std::is_void_v<T>) &&
+         requires (E const &e, G const &g) { { e == g } -> std::convertible_to<bool>; }
+constexpr bool operator== (expected<T, E> const &lhs, unexpected<G> const &u)
 {
   return !lhs.has_value() && lhs.error() == u.error();
 }
 
-template <class E, class G>
-requires requires (E const &e, G const &g) { { e == g } -> std::convertible_to<bool>; }
-constexpr bool operator== (unexpected<G> const &u, expected<void, E> const &rhs)
+template <class T, class E, class G>
+requires (std::is_void_v<T>) &&
+         requires (E const &e, G const &g) { { e == g } -> std::convertible_to<bool>; }
+constexpr bool operator== (unexpected<G> const &u, expected<T, E> const &rhs)
 {
   return !rhs.has_value() && u.error() == rhs.error();
 }
 
 template <class T, class E>
 constexpr void swap(expected<T, E> &lhs, expected<T, E> &rhs) noexcept(noexcept(lhs.swap(rhs)))
-requires (std::is_swappable_v<T> && std::is_swappable_v<E> && std::is_move_constructible_v<T> && std::is_move_constructible_v<E> && (std::is_nothrow_move_constructible_v<T> || std::is_nothrow_move_constructible_v<E>) )
+requires (std::is_swappable_v<T> && std::is_swappable_v<E> && std::is_move_constructible_v<T> &&
+          std::is_move_constructible_v<E> && (std::is_nothrow_move_constructible_v<T> || std::is_nothrow_move_constructible_v<E>) )
 {
   lhs.swap(rhs);
 }
@@ -1424,30 +1662,37 @@ constexpr bool operator== (expected<T, E> const &lhs, expected<T2, E2> const &rh
 }
 
 template <class T, class E, class U>
-requires (!expected_detail::is_expected_v<U> && !expected_detail::is_unexpected_v<U> && requires (T const &t, U const &u) { { t == u } -> std::convertible_to<bool>; })
+requires (!expected_detail::is_expected_v<U> && !expected_detail::is_unexpected_v<U> &&
+          requires (T const &t, U const &u) { { t == u } -> std::convertible_to<bool>; })
 constexpr bool operator== (expected<T, E> const &lhs, U const &value)
 {
   return lhs.has_value() && *lhs == value;
 }
 
 template <class T, class E, class U>
-requires (!expected_detail::is_expected_v<U> && !expected_detail::is_unexpected_v<U> && requires (T const &t, U const &u) { { t == u } -> std::convertible_to<bool>; })
+requires (!expected_detail::is_expected_v<U> && !expected_detail::is_unexpected_v<U> &&
+          requires (T const &t, U const &u) { { t == u } -> std::convertible_to<bool>; })
 constexpr bool operator== (U const &value, expected<T, E> const &rhs)
 {
   return rhs.has_value() && value == *rhs;
 }
 
 template <class T, class E, class G>
-requires (!std::is_void_v<T>)
+requires (!std::is_void_v<T>) &&
+         requires (E const &e, G const &g) { { e == g } -> std::convertible_to<bool>; }
 constexpr bool operator== (expected<T, E> const &lhs, unexpected<G> const &u)
 {
   return !lhs.has_value() && lhs.error() == u.error();
 }
 
 template <class T, class E, class G>
-requires (!std::is_void_v<T>)
+requires (!std::is_void_v<T>) &&
+         requires (E const &e, G const &g) { { e == g } -> std::convertible_to<bool>; }
 constexpr bool operator== (unexpected<G> const &u, expected<T, E> const &rhs)
 {
   return !rhs.has_value() && u.error() == rhs.error();
 }
 } // namespace stdex
+
+#undef STDEX_EXPECTED_CHECK
+#undef STDEX_EXPECTED_NODISCARD

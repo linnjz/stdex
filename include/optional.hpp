@@ -335,6 +335,58 @@ public:
     return std::forward<U>(default_value);
   }
 
+  /// ---- value_or_construct (P3413R0): construct the fallback in place from
+  /// constructor arguments, only on the disengaged path (companion to
+  /// value_or_else). Building directly from args constructs the fallback in
+  /// place, avoiding an intermediate temporary T that would then be moved. ----
+  template <class... Args>
+  [[nodiscard]] constexpr T value_or_construct(Args &&...args) const &
+  {
+    static_assert(std::is_copy_constructible_v<T>, "optional<T>::value_or_construct: T must be copy constructible");
+    static_assert(std::is_constructible_v<T, Args...>,
+                  "optional<T>::value_or_construct: T must be constructible from Args (P3413R0)");
+    if (has_value()) {
+      return s_.template get<0>();
+    }
+    return T(std::forward<Args>(args)...);
+  }
+
+  template <class... Args>
+  [[nodiscard]] constexpr T value_or_construct(Args &&...args) &&
+  {
+    static_assert(std::is_move_constructible_v<T>, "optional<T>::value_or_construct: T must be move constructible");
+    static_assert(std::is_constructible_v<T, Args...>,
+                  "optional<T>::value_or_construct: T must be constructible from Args (P3413R0)");
+    if (has_value()) {
+      return std::move(s_.template get<0>());
+    }
+    return T(std::forward<Args>(args)...);
+  }
+
+  template <class U, class... Args>
+  [[nodiscard]] constexpr T value_or_construct(std::initializer_list<U> il, Args &&...args) const &
+  {
+    static_assert(std::is_copy_constructible_v<T>, "optional<T>::value_or_construct: T must be copy constructible");
+    static_assert(std::is_constructible_v<T, std::initializer_list<U> &, Args...>,
+                  "optional<T>::value_or_construct: T must be constructible from (initializer_list, Args) (P3413R0)");
+    if (has_value()) {
+      return s_.template get<0>();
+    }
+    return T(il, std::forward<Args>(args)...);
+  }
+
+  template <class U, class... Args>
+  [[nodiscard]] constexpr T value_or_construct(std::initializer_list<U> il, Args &&...args) &&
+  {
+    static_assert(std::is_move_constructible_v<T>, "optional<T>::value_or_construct: T must be move constructible");
+    static_assert(std::is_constructible_v<T, std::initializer_list<U> &, Args...>,
+                  "optional<T>::value_or_construct: T must be constructible from (initializer_list, Args) (P3413R0)");
+    if (has_value()) {
+      return std::move(s_.template get<0>());
+    }
+    return T(il, std::forward<Args>(args)...);
+  }
+
   /// ---- value_or_else (P3413R0): lazy fallback, invoked only when disengaged ----
   template <class F>
   requires std::invocable<F>
@@ -452,7 +504,7 @@ public:
   }
 
   template <class F>
-  requires (std::is_copy_constructible_v<T>)
+  requires (std::invocable<F> && std::is_copy_constructible_v<T>)
   [[nodiscard]] constexpr optional or_else(F &&f) const &
   {
     static_assert(std::is_same_v<std::remove_cvref_t<std::invoke_result_t<F>>, optional>,
@@ -464,7 +516,7 @@ public:
   }
 
   template <class F>
-  requires (std::is_move_constructible_v<T>)
+  requires (std::invocable<F> && std::is_move_constructible_v<T>)
   [[nodiscard]] constexpr optional or_else(F &&f) &&
   {
     static_assert(std::is_same_v<std::remove_cvref_t<std::invoke_result_t<F>>, optional>,

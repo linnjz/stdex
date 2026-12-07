@@ -241,6 +241,34 @@ static void test_value_or_and_else()
   CHECK(called);
 
   CHECK(optional<std::string>(std::string("z")).value_or("w") == "z");
+
+  // value_or_construct (P3413R0): construct the fallback from ctor args, lazily.
+  CHECK(engaged.value_or_construct(9) == 5);
+  CHECK(empty.value_or_construct(9) == 9);
+  CHECK(optional<std::string>().value_or_construct(3u, 'x') == "xxx");
+  CHECK(optional<std::string>(std::string("k")).value_or_construct("z") == "k");
+  CHECK(optional<std::string>().value_or_construct({'o', 'k'}) == "ok");
+  CHECK(std::move(empty).value_or_construct(7) == 7);
+  {
+    // Engaged path must not construct the fallback arguments (laziness).
+    struct probe
+    {
+      bool *flag;
+      explicit probe(bool *f)
+          : flag(f)
+      {
+        *flag = true;
+      }
+    };
+    bool built = false;
+    optional<probe> engaged_probe(probe { &built });
+    built = false;
+    (void) engaged_probe.value_or_construct(&built);
+    CHECK(!built);
+    optional<probe> empty_probe;
+    (void) empty_probe.value_or_construct(&built);
+    CHECK(built);
+  }
 }
 
 static void test_monadic()
