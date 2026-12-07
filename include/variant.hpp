@@ -301,9 +301,9 @@ template <class... Ts>
 class variant
 {
   static_assert(sizeof...(Ts) > 0, "variant requires at least one alternative");
-  static_assert((!std::is_reference_v<Ts> && ...), "variant alternatives must not be references");
+  static_assert((std::is_object_v<Ts> && ...), "variant alternatives must be object types (not reference, function, or void)");
   static_assert((!std::is_array_v<Ts> && ...), "variant alternatives must not be arrays");
-  static_assert((!std::is_same_v<std::remove_cv_t<Ts>, std::in_place_t> && ...), "alternatives must not be std::in_place_t");
+  static_assert((std::is_destructible_v<Ts> && ...), "variant alternatives must be destructible (Cpp17Destructible)");
 
   static constexpr std::size_t N = sizeof...(Ts);
 

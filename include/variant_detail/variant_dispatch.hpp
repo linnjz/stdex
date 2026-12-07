@@ -40,10 +40,10 @@ constexpr auto &&forward_like(U &&x) noexcept
   }
 }
 
-/// Reachability marker usable inside constexpr functions on a C++20 baseline
+/// Reachability marker usable inside functions on a C++20 baseline
 /// (std::unreachable is C++23). Only ever invoked on a genuinely unreachable
 /// path, so it is never evaluated during constant evaluation.
-[[noreturn]] inline constexpr void unreachable() noexcept
+[[noreturn]] inline void unreachable() noexcept
 {
 #if defined(__cpp_lib_unreachable) && __cpp_lib_unreachable >= 202202L
   std::unreachable();
