@@ -84,6 +84,7 @@ stdex_add_test(test_union_storage test_union_storage.cpp)
 stdex_add_test(test_variant test_variant.cpp)
 stdex_add_test(test_optional test_optional.cpp)
 stdex_add_test(test_expected test_expected.cpp)
+stdex_add_test(test_scope test_scope.cpp)
 
 stdex_add_test(test_uninitialized_algorithms test_uninitialized_algorithms.cpp)
 stdex_add_test(test_uninitialized_buffer test_uninitialized_buffer.cpp)
