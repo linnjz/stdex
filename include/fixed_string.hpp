@@ -372,9 +372,14 @@ using fixed_wstring = basic_fixed_string<wchar_t, N>;
 inline namespace literals
 {
 
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(__clang__)
+// Clang's warning name; GCC does not know -Wuser-defined-literals and emits
+// -Wpragmas for it, which breaks -Werror builds.
+#  pragma clang diagnostic push
+#  pragma clang diagnostic ignored "-Wuser-defined-literals"
+#elif defined(__GNUC__)
 #  pragma GCC diagnostic push
-#  pragma GCC diagnostic ignored "-Wuser-defined-literals"
+#  pragma GCC diagnostic ignored "-Wliteral-suffix"
 #elif defined(_MSC_VER)
 #  pragma warning(push)
 #  pragma warning(disable : 4455)
@@ -414,7 +419,9 @@ constexpr auto operator""_fu32s () noexcept
 
 } // namespace fixed_string_literals
 
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(__clang__)
+#  pragma clang diagnostic pop
+#elif defined(__GNUC__)
 #  pragma GCC diagnostic pop
 #elif defined(_MSC_VER)
 #  pragma warning(pop)
