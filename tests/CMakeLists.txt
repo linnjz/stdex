@@ -50,9 +50,12 @@ cmake_pop_check_state()
 if(STDEX_HAS_P2996_REFLECTION)
     stdex_add_test(test_field_variant test_field_variant.cpp)
     target_compile_features(test_field_variant PRIVATE cxx_std_26)
+
+    stdex_add_test(test_enums test_enums.cpp)
+    target_compile_features(test_enums PRIVATE cxx_std_26)
 else()
     message(STATUS
-        "Skipping test_field_variant: compiler does not provide P2996 reflection")
+        "Skipping test_field_variant and test_enums: compiler does not provide P2996 reflection")
 endif()
 
 # Detail dir: public headers and this TU include sibling detail headers by
