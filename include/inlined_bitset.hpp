@@ -2761,6 +2761,13 @@ std::basic_istream<CharT, Traits> &operator>> (std::basic_istream<CharT, Traits>
 
 } // namespace stdex
 
+// ---------- pmr alias ----------
+#include <memory_resource>
+namespace stdex::pmr
+{
+template <std::unsigned_integral Block = std::uint64_t, std::size_t N = 0>
+using inlined_bitset = stdex::inlined_bitset<Block, N, std::pmr::polymorphic_allocator<Block>>;
+} // namespace stdex::pmr
 
 #if defined(__cpp_lib_format) && __cpp_lib_format >= 202110L && defined(__cpp_lib_format_ranges) && __cpp_lib_format_ranges >= 202207L
 #  include <format>
