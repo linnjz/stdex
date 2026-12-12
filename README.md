@@ -58,7 +58,21 @@ CMakePresets.json               base/toolchain presets (MSVC, clang-cl, clang, g
 | `include/unordered_flat_map.hpp`       | C++20    | Open-addressing flat hash map (`stdex::unordered_flat_map<Key, T, N, Hasher, KeyEqual, Allocator>`) with optional inline (`N > 0`) storage, heterogeneous lookup, node/extraction APIs, and P3091 `lookup` (returning `stdex::optional<T&>`). Thin facade over `unordered_flat_detail::hash_table`, which also offers a non-owning `const_view` (`as_const_view()`, incl. `at`/`lookup`) and `freeze()` (when `__cpp_lib_define_static` is available; requires a structural `value_type`) baking the element and group arrays into static storage. |
 | `include/unordered_flat_set.hpp`       | C++20    | Open-addressing flat hash set (`stdex::unordered_flat_set<Key, N, ...>`); same engine and API shape as the map with set traits. Its `const_view` (`as_const_view()`) is read-only without `at`/`lookup`; `freeze()` (when `__cpp_lib_define_static` is available) bakes the element and group arrays into static storage. |
 | `include/field_variant.hpp`            | C++26    | Reflection-based named-field variant over a struct's non-static data members (P2996 `<meta>`): access by index/type/name, `visit`, comparison and hashing. Requires a P2996-capable compiler; its test target is currently disabled. |
-| `include/enums.hpp`                    | C++26    | Reflection-driven enum toolkit (P2996 `<meta>`, `namespace stdex::enums`): compile-time `traits<E>` metadata, unqualified and scope-qualified name lookup, value lookup, bounded and cyclic traversal, `for_each`, compile-time `to_fixed_string`, and the `flags<E>` type-safe bit set over a detected flag enum; plus `std::formatter` and stream I/O. Requires a P2996-capable compiler. |
+| `include/enums.hpp`                    | C++26    | Reflection-driven enum toolkit (P2996 `<meta>`, `namespace stdex::enums`): compile-time `traits<E>` metadata, unqualified and scope-qualified name lookup (`STDEX_ENUMS_NAME_MODE`), value lookup, bounded and cyclic traversal, `for_each`, compile-time `to_fixed_string`, and the `flags<E>` type-safe bit set over a detected flag enum; plus `std::formatter` and stream I/O. Requires a P2996-capable compiler. |
+
+### `enums.hpp` qualified names (nightly version)
+
+`STDEX_ENUMS_NAME_MODE` selects the name storage used by `stdex::enums::traits<E>`:
+
+| Value | Storage | Qualified API |
+|-------|---------|---------------|
+| `0` (default) | unqualified enumerator names | `to_qualified_string` unavailable |
+| `1` | structured scope segments with display fallbacks | available; diagnostic, not a stable format |
+| `2` | canonical scope segments | available; intended for tests and versioned serialization |
+
+`to_qualified_string(value, depth)` returns a `std::string_view` into static storage. Depth `0` is the unqualified name, depth `1` adds the enum, and each further step adds one enclosing scope, clamping at the full chain. `to_string`, `from_string`, `to_fixed_string`, flags formatting, `formatter`, and stream I/O always use unqualified names, regardless of the mode.
+
+Define the macro to the same value in every translation unit: changing it between TUs changes the layout of `traits<E>` and is an ODR violation. Anonymous scopes use `{namespace-anonymous}`, `{struct-anonymous}`, `{class-anonymous}`, `{union-anonymous}`, `{enum-anonymous}`, and `{lambda-anonymous}` placeholders that are not globally unique. Mode 1 can embed compiler-specific display spellings; mode 2 emits canonicalized segments intended to be stable across compilers (currently verified with GCC 16.2 nightly).
 
 ### `include/unordered_flat_detail/` internals
 

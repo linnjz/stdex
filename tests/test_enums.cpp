@@ -16,14 +16,20 @@
 
 // test_enums.cpp
 //
-// Acceptance for the committed stdex::enums API: reflected traits, string
-// lookup, compile-time names, flag sets, formatting, stream I/O, traversal,
-// and visit.  The qualified-name surface is intentionally not exercised here;
-// it is supplied by the staged qualified-name feature.
+// Acceptance for stdex::enums: reflected traits, string lookup, compile-time
+// names, flag sets, formatting, stream I/O, traversal, visit, and the
+// qualified-name surface.  tests/CMakeLists.txt builds this translation unit
+// twice: STDEX_ENUMS_NAME_MODE=2 (canonical qualified names) and the default
+// mode 0 (unqualified compatibility).  The same source is also valid with
+// STDEX_ENUMS_NAME_MODE=1 (diagnostic-spelling qualified names).
+//
+// traits<E>::name(i) always yields the unqualified name; traits<E>::names[i]
+// stores unqualified names in mode 0 and full qualified names in modes 1/2.
 
 #include <cstddef>
 #include <cstdio>
 #include <format>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -205,11 +211,37 @@ void test_traits()
   static_assert(color_traits::values[0] == color::red);
   static_assert(color_traits::values[1] == color::green);
   static_assert(color_traits::values[2] == color::blue);
+  static_assert(color_traits::name(0) == "red");
+  static_assert(color_traits::name(1) == "green");
+  static_assert(color_traits::name(2) == "blue");
+  static_assert(inner_traits::name(0) == "one");
+  static_assert(inner_traits::name(1) == "two");
+  static_assert(stdex::enums::traits<legacy>::name(0) == "alpha");
+
+#if STDEX_ENUMS_NAME_MODE == 0
   static_assert(color_traits::names[0] == "red");
   static_assert(color_traits::names[1] == "green");
   static_assert(color_traits::names[2] == "blue");
   static_assert(inner_traits::names[0] == "one");
   static_assert(inner_traits::names[1] == "two");
+  static_assert(stdex::enums::traits<legacy>::names[0] == "alpha");
+  static_assert(color_traits::qualified_name(0, 0) == "red");
+  static_assert(color_traits::qualified_name(0, 1000) == "red");
+#else
+  static_assert(color_traits::names[0] == "test_ns::color::red");
+  static_assert(color_traits::names[1] == "test_ns::color::green");
+  static_assert(color_traits::names[2] == "test_ns::color::blue");
+  static_assert(inner_traits::names[0] == "test_ns::holder::inner::one");
+  static_assert(inner_traits::names[1] == "test_ns::holder::inner::two");
+  static_assert(stdex::enums::traits<legacy>::names[0] == "legacy::alpha");
+  static_assert(color_traits::qualified_name(0, 0) == "red");
+  static_assert(color_traits::qualified_name(0, 1) == "color::red");
+  static_assert(color_traits::qualified_name(0, 2) == "test_ns::color::red");
+  static_assert(color_traits::qualified_name(0, 1000) == "test_ns::color::red");
+  static_assert(inner_traits::qualified_name(0, 1) == "inner::one");
+  static_assert(inner_traits::qualified_name(0, 2) == "holder::inner::one");
+  static_assert(inner_traits::qualified_name(0, 1000) == "test_ns::holder::inner::one");
+#endif
 
   static_assert(color_traits::has_zero);
   static_assert(perm_traits::has_zero);
@@ -330,6 +362,7 @@ void test_strings()
   CHECK(stdex::enums::contains<color>(1));
   CHECK(!stdex::enums::contains<color>(42));
   CHECK(stdex::enums::contains<color>("blue"));
+  CHECK(!stdex::enums::contains<color>("test_ns::color::blue"));
   CHECK(!stdex::enums::contains<color>("BLUE"));
   CHECK(stdex::enums::contains<color>("BLUE", stdex::enums::case_insensitive));
   CHECK(!stdex::enums::contains<color>("purple"));
@@ -662,6 +695,12 @@ void test_format_and_streams()
   CHECK(bad.fail());
   CHECK(unchanged_color == color::green);
 
+  std::istringstream qualified_bad("test_ns::color::blue");
+  color qualified_unchanged = color::red;
+  qualified_bad >> qualified_unchanged;
+  CHECK(qualified_bad.fail());
+  CHECK(qualified_unchanged == color::red);
+
   std::istringstream fis("read|write");
   stdex::enums::flags<bits> parsed_flags;
   fis >> parsed_flags;
@@ -676,6 +715,171 @@ void test_format_and_streams()
 }
 } // namespace
 
+#if STDEX_ENUMS_NAME_MODE == 2
+constexpr std::size_t count_occurrences(std::string_view text, std::string_view needle) noexcept
+{
+  std::size_t count = 0;
+  for (std::size_t pos = 0; (pos = text.find(needle, pos)) != std::string_view::npos; pos += needle.size()) {
+    ++count;
+  }
+  return count;
+}
+#endif
+
+template <class E>
+void verify_qualified();
+
+namespace ns
+{
+namespace
+{
+template <class T, class A = std::allocator<T>>
+struct s
+{
+  struct
+  {
+    void foo(int, double) const noexcept
+    {
+      auto lambda = [] {
+        union
+        {
+          enum
+          {
+            red
+          } color;
+        } u;
+        verify_qualified<decltype(u.color)>();
+        return u;
+      };
+      lambda();
+    }
+  } m;
+};
+} // namespace
+} // namespace ns
+
+template <class E>
+void verify_qualified()
+{
+  static_assert(stdex::enums::traits<E>::count == 1);
+  static_assert(stdex::enums::traits<E>::name(0) == "red");
+
+#if STDEX_ENUMS_NAME_MODE == 2
+  using stdex::enums::to_qualified_string;
+  using traits = stdex::enums::traits<E>;
+
+  constexpr std::string_view depth0 = to_qualified_string(E::red, 0);
+  constexpr std::string_view depth1 = to_qualified_string(E::red, 1);
+  constexpr std::string_view depth2 = to_qualified_string(E::red, 2);
+  constexpr std::string_view depth3 = to_qualified_string(E::red, 3);
+  constexpr std::string_view depth4 = to_qualified_string(E::red, 4);
+  constexpr std::string_view depth5 = to_qualified_string(E::red, 5);
+  constexpr std::string_view depth6 = to_qualified_string(E::red, 6);
+  constexpr std::string_view depth7 = to_qualified_string(E::red, 7);
+  constexpr std::string_view full   = to_qualified_string(E::red, 8);
+
+  static_assert(depth0 == "red");
+  static_assert(depth1 == "{enum-anonymous}::red");
+  static_assert(depth2 == "{union-anonymous}::{enum-anonymous}::red");
+  static_assert(depth3 == "{lambda-anonymous}::{union-anonymous}::{enum-anonymous}::red");
+  static_assert(depth4 ==
+                "void foo(int, double) const noexcept::{lambda-anonymous}::{union-anonymous}::{enum-anonymous}::red");
+  static_assert(depth5 ==
+                "{struct-anonymous}::void foo(int, double) const noexcept::{lambda-anonymous}::{union-anonymous}::{enum-anonymous}::red");
+  static_assert(depth6 ==
+                "s<int, std::allocator<int>>::{struct-anonymous}::void foo(int, double) const noexcept::{lambda-anonymous}::{union-anonymous}::{enum-anonymous}::red");
+  static_assert(depth7 ==
+                "{namespace-anonymous}::s<int, std::allocator<int>>::{struct-anonymous}::void foo(int, double) const noexcept::{lambda-anonymous}::{union-anonymous}::{enum-anonymous}::red");
+  static_assert(full ==
+                "ns::{namespace-anonymous}::s<int, std::allocator<int>>::{struct-anonymous}::void foo(int, double) const noexcept::{lambda-anonymous}::{union-anonymous}::{enum-anonymous}::red");
+
+  static_assert(to_qualified_string(E::red, 1000) == full);
+  static_assert(traits::names[0] == full);
+  static_assert(traits::qualified_name(0, 0) == "red");
+  static_assert(traits::qualified_name(0, 1000) == full);
+  static_assert(count_occurrences(full, "{lambda-anonymous}") == 1);
+  static_assert(full.find("[with ") == std::string_view::npos);
+  static_assert(!full.starts_with("::"));
+  static_assert(to_qualified_string(static_cast<E>(99)).empty());
+#elif STDEX_ENUMS_NAME_MODE == 0
+  static_assert(stdex::enums::traits<E>::names[0] == "red");
+#endif
+}
+
+namespace
+{
+void test_qualified_named()
+{
+#if STDEX_ENUMS_NAME_MODE != 0
+  SECTION("qualified named enums");
+  using stdex::enums::to_qualified_string;
+  using stdex::enums::traits;
+
+  static_assert(to_qualified_string(color::red, 0) == "red");
+  static_assert(to_qualified_string(color::red, 1) == "color::red");
+  static_assert(to_qualified_string(color::red, 2) == "test_ns::color::red");
+  static_assert(to_qualified_string(color::red, 1000) == "test_ns::color::red");
+
+  CHECK(to_qualified_string(color::green, 2) == "test_ns::color::green");
+  CHECK(traits<color>::names[0] == "test_ns::color::red");
+  CHECK(traits<color>::name(0) == "red");
+  CHECK(traits<color>::qualified_name(0, 1) == "color::red");
+
+  auto const full = traits<color>::names[0];
+  auto const leaf = traits<color>::name(0);
+  CHECK(leaf.data() >= full.data());
+  CHECK(leaf.data() + leaf.size() == full.data() + full.size());
+
+  CHECK(to_qualified_string(test_ns::holder::inner::one, 0) == "one");
+  CHECK(to_qualified_string(test_ns::holder::inner::one, 1) == "inner::one");
+  CHECK(to_qualified_string(test_ns::holder::inner::one, 2) == "holder::inner::one");
+  CHECK(to_qualified_string(test_ns::holder::inner::one, 1000) == "test_ns::holder::inner::one");
+
+  CHECK(to_qualified_string(alpha, 1) == "legacy::alpha");
+  CHECK(to_qualified_string(alpha, 1000) == "legacy::alpha");
+  CHECK(traits<legacy>::names[0] == "legacy::alpha");
+  CHECK(!traits<legacy>::names[0].starts_with("::"));
+
+  CHECK(to_qualified_string(static_cast<color>(99)).empty());
+#endif
+}
+
+template <class E>
+concept has_qualified_name = requires(E value) {
+  stdex::enums::to_qualified_string(value);
+};
+
+void test_mode_zero()
+{
+#if STDEX_ENUMS_NAME_MODE == 0
+  SECTION("mode 0 surface");
+  static_assert(!has_qualified_name<color>);
+  static_assert(stdex::enums::traits<color>::names[0] == "red");
+  static_assert(stdex::enums::traits<color>::name(0) == "red");
+  CHECK(stdex::enums::traits<color>::qualified_name(0, 1000) == "red");
+#else
+  static_assert(has_qualified_name<color>);
+#endif
+}
+
+#if STDEX_ENUMS_NAME_MODE != 0
+std::string_view g_saved_view;
+
+void save_qualified_view()
+{
+  g_saved_view = stdex::enums::to_qualified_string(color::green, 1000);
+}
+
+void test_static_storage()
+{
+  SECTION("static storage");
+  save_qualified_view();
+  CHECK(g_saved_view == "test_ns::color::green");
+  CHECK(g_saved_view.data() == stdex::enums::traits<color>::names[1].data());
+}
+#endif
+} // namespace
+
 int main()
 {
   test_concepts_and_entry();
@@ -688,6 +892,15 @@ int main()
   test_traversal();
   test_for_each_and_visit();
   test_format_and_streams();
+  test_qualified_named();
+  test_mode_zero();
+
+#if STDEX_ENUMS_NAME_MODE != 0
+  test_static_storage();
+#endif
+
+  ns::s<int> const s;
+  s.m.foo(int {}, double {});
 
   std::printf("\n===============================\n");
   std::printf("PASS: %d   FAIL: %d\n", g_pass, g_fail);
