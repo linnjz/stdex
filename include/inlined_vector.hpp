@@ -454,6 +454,14 @@ private:
 };
 } // namespace stdex
 
+// ---------- pmr alias ----------
+#include <memory_resource>
+namespace stdex::pmr
+{
+template <class T, std::size_t N>
+using inlined_vector = stdex::inlined_vector<T, N, std::pmr::polymorphic_allocator<T>>;
+} // namespace stdex::pmr
+
 #if defined(__cpp_lib_format) && __cpp_lib_format >= 202110L && defined(__cpp_lib_format_ranges) && __cpp_lib_format_ranges >= 202207L
 #  include <format>
 
