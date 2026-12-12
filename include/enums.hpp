@@ -16,6 +16,14 @@
 
 #pragma once
 
+#ifndef STDEX_ENUMS_NAME_MODE
+#  define STDEX_ENUMS_NAME_MODE 0
+#endif
+
+#if STDEX_ENUMS_NAME_MODE < 0 || STDEX_ENUMS_NAME_MODE > 2
+#  error "STDEX_ENUMS_NAME_MODE must be 0, 1, or 2"
+#endif
+
 #include <algorithm>        // std::sort
 #include <array>            // std::array
 #include <bit>              // std::has_single_bit, std::popcount
@@ -36,6 +44,11 @@
 #include <string_view>      // std::string_view
 #include <type_traits>      // std::integral_constant, std::invoke_result_t, std::is_*
 #include <utility>          // std::forward, std::move, std::to_underlying
+
+#if STDEX_ENUMS_NAME_MODE != 0
+#  include <span>   // std::span
+#  include <vector> // std::vector
+#endif
 
 #include "fixed_string.hpp"
 #include "optional.hpp"
@@ -121,12 +134,339 @@ struct case_insensitive_equal
     return true;
   }
 };
+
+#if STDEX_ENUMS_NAME_MODE != 0
+/// Scope-chain and segment helpers shared by qualified-name modes 1 and 2.
+namespace qualified
+{
+/// @brief Joined scope chain and the offsets that address every requested name
+///        depth within one stored full name.
+///
+/// `prefix` is build-time state: the final metadata keeps only the full-name
+/// blob, whose entries already begin with this prefix.
+struct scope_info
+{
+  std::string prefix; ///< Outer-to-inner segments joined with `"::"`.
+  /// offsets[d] starts the suffix with d trailing scopes; offsets[0] is the
+  /// enumerator name itself.
+  std::vector<std::size_t> offsets;
+  std::size_t depth = 0; ///< Number of scope segments in `prefix`.
+};
+
+/// @brief Truncates at the first template `[with ...]` note and rewrites
+///        libstdc++/libc++ inline namespaces (`std::__cxx11::`, `std::__1::`)
+///        to `std::`.
+/// @param text Diagnostic spelling to normalize.
+/// @return Normalized spelling.
+/// @note TODO: adapt to GCC, Clang, and MSVC.  The `[with ...]` suffix and
+///       the `std::__cxx11::` / `std::__1::` inline-namespace spellings are
+///       library- and compiler-specific.  Currently only GCC 16.2 is
+///       supported; its reflection implementation is an unstable nightly.
+consteval std::string normalize(std::string_view text)
+{
+  if (auto const pos = text.find(" [with "); pos != std::string_view::npos) {
+    text = text.substr(0, pos);
+  }
+
+  std::string result;
+  result.reserve(text.size());
+  while (!text.empty()) {
+    if (text.starts_with("std::__cxx11::")) {
+      result += "std::";
+      text.remove_prefix(14);
+    } else if (text.starts_with("std::__1::")) {
+      result += "std::";
+      text.remove_prefix(10);
+    } else {
+      result += text.front();
+      text.remove_prefix(1);
+    }
+  }
+  return result;
+}
+
+/// @brief Tests whether a diagnostic spelling denotes a lambda closure or its
+///        call operator.
+/// @param spelling Diagnostic spelling to inspect.
+/// @return True when the spelling contains `<lambda` or `lambda at`.
+/// @note TODO: adapt to GCC, Clang, and MSVC.  `<lambda` and `lambda at` are
+///       GCC/Clang diagnostic spellings; MSVC uses a different form.
+///       Currently only GCC 16.2 is supported; its reflection implementation
+///       is an unstable nightly.
+consteval bool is_lambda_spelling(std::string_view spelling)
+{
+  return spelling.find("<lambda") != std::string_view::npos ||
+         spelling.find("lambda at") != std::string_view::npos;
+}
+
+/// @brief Builds a structural `return name(args) cv ref noexcept` segment for
+///        a named function.
+/// @param entity Function or function-template specialization to describe.
+/// @return Segment; constructors and destructors use their display spelling.
+/// @note TODO: adapt to GCC, Clang, and MSVC.  Function signatures are
+///       reconstructed from display strings, which differ across compilers in
+///       calling conventions, elaborated type keywords, template arguments,
+///       and constructor/destructor spelling.  Currently only GCC 16.2 is
+///       supported; its reflection implementation is an unstable nightly.
+consteval std::string function_segment(std::meta::info entity)
+{
+  if (std::meta::is_constructor(entity) || std::meta::is_destructor(entity)) {
+    return normalize(std::meta::display_string_of(entity));
+  }
+
+  std::string result = normalize(std::meta::display_string_of(std::meta::return_type_of(entity)));
+  result += ' ';
+  result += std::meta::identifier_of(entity);
+  result += '(';
+
+  bool first = true;
+  for (auto parameter : std::meta::parameters_of(entity)) {
+    if (!first) result += ", ";
+    first = false;
+    result += normalize(std::meta::display_string_of(std::meta::type_of(parameter)));
+  }
+  if (std::meta::is_vararg_function(entity)) {
+    if (!first) result += ", ";
+    result += "...";
+  }
+  result += ')';
+
+  if (std::meta::is_const(entity)) result += " const";
+  if (std::meta::is_volatile(entity)) result += " volatile";
+  if (std::meta::is_lvalue_reference_qualified(entity))
+    result += " &";
+  else if (std::meta::is_rvalue_reference_qualified(entity))
+    result += " &&";
+  if (std::meta::is_noexcept(entity)) result += " noexcept";
+  return result;
+}
+
+/// @brief Builds a `name<arg, ...>` segment for a template specialization.
+/// @param entity Specialization on the parent chain.
+/// @return Segment with each template argument normalized.
+/// @note TODO: adapt to GCC, Clang, and MSVC.  Template-argument display
+///       strings and the reflection queries for alias and member templates
+///       differ across implementations.  Currently only GCC 16.2 is
+///       supported; its reflection implementation is an unstable nightly.
+consteval std::string template_segment(std::meta::info entity)
+{
+  auto const template_entity = std::meta::template_of(entity);
+  std::string result         = std::meta::has_identifier(template_entity)
+                                 ? std::string(std::meta::identifier_of(template_entity))
+                                 : normalize(std::meta::display_string_of(entity));
+  result += '<';
+
+  bool first = true;
+  for (auto argument : std::meta::template_arguments_of(entity)) {
+    if (!first) result += ", ";
+    first = false;
+    result += normalize(std::meta::display_string_of(argument));
+  }
+  result += '>';
+  return result;
+}
+
+#if STDEX_ENUMS_NAME_MODE == 2
+/// @brief Returns the mode 2 canonical segment for one entity on the parent
+///        chain.
+/// @param entity Namespace, type, function, or other reflected entity.
+/// @return Identifier or structured segment; anonymous scopes/types use
+///         `{...-anonymous}` placeholders, lambda call operators are skipped,
+///         and other entities use their normalized display spelling.
+/// @note TODO: adapt to GCC, Clang, and MSVC.  The lambda and anonymous-class
+///       branches rely on GCC 16.2 reflection behavior and diagnostic
+///       spellings, including the struct/class discriminator.  Currently only
+///       GCC 16.2 is supported; its reflection implementation is an unstable
+///       nightly.
+consteval std::string canonical_segment(std::meta::info entity)
+{
+  if (std::meta::is_namespace(entity)) {
+    if (!std::meta::has_parent(entity)) return {};
+    return std::meta::has_identifier(entity)
+             ? std::string(std::meta::identifier_of(entity))
+             : std::string("{namespace-anonymous}");
+  }
+
+  if (std::meta::is_function(entity)) {
+    // GCC 16.2 exposes the lambda call operator as an unidentified function
+    // and its closure type as an unidentified class.  Keeping only the
+    // closure yields one segment per lambda without merging nested lambdas.
+    if (!std::meta::has_identifier(entity)) {
+      auto const spelling = std::meta::display_string_of(entity);
+      if (is_lambda_spelling(spelling)) return {};
+      return normalize(spelling);
+    }
+    return function_segment(entity);
+  }
+
+  if (!std::meta::is_type(entity)) {
+    return normalize(std::meta::display_string_of(entity));
+  }
+
+  if (std::meta::is_enum_type(entity)) {
+    return std::meta::has_identifier(entity)
+             ? std::string(std::meta::identifier_of(entity))
+             : std::string("{enum-anonymous}");
+  }
+
+  if (std::meta::is_union_type(entity)) {
+    if (std::meta::has_template_arguments(entity)) return template_segment(entity);
+    return std::meta::has_identifier(entity)
+             ? std::string(std::meta::identifier_of(entity))
+             : std::string("{union-anonymous}");
+  }
+
+  if (std::meta::is_class_type(entity)) {
+    if (!std::meta::has_identifier(entity)) {
+      auto const spelling = std::meta::display_string_of(entity);
+      if (is_lambda_spelling(spelling)) return "{lambda-anonymous}";
+
+      if (!std::meta::has_template_arguments(entity)) {
+        // Reflection cannot observe the struct/class keyword; the diagnostic
+        // spelling is the only available discriminator.
+        return spelling.find("struct") != std::string_view::npos
+                 ? "{struct-anonymous}"
+                 : "{class-anonymous}";
+      }
+      return template_segment(entity);
+    }
+
+    if (std::meta::has_template_arguments(entity)) {
+      return template_segment(entity);
+    }
+    return std::string(std::meta::identifier_of(entity));
+  }
+
+  return normalize(std::meta::display_string_of(entity));
+}
+
+#else
+/// @brief Returns the final `::` component of a diagnostic spelling.
+///
+/// Diagnostic spellings already contain the enclosing path; only the final
+/// component belongs in a joined scope chain.
+/// @param spelling Full diagnostic spelling.
+/// @return View into `spelling` after the last `::`, or all of it when no
+///         separator exists.
+/// @note TODO: adapt to GCC, Clang, and MSVC.  Splitting on the last `::`
+///       assumes the compiler's diagnostic spelling; MSVC and template
+///       arguments may require a dedicated parser.  Currently only GCC 16.2
+///       is supported; its reflection implementation is an unstable nightly.
+consteval std::string_view last_display_segment(std::string_view spelling) noexcept
+{
+  auto const separator = spelling.rfind("::");
+  return separator == std::string_view::npos ? spelling : spelling.substr(separator + 2);
+}
+
+/// @brief Returns the mode 1 segment for one entity on the parent chain.
+/// @param entity Namespace, type, function, or other reflected entity.
+/// @return Identifier or structured segment; anonymous scopes and types use
+///         the last display component, lambda call operators are skipped, and
+///         other anonymous functions and non-type entities use their
+///         normalized display spelling.
+/// @note TODO: adapt to GCC, Clang, and MSVC.  This mode-1 path parses
+///       compiler diagnostic spellings for anonymous scopes/types and
+///       lambdas.  Currently only GCC 16.2 is supported; its reflection
+///       implementation is an unstable nightly.
+consteval std::string display_segment(std::meta::info entity)
+{
+  if (std::meta::is_namespace(entity)) {
+    if (!std::meta::has_parent(entity)) return {};
+    return std::meta::has_identifier(entity)
+             ? std::string(std::meta::identifier_of(entity))
+             : std::string(last_display_segment(std::meta::display_string_of(entity)));
+  }
+
+  if (std::meta::is_function(entity)) {
+    if (!std::meta::has_identifier(entity)) {
+      auto const spelling = std::meta::display_string_of(entity);
+      if (is_lambda_spelling(spelling)) return {};
+      return normalize(spelling);
+    }
+    return function_segment(entity);
+  }
+
+  if (!std::meta::is_type(entity)) {
+    return normalize(std::meta::display_string_of(entity));
+  }
+
+  if (std::meta::is_enum_type(entity) || std::meta::is_union_type(entity) ||
+      std::meta::is_class_type(entity)) {
+    if (!std::meta::has_identifier(entity)) {
+      auto const spelling = std::meta::display_string_of(entity);
+      if (std::meta::is_class_type(entity) && is_lambda_spelling(spelling)) {
+        return std::string(last_display_segment(spelling));
+      }
+      if (std::meta::has_template_arguments(entity)) return template_segment(entity);
+      return std::string(last_display_segment(spelling));
+    }
+
+    if (std::meta::has_template_arguments(entity)) {
+      return template_segment(entity);
+    }
+    return std::string(std::meta::identifier_of(entity));
+  }
+
+  return normalize(std::meta::display_string_of(entity));
+}
+
+#endif // STDEX_ENUMS_NAME_MODE == 2
+
+/// @brief Walks `E`'s parent chain once and builds the joined scope prefix plus
+///        the per-depth suffix offsets.
+/// @tparam E Enum type whose declaration context is described.
+/// @return Scope info where `offsets[0]` is the unqualified-name offset and
+///         `offsets[depth]` is zero.
+/// @note TODO: adapt to GCC, Clang, and MSVC.  Parent-chain termination and
+///       the representation of global, anonymous, and local scopes differ
+///       across implementations; the reflection facilities used by this path
+///       are also compiler-specific.  Currently only GCC 16.2 is supported;
+///       its reflection implementation is an unstable nightly.
+template <enumeration E>
+consteval scope_info make_scope_info()
+{
+  std::vector<std::string> segments;
+  segments.reserve(8);
+
+  std::size_t total = 0;
+  for (auto entity = ^^E;; entity = std::meta::parent_of(entity)) {
+    if (!(std::meta::is_namespace(entity) && !std::meta::has_parent(entity))) {
+#if STDEX_ENUMS_NAME_MODE == 2
+      auto segment = canonical_segment(entity);
+#else
+      auto segment = display_segment(entity);
+#endif
+      if (!segment.empty()) {
+        total += segment.size();
+        segments.push_back(std::move(segment));
+      }
+    }
+    if (!std::meta::has_parent(entity)) break;
+  }
+
+  scope_info info;
+  info.depth = segments.size();
+  info.offsets.resize(info.depth + 1);
+  if (info.depth > 1) total += 2 * (info.depth - 1);
+  info.prefix.reserve(total);
+
+  for (std::size_t i = 0; i < info.depth; ++i) {
+    info.offsets[info.depth - i] = info.prefix.size();
+    info.prefix += segments[info.depth - 1 - i];
+    if (i + 1 < info.depth) info.prefix += "::";
+  }
+  info.offsets[0] = info.prefix.size() + 2;
+  return info;
+}
+} // namespace qualified
+#endif
 } // namespace detail
 
 inline constexpr detail::case_insensitive_equal case_insensitive {};
 
 /**
  * @brief Reflected metadata for an enum type E.
+ * @tparam E The enum type to reflect.
  */
 template <enumeration E>
 struct traits
@@ -150,6 +490,11 @@ private:
       std::array<std::string_view, count> names {};
       std::array<std::size_t, count> single_bit_indices {};
       std::size_t single_bit_count = 0;
+#if STDEX_ENUMS_NAME_MODE != 0
+      std::span<std::size_t const> scope_offsets {};
+      std::size_t scope_depth        = 0;
+      std::size_t unqualified_offset = 0;
+#endif
       E min {};
       E max {};
       E front {};
@@ -163,13 +508,26 @@ private:
 
     unsigned_type single_bit_mask {};
 
+#if STDEX_ENUMS_NAME_MODE != 0
+    auto const scope = [] consteval -> detail::qualified::scope_info {
+      if constexpr (count > 0) {
+        return detail::qualified::make_scope_info<E>();
+      } else {
+        return {};
+      }
+    }();
+    std::size_t const unqualified_offset = scope.prefix.size() + 2;
+    [[maybe_unused]] std::size_t blob_size = count * unqualified_offset;
+#endif
+
     template for (constexpr auto I : std::views::iota(0zu, count))
     {
-      constexpr E value               = std::meta::extract<E>(enumerators[I]);
-      constexpr std::string_view name = std::meta::identifier_of(enumerators[I]);
+      constexpr E value = std::meta::extract<E>(enumerators[I]);
 
       d.values[I] = value;
-      d.names[I]  = name;
+#if STDEX_ENUMS_NAME_MODE == 0
+      d.names[I] = std::meta::identifier_of(enumerators[I]);
+#endif
 
       auto const bits = static_cast<unsigned_type>(std::to_underlying(value));
       d.bitmask |= bits;
@@ -187,35 +545,76 @@ private:
         if (raw > std::to_underlying(d.max)) d.max = value;
       }
 
-      /// The declaration-order array is already populated up to I; a linear
-      /// scan avoids a second pass over the reflected enumerators.
+      // The declaration-order array is already populated up to I; a linear
+      // scan avoids a second pass over the reflected enumerators.
       for (std::size_t J = 0; J < I; ++J) {
         if (d.values[J] == value) {
           d.has_duplicates = true;
           break;
         }
       }
+
+#if STDEX_ENUMS_NAME_MODE != 0
+      blob_size += std::meta::identifier_of(enumerators[I]).size();
+#endif
     }
+
+#if STDEX_ENUMS_NAME_MODE != 0
+    if constexpr (count > 0) {
+      std::string blob;
+      blob.reserve(blob_size);
+
+      template for (constexpr auto I : std::views::iota(0zu, count))
+      {
+        blob += scope.prefix;
+        blob += "::";
+        blob += std::meta::identifier_of(enumerators[I]);
+      }
+
+      char const *base = std::define_static_string(blob);
+
+      // Every full name is contiguous; a running offset keeps the view
+      // construction allocation-free without a per-enumerator offset array.
+      std::size_t offset = 0;
+      template for (constexpr auto I : std::views::iota(0zu, count))
+      {
+        constexpr auto identifier = std::meta::identifier_of(enumerators[I]);
+        d.names[I]                = std::string_view {
+          base + offset,
+          unqualified_offset + identifier.size()
+        };
+        offset += unqualified_offset + identifier.size();
+      }
+
+      d.unqualified_offset = unqualified_offset;
+      d.scope_depth        = scope.depth;
+
+      auto const &static_offsets = std::define_static_array(scope.offsets);
+      d.scope_offsets            = std::span<std::size_t const> {
+        static_offsets.data(), static_offsets.size()
+      };
+    }
+#endif
 
     if constexpr (count > 0) {
       d.front = d.values.front();
       d.back  = d.values.back();
 
-      /// Work in the unsigned counterpart so the difference is well-defined
-      /// for signed underlying types as well; the arithmetic is modulo 2^N,
-      /// which preserves the exact distance for min <= max.
+      // Work in the unsigned counterpart so the difference is well-defined
+      // for signed underlying types as well; the arithmetic is modulo 2^N,
+      // which preserves the exact distance for min <= max.
       auto const lo = static_cast<unsigned_type>(std::to_underlying(d.min));
       auto const hi = static_cast<unsigned_type>(std::to_underlying(d.max));
 
       d.is_contiguous = !d.has_duplicates &&
                         static_cast<unsigned_type>((hi - lo) + unsigned_type { 1 }) == static_cast<unsigned_type>(count);
 
-      /// A flag enum needs a non-empty basis of single-bit enumerators; any
-      /// other enumerator must be exactly a combination of that basis.  This
-      /// accepts common `all = read | write | exec` aliases while rejecting
-      /// arbitrary sparse values such as `{2, 3}` where bit 0 has no name.
-      /// d.bitmask already ORs every enumerator, so one mask test replaces the
-      /// former second pass over d.values.
+      // A flag enum needs a non-empty basis of single-bit enumerators; any
+      // other enumerator must be exactly a combination of that basis.  This
+      // accepts common `all = read | write | exec` aliases while rejecting
+      // arbitrary sparse values such as `{2, 3}` where bit 0 has no name.
+      // d.bitmask already ORs every enumerator, so one mask test replaces the
+      // former second pass over d.values.
       d.is_flags = !d.has_duplicates && single_bit_mask != unsigned_type { 0 } &&
                    (d.bitmask & static_cast<unsigned_type>(~single_bit_mask)) == unsigned_type { 0 };
     }
@@ -228,8 +627,9 @@ public:
   static constexpr bool has_zero = data_.has_zero;
   /// True when two enumerators share the same value (red = 0, blue = 0).
   static constexpr bool has_duplicates = data_.has_duplicates;
-  /// True when the distinct values form one consecutive integer range
-  /// (red = 0, blue = 1, green = 2).  Declaration order is irrelevant.
+  /// True when all enumerator values are unique and form one consecutive
+  /// integer range (red = 0, blue = 1, green = 2).  Declaration order is
+  /// irrelevant; an empty enum is not contiguous.
   static constexpr bool is_contiguous = data_.is_contiguous;
   /// True when the enumerators contain a single-bit basis and every value is
   /// a combination of those bits (0, 1, 2, 4, 8… plus aliases such as
@@ -256,9 +656,41 @@ public:
   /// Number of reflected enumerators whose value has exactly one bit set.
   static constexpr std::size_t single_bit_count = data_.single_bit_count;
 
-  static constexpr auto const values             = data_.values;
-  static constexpr auto const names              = data_.names;
+  /// Reflected enumerator values in declaration order.
+  static constexpr auto const values = data_.values;
+  /// Stored name views: unqualified in mode 0; full names including the scope
+  /// chain in modes 1 and 2.  Use name(i) for the unqualified view.
+  static constexpr auto const names = data_.names;
+  /// Declaration-order indices of single-bit enumerators; only the first
+  /// single_bit_count entries are meaningful.
   static constexpr auto const single_bit_indices = data_.single_bit_indices;
+
+  /// Unqualified enumerator name; always available.
+  /// @param i Declaration-order enumerator index.
+  [[nodiscard]] static constexpr std::string_view name(std::size_t i) noexcept
+  {
+#if STDEX_ENUMS_NAME_MODE == 0
+    return names[i];
+#else
+    return { names[i].data() + data_.unqualified_offset, names[i].size() - data_.unqualified_offset };
+#endif
+  }
+
+  /// Full name truncated to the last depth scope segments; depth is clamped.
+  /// In mode 0 this returns name(i) because no qualified names are stored.
+  /// @param i      Declaration-order enumerator index.
+  /// @param depth  Number of scope segments to keep.
+  [[nodiscard]] static constexpr std::string_view qualified_name(std::size_t i, std::size_t depth) noexcept
+  {
+#if STDEX_ENUMS_NAME_MODE == 0
+    (void)depth;
+    return name(i);
+#else
+    auto const clamped = depth < data_.scope_depth ? depth : data_.scope_depth;
+    auto const offset  = data_.scope_offsets[clamped];
+    return { names[i].data() + offset, names[i].size() - offset };
+#endif
+  }
 };
 
 template <enumeration E>
@@ -330,6 +762,7 @@ public:
   [[nodiscard]] constexpr bool is_zero() const noexcept { return empty(); }
   [[nodiscard]] constexpr explicit operator bool() const noexcept { return !empty(); }
 
+  /// Number of set bits in the underlying storage, including unknown bits.
   [[nodiscard]] constexpr std::size_t count() const noexcept
   {
     return static_cast<std::size_t>(std::popcount(bits_));
@@ -389,6 +822,7 @@ public:
     return *this;
   }
 
+  /// Sets every reflected bit and clears unknown bits.
   constexpr flags &set() noexcept
   {
     bits_ = traits<E>::bitmask;
@@ -401,6 +835,7 @@ public:
     return *this;
   }
 
+  /// Flips every reflected bit and clears unknown bits.
   constexpr flags &flip() noexcept
   {
     bits_ = static_cast<unsigned_type>(traits<E>::bitmask & static_cast<unsigned_type>(~bits_));
@@ -468,7 +903,7 @@ template <flag_enumeration E>
   auto const bits     = value.bits();
   for (std::size_t i = 0; i < traits<E>::count; ++i) {
     auto const entry_bits = static_cast<unsigned_type>(std::to_underlying(traits<E>::values[i]));
-    if (entry_bits == bits) return traits<E>::names[i];
+    if (entry_bits == bits) return traits<E>::name(i);
   }
   return {};
 }
@@ -496,14 +931,15 @@ requires (std::same_as<std::remove_cvref_t<Es>, E> && ...)
  * @brief Returns the unqualified enumerator name.
  *
  * @details Returns an empty view when value is not one of the reflected
- *          enumerators (including empty enums).
+ *          enumerators (including empty enums).  With duplicate values the
+ *          first declaration wins.
  * @param value  The enumerator to name.
  */
 template <enumeration E>
 [[nodiscard]] constexpr std::string_view to_string(E value) noexcept
 {
   for (std::size_t i = 0; i < traits<E>::count; ++i) {
-    if (traits<E>::values[i] == value) return traits<E>::names[i];
+    if (traits<E>::values[i] == value) return traits<E>::name(i);
   }
   return {};
 }
@@ -512,26 +948,38 @@ template <enumeration E>
  * @brief Returns the enumerator name qualified by @p scoped_depth enclosing
  *        scopes.
  *
- * @details Depth 0 yields the enumerator alone, depth 1 prepends the enum
- *          name, and each further level prepends the next enclosing namespace,
- *          class, or function.  The depth is clamped to the available scope
- *          count, so a sufficiently large value yields the full declaration
- *          chain.  Scopes come from the enumerator's declaration context
- *          rather than the caller's spelling, so namespace and type aliases
- *          are reported under their real names.  Locally declared enums still
- *          expose their full chain; function scopes follow the compiler's
- *          diagnostic spelling (e.g. "f(int)") and are not necessarily valid
- *          qualified-ids.  Unknown values and empty enums yield an empty view.
- *          The result points into static storage and remains valid.
+ * @details Available when @c STDEX_ENUMS_NAME_MODE is non-zero.  Depth 0
+ *          yields the enumerator alone, depth 1 prepends the enum name, and
+ *          each further level prepends the next enclosing namespace, type, or
+ *          function.  The depth is clamped to the available scope count, so a
+ *          sufficiently large value yields the full declaration chain.  Scopes
+ *          come from the enumerator's declaration context rather than the
+ *          caller's spelling, so namespace and type aliases are reported under
+ *          their real names.  Mode 2 emits canonical segments with
+ *          `{...-anonymous}` placeholders; mode 1 uses the same structured
+ *          segments but derives anonymous entities from the compiler's display
+ *          spelling.  The chain is diagnostic, not necessarily a valid
+ *          qualified-id.  With duplicate values the first declaration wins.
+ *          Unknown values and empty enums yield an empty view.  The result
+ *          points into static storage and remains valid.
  * @param value         The enumerator to name.
  * @param scoped_depth  Number of enclosing scopes to include.
  */
 template <enumeration E>
-[[nodiscard]] constexpr std::string_view to_qualified_string(E value, std::size_t scoped_depth = 0) noexcept;
+// The sizeof term keeps the constraint dependent in mode 0; a non-dependent
+// false constraint would make the program ill-formed, no diagnostic required.
+requires (STDEX_ENUMS_NAME_MODE != 0 && sizeof(E) > 0)
+[[nodiscard]] constexpr std::string_view to_qualified_string(E value, std::size_t scoped_depth = 0) noexcept
+{
+  for (std::size_t i = 0; i < traits<E>::count; ++i) {
+    if (traits<E>::values[i] == value) return traits<E>::qualified_name(i, scoped_depth);
+  }
+  return {};
+}
 
 /**
- * @brief Returns the reflected name, or fallback when value is not a
- *        reflected enumerator.
+ * @brief Returns the unqualified reflected name, or fallback when value is
+ *        not a reflected enumerator.
  * 
  * @param value     The enumerator to name.
  * @param fallback  Value returned when value is not reflected.
@@ -548,7 +996,7 @@ template <enumeration E>
  *
  * @details Suitable for use as a non-type template parameter. Unlike
  *          to_string, the result owns its characters and has a length
- *          encoded in its type.
+ *          encoded in its type.  The name is unqualified in every mode.
  * @tparam E      The enum type.
  * @tparam Value  The enumerator value to name.
  */
@@ -557,7 +1005,7 @@ template <enumeration E, E Value>
 {
   constexpr std::string_view name = []() consteval {
     for (std::size_t i = 0; i < traits<E>::count; ++i) {
-      if (traits<E>::values[i] == Value) return traits<E>::names[i];
+      if (traits<E>::values[i] == Value) return traits<E>::name(i);
     }
     return std::string_view {};
   }();
@@ -566,7 +1014,7 @@ template <enumeration E, E Value>
 }
 
 /**
- * @brief The compile-time fixed-string name of an enumerator.
+ * @brief Unqualified enumerator name as a compile-time fixed_string.
  * 
  * @tparam E      The enum type.
  * @tparam Value  The enumerator value.
@@ -577,11 +1025,11 @@ inline constexpr auto fixed_name = to_fixed_string<E, Value>();
 /**
  * @brief Formats a flag set as a string.
  *
- * @details Uses an exact enumerator name when possible (including a named
- *          zero or `all` alias), otherwise single-bit enumerator names
- *          joined by separator. Returns an empty string when the set
- *          contains an unknown bit, is empty without an exact name, or has
- *          no complete decomposition.
+ * @details Uses an unqualified exact enumerator name when possible
+ *          (including a named zero or `all` alias), otherwise unqualified
+ *          single-bit enumerator names joined by separator. Returns an empty
+ *          string when the set contains an unknown bit, is empty without an
+ *          exact name, or has no complete decomposition.
  * @tparam E        The flag enum type.
  * @param value     The flag set to format.
  * @param separator  Character joining single-bit names (default '|').
@@ -607,7 +1055,7 @@ template <flag_enumeration E>
     if ((remaining & entry_bits) == unsigned_type { 0 }) continue;
 
     if (!result.empty()) result.push_back(separator);
-    auto const name = traits<E>::names[index];
+    auto const name = traits<E>::name(index);
     result.append(name.data(), name.size());
     remaining &= static_cast<unsigned_type>(~entry_bits);
   }
@@ -635,7 +1083,7 @@ template <flag_enumeration E>
 /**
  * @brief Exact, case-sensitive name lookup.
  *
- * @details Matches the unqualified names in traits<E>::names.  With duplicate
+ * @details Matches the unqualified names from traits<E>::name(i).  With duplicate
  *          values the first declaration wins.
  * @tparam E    The enum type.
  * @param name  Enumerator name to look up.
@@ -644,7 +1092,7 @@ template <enumeration E>
 [[nodiscard]] constexpr stdex::optional<E> from_string(std::string_view name) noexcept
 {
   for (std::size_t i = 0; i < traits<E>::count; ++i) {
-    if (traits<E>::names[i] == name) return traits<E>::values[i];
+    if (traits<E>::name(i) == name) return traits<E>::values[i];
   }
   return stdex::nullopt;
 }
@@ -653,7 +1101,7 @@ template <enumeration E>
  * @brief Name lookup with a user matcher.
  *
  * @details pred(input_name, candidate_name) is expected to return true on a
- *          match.
+ *          match; candidate_name is the unqualified name from name(i).
  * @tparam E     The enum type.
  * @tparam Pred  Matcher callable taking two string_view arguments.
  * @param name   Name to look up.
@@ -665,7 +1113,7 @@ requires std::predicate<Pred, std::string_view, std::string_view>
     noexcept(std::is_nothrow_invocable_v<Pred &, std::string_view, std::string_view>)
 {
   for (std::size_t i = 0; i < traits<E>::count; ++i) {
-    if (std::invoke(pred, name, traits<E>::names[i])) return traits<E>::values[i];
+    if (std::invoke(pred, name, traits<E>::name(i))) return traits<E>::values[i];
   }
   return stdex::nullopt;
 }
@@ -697,12 +1145,14 @@ template <enumeration E, std::size_t N>
 }
 
 /**
- * @brief Parses separator-delimited enumerator names into a flag set.
+ * @brief Parses separator-delimited unqualified enumerator names into a flag
+ *        set.
  *
  * @details The separator is required so the one-argument overload above
  *          remains the exact enum-value lookup rather than silently changing
  *          its return type. pred(input_name, candidate_name) may be supplied
- *          to customize matching.
+ *          to customize matching, where candidate_name is the unqualified
+ *          name from name(i).
  * @tparam E     The flag enum type.
  * @tparam Pred  Matcher callable taking two string_view arguments.
  * @param text   Separator-delimited names to parse.
@@ -723,7 +1173,7 @@ requires std::predicate<Pred, std::string_view, std::string_view>
 
     bool matched = false;
     for (std::size_t i = 0; i < traits<E>::count; ++i) {
-      if (std::invoke(pred, token, traits<E>::names[i])) {
+      if (std::invoke(pred, token, traits<E>::name(i))) {
         result.set(traits<E>::values[i]);
         matched = true;
         break;
@@ -739,7 +1189,8 @@ requires std::predicate<Pred, std::string_view, std::string_view>
 }
 
 /**
- * @brief Parses separator-delimited names into a flag set (exact matching).
+ * @brief Parses separator-delimited unqualified names into a flag set (exact
+ *        matching).
  * 
  * @tparam E     The flag enum type.
  * @param text   Names to parse.
@@ -794,25 +1245,27 @@ template <enumeration E>
   return stdex::nullopt;
 }
 
-///**
-// * @brief All entries whose underlying value equals value, in declaration
-// *        order.
-// *
-// * @details Returns a non-owning view over the static metadata; no
-// *          allocation.  The filter runs over the value column so only the
-// *          matching rows project into `entry<E>`.
-// * @tparam E     The enum type.
-// * @param value  Underlying integer value to match.
-// */
-//template <enumeration E>
-//[[nodiscard]] constexpr auto from_underlying_all(std::underlying_type_t<E> value) noexcept
-//{
-//  return std::views::iota(std::size_t { 0 }, traits<E>::count) |
-//         std::views::filter([value](std::size_t i) noexcept {
-//            return std::to_underlying(traits<E>::values[i]) == value;
-//         }) |
-//         std::views::transform(&detail::entry_at<E>);
-//}
+/**
+ * @brief All entries whose underlying value equals value, in declaration
+ *        order.
+ *
+ * @details Returns a non-owning view over the static metadata; no
+ *          allocation.  The filter runs over the value column so only the
+ *          matching rows project into `entry<E>`.
+ * @tparam E     The enum type.
+ * @param value  Underlying integer value to match.
+ */
+template <enumeration E>
+[[nodiscard]] constexpr auto from_underlying_all(std::underlying_type_t<E> value) noexcept
+{
+  return std::views::iota(std::size_t { 0 }, traits<E>::count) |
+         std::views::filter([value](std::size_t i) noexcept {
+            return std::to_underlying(traits<E>::values[i]) == value;
+         }) |
+         std::views::transform([](std::size_t i) noexcept {
+            return entry<E> { traits<E>::values[i], traits<E>::name(i) };
+         });
+}
 
 /**
  * @brief Declaration-order index -> enumerator.
@@ -868,7 +1321,7 @@ template <enumeration E>
 }
 
 /**
- * @brief True when name is one of the reflected enumerator names.
+ * @brief True when name is one of the unqualified reflected enumerator names.
  * 
  * @tparam E    The enum type.
  * @param name  Name to test.
@@ -880,7 +1333,8 @@ template <enumeration E>
 }
 
 /**
- * @brief True when name matches an enumerator under the given matcher.
+ * @brief True when name matches an unqualified enumerator under the given
+ *        matcher.
  * 
  * @tparam E     The enum type.
  * @tparam Pred  Matcher callable taking two string_view arguments.
@@ -925,8 +1379,9 @@ template <flag_enumeration E>
  * @brief Number of declaration-order steps separating from and to (absolute
  *        value).
  *
- * @details Returns nullopt when either endpoint is not a reflected
- *          enumerator.
+ * @details Values are located with to_index, so duplicate values use the
+ *          first declaration.  Returns nullopt when either endpoint is not a
+ *          reflected enumerator.
  * @tparam E    The enum type.
  * @param from  Starting enumerator.
  * @param to    Ending enumerator.
@@ -1008,7 +1463,7 @@ template <enumeration E, direction D>
 } // namespace detail
 
 /**
- * @brief Bounded movement in declaration order.
+ * @brief Bounded movement backward in declaration order.
  *
  * @details n < 0 moves in the opposite direction. Returns nullopt when value
  *          is not reflected or the step would leave the declaration-order

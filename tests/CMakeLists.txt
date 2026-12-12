@@ -51,11 +51,18 @@ if(STDEX_HAS_P2996_REFLECTION)
     stdex_add_test(test_field_variant test_field_variant.cpp)
     target_compile_features(test_field_variant PRIVATE cxx_std_26)
 
+    # The same source is built twice: canonical qualified names (mode 2) and
+    # the default unqualified mode.  Separate TUs are required because the
+    # mode macro changes traits<E>'s static data layout.
     stdex_add_test(test_enums test_enums.cpp)
     target_compile_features(test_enums PRIVATE cxx_std_26)
+    target_compile_definitions(test_enums PRIVATE STDEX_ENUMS_NAME_MODE=2)
+
+    stdex_add_test(test_enums_mode0 test_enums.cpp)
+    target_compile_features(test_enums_mode0 PRIVATE cxx_std_26)
 else()
     message(STATUS
-        "Skipping test_field_variant and test_enums: compiler does not provide P2996 reflection")
+        "Skipping test_field_variant, test_enums, and test_enums_mode0: compiler does not provide P2996 reflection")
 endif()
 
 # Detail dir: public headers and this TU include sibling detail headers by
