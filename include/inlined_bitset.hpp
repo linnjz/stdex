@@ -27,8 +27,7 @@
 #include <initializer_list> // std::initializer_list
 #include <iosfwd>           // std::basic_istream, std::basic_ostream
 #include <istream>          // std::basic_istream::sentry (extraction below)
-#include <iterator>         // std::input_iterator, std::iter_reference_t, std::iter_value_t,
-                            // std::random_access_iterator_tag, std::reverse_iterator
+#include <iterator>         // std::input_iterator, std::reverse_iterator
 #include <ostream>          // string inserter used by the insertion operator below
 #include <limits>           // std::numeric_limits
 #include <memory>           // std::allocator
@@ -62,8 +61,8 @@
 #  include <arm_neon.h> // vld1q_u8, vceqq_u8, vcntq_u8
 #endif
 
-// https://learn.microsoft.com/en-us/cpp/build/reference/arch-x64?view=msvc-170
-// https://learn.microsoft.com/en-us/cpp/preprocessor/predefined-macros?view=msvc-170
+// https://learn.microsoft.com/en-us/cpp/build/reference/arch-x64
+// https://learn.microsoft.com/en-us/cpp/preprocessor/predefined-macros
 // MSVC never defines __SSE3__/__SSSE3__/__SSE4_* (not even with /arch:SSE4.2;
 // only __AVX__/__AVX2__ exist, and only with /arch:AVX or /arch:AVX2), so code
 // below that needs SSSE3/AVX2 selects its path at run time on MSVC x86/x64.
@@ -74,6 +73,9 @@
 // spelling would be __attribute__((target(...))), deliberately not used here).
 #if defined(_MSC_VER) && !defined(__clang__) \
     && (defined(_M_X64) || defined(_M_AMD64) || (defined(_M_IX86) && _M_IX86_FP >= 2))
+/**
+ * @brief Whether the x86/x64 MSVC build selects SSSE3/AVX2 at run time.
+ */
 #  define STDEX_MSVC_RT_INSTRUCTION_SET_ARCHITECTURE_DISPATCH_ 1
 #endif
 
@@ -81,8 +83,16 @@
 
 namespace stdex
 {
-// ---------- block-construction tag ----------
-// Untagged ctors are bit-wise by default; taking from_blocks opts into block-wise.
+// -----------------------------------------------------------------------------
+// Block Mode Tag
+// -----------------------------------------------------------------------------
+
+/**
+ * @brief Tag selecting the block-wise overloads.
+ *
+ * Untagged overloads are bit-wise by default; passing `from_blocks` makes
+ * sizes, positions, and iterator elements count whole `Block` words.
+ */
 struct from_blocks_t
 {
   explicit constexpr from_blocks_t() noexcept = default;
@@ -93,20 +103,33 @@ inline constexpr from_blocks_t from_blocks {};
 template <std::unsigned_integral Block, std::size_t N, class Allocator>
 class inlined_bitset;
 
+// -----------------------------------------------------------------------------
+// Bitset Detail
+// -----------------------------------------------------------------------------
+
 namespace bitset_detail
 {
 template <class Block, bool Const>
 class block_iterator;
 
-/// std::char_traits has no primary definition: constrain the string
-/// constructors explicitly.  Without this, overload resolution for a
-/// bool-iterator range also considers the CharT const* constructor with
-/// CharT = bool and instantiates std::basic_string<bool>.
+/// @brief Character types accepted by the string constructors.
+///
+/// `std::char_traits` has no primary definition, so the constructors are
+/// constrained explicitly. Without this, overload resolution for a
+/// bool-iterator range also considers the `CharT const *` constructor with
+/// `CharT = bool` and instantiates `std::basic_string<bool>`.
 template <class CharT>
-concept character_type = std::same_as<CharT, char> || std::same_as<CharT, wchar_t> || std::same_as<CharT, char8_t> || std::same_as<CharT, char16_t> || std::same_as<CharT, char32_t>;
+concept character_type =
+    std::same_as<CharT, char> ||
+    std::same_as<CharT, wchar_t> ||
+    std::same_as<CharT, char8_t> ||
+    std::same_as<CharT, char16_t> ||
+    std::same_as<CharT, char32_t>;
 
-/// Non-owning bit proxy: only the mutable iterator materialises one; const
-/// iteration yields plain bool (bits are not addressable).
+/// @brief Proxy for one mutable bit in a packed block.
+///
+/// Only mutable iteration materialises one; const iteration yields plain
+/// `bool`, because bits are not addressable.
 template <class Block>
 struct bit_reference
 {
@@ -226,7 +249,7 @@ private:
   block_type single_bit_mask_;
 };
 
-/// A single iterator template for bitset/view
+/// @brief Random-access iterator over bits, shared by the bitset and its view.
 template <class Block, bool Const>
 class block_iterator
 {
@@ -340,6 +363,20 @@ private:
 
 } // namespace bitset_detail
 
+/**
+ * @brief Bitset with inline block storage and a heap fallback.
+ *
+ * @details
+ * Bits are packed into `Block` words. Up to `N` blocks live inside the object;
+ * larger bitsets allocate from `Allocator`. Besides the `std::bitset`
+ * interface, overloads tagged with `from_blocks` work in whole words, and
+ * `block_begin()` / `const_view` expose the raw blocks.
+ *
+ * @tparam Block Word type; an unsigned integral with a power-of-two width.
+ * @tparam N Number of `Block` words stored inline; zero disables inline
+ *         storage.
+ * @tparam Allocator Allocator for heap-allocated blocks.
+ */
 template <std::unsigned_integral Block = std::uint64_t, std::size_t N = 0, class Allocator = std::allocator<Block>>
 class inlined_bitset : private inline_storage<Block, N, Allocator>
 {
@@ -403,6 +440,10 @@ private:
   using base::move_assignment_from_;
   using base::move_construct_from_;
 
+  // ---------------------------------------------------------------------------
+  // Iterator Construction
+  // ---------------------------------------------------------------------------
+
   [[nodiscard]] constexpr block_iterator make_block_iterator_(size_type const block_pos) noexcept
   {
     block_type *const blocks = data();
@@ -413,6 +454,10 @@ private:
   {
     return const_iterator(blocks, pos);
   }
+
+  // ---------------------------------------------------------------------------
+  // Block Arithmetic
+  // ---------------------------------------------------------------------------
 
   static constexpr size_type blocks_for_bits_(size_type bit_count) noexcept
   {
@@ -449,11 +494,20 @@ private:
     clear_tail_bits_(nbits, blocks_for_bits_(nbits));
   }
 
-  /// A block is trivially copyable (guaranteed by the unsigned_integral
-  /// constraint) and the allocator injects no construct/destroy side effects,
-  /// so raw-buffer bulk moves and fills are equivalent to the allocator-aware
-  /// element path. A custom allocator therefore selects the element-wise
-  /// "slow" path everywhere this flag gates a fast path.
+  // ---------------------------------------------------------------------------
+  // Block Operations
+  // ---------------------------------------------------------------------------
+
+  /**
+   * @brief Whether block storage can be moved and filled as raw bytes.
+   *
+   * @details
+   * A block is trivially copyable (guaranteed by the `unsigned_integral`
+   * constraint) and the allocator injects no construct/destroy side effects,
+   * so bulk moves and fills match the allocator-aware element path. A custom
+   * allocator selects the element-wise slow path wherever this flag gates a
+   * fast path.
+   */
   static constexpr bool block_bitwise_ops_ =
       !has_custom_construct<allocator_type, block_type *, block_type> &&
       !has_custom_destroy<allocator_type, block_type *>;
@@ -478,10 +532,15 @@ private:
     std::fill_n(dst, count, value);
   }
 
-  /// Packs `count` bools from [first, ...) into bit positions [pos, pos + count),
-  /// touching only those bits (prefix/suffix bits of the boundary blocks are
-  /// preserved). Reads the source bit by bit but stores one block at a time, so
-  /// the write side stays word-granular instead of a per-bit read-modify-write.
+  /**
+   * @brief Writes `count` bools from `first` into bits [pos, pos + count).
+   *
+   * @details
+   * Only those bits are touched: prefix and suffix bits of the boundary blocks
+   * are preserved. The source is read bit by bit but stored one block at a
+   * time, so the write side stays word-granular instead of doing a per-bit
+   * read-modify-write.
+   */
   template <class InIt>
   constexpr void write_bits_unchecked_(size_type pos, InIt first, size_type const count)
   {
@@ -505,11 +564,16 @@ private:
     }
   }
 
-  /// Shifts bits [pos, old_bits) right by `shift` bits inside storage that
-  /// already has room for `new_blocks`; blocks past `old_blocks` read as zero.
-  /// Iterating downward keeps each read ahead of its write, so source and
-  /// destination may overlap. The low `pos % bits_per_block` bits of the first
-  /// block belong to the untouched prefix and are restored after the shift.
+  /**
+   * @brief Shifts bits [pos, old_bits) right by `shift` bits.
+   *
+   * @details
+   * Storage must already have room for `new_blocks`; blocks past `old_blocks`
+   * read as zero. Iterating downward keeps each read ahead of its write, so
+   * source and destination may overlap. The low `pos % bits_per_block` bits of
+   * the first block belong to the untouched prefix and are restored after the
+   * shift.
+   */
   static constexpr void shift_bits_right_(block_type *const blocks,
                                           size_type const pos,
                                           size_type const old_bits,
@@ -549,9 +613,12 @@ private:
     blocks[first_block] = static_cast<block_type>((blocks[first_block] & static_cast<block_type>(~prefix_mask)) | prefix);
   }
 
-  /// Shifts bits [first, old_bits) left by `shift` bits inside the existing
-  /// storage (erase()). Iterating upward keeps each read ahead of its write;
-  /// the untouched prefix of the first block is restored afterwards.
+  /**
+   * @brief Shifts bits [first, old_bits) left by `shift` bits.
+   *
+   * Used by `erase()`. Iterating upward keeps each read ahead of its write;
+   * the untouched prefix of the first block is restored afterwards.
+   */
   static constexpr void shift_bits_left_(block_type *const blocks,
                                          size_type const first,
                                          size_type const old_bits,
@@ -587,16 +654,19 @@ private:
   }
 
 private:
-  // ---------- SIMD byte kernels for any/all/count/pack ----------
+
+  // ---------------------------------------------------------------------------
+  // SIMD Byte Kernels
+  // ---------------------------------------------------------------------------
+
+  // OR/AND/popcount summation are width-agnostic, so the hot loops run over
+  // the raw byte stream (`block_count * sizeof(block_type)`); only tail
+  // masking and bit deposit depend on `bits_per_block`. Every load is
+  // unaligned: stack storage carries only `alignof(block_type)` alignment.
   //
-  // OR/AND/popcount summation are width-agnostic, so the hot loops run over the
-  // raw byte stream (block_count * sizeof(block_type)); only tail masking and
-  // bit deposit depend on bits_per_block. Every load is unaligned: stack
-  // storage carries only alignof(block_type) alignment.
-  //
-  // Each kernel keeps the scalar loop for std::is_constant_evaluated()
+  // Each kernel keeps the scalar loop for `std::is_constant_evaluated()`
   // (intrinsics are not constant expressions) and for targets without the ISA
-  // extension, so any/all/count stay constexpr and pack keeps its throw.
+  // extension, so any/all/count stay `constexpr` and pack keeps its throw.
 
 #if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(__ARM_BIG_ENDIAN)
   // NEON has no movemask: fold the 16 high bits with pairwise adds
@@ -618,8 +688,9 @@ private:
   }
 #endif
 
-  // Bit j of a movemask addresses ascending byte j, while block bit (rel + W-1-j)
-  // addresses ascending char s+j: the ones mask needs a bit reversal per chunk.
+  // Bit j of a movemask addresses ascending byte j, while block bit
+  // (rel + W-1-j) addresses ascending char s+j: the ones mask needs a bit
+  // reversal per chunk.
   static constexpr unsigned reverse_bits16_(unsigned v) noexcept
   {
     v = ((v & 0x55'55u) << 1u) | ((v >> 1u) & 0x55'55u);
@@ -691,8 +762,8 @@ private:
   {
     if (nblocks == 0) return false;
     if (!std::is_constant_evaluated()) {
-      // Below ~256B the SIMD setup (gate math, broadcasts, movemasks) costs more
-      // than the scalar scan it replaces (measured break-even ~150-200B on
+      // Below ~256B the SIMD setup (gate math, broadcasts, movemasks) costs
+      // more than the scalar scan it replaces (measured break-even ~150-200B on
       // MSVC/AVX2; 256B leaves margin); stay scalar.
       if (nblocks * static_cast<size_type>(sizeof(block_type)) < size_type { 256 }) {
         return any_blocks_scalar_(blocks, nblocks);
@@ -987,8 +1058,9 @@ private:
     if (!std::is_constant_evaluated()) {
 #if defined(__AVX2__) || defined(__SSSE3__) || defined(STDEX_MSVC_RT_INSTRUCTION_SET_ARCHITECTURE_DISPATCH_) || \
     ((defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(__ARM_BIG_ENDIAN) && defined(__ARM_ARCH_ISA_A64))
-      // Same sub-vector gate idea as any_blocks_, but count's shuffle setup plus
-      // the horizontal lane sum break even later (~150-200B measured); gate 256B.
+      // Same sub-vector gate idea as any_blocks_, but count's shuffle setup
+      // plus the horizontal lane sum break even later (~150-200B measured);
+      // gate 256B.
       if (full * static_cast<size_type>(sizeof(block_type)) >= size_type { 256 }) {
         total = count_full_bytes_(reinterpret_cast<unsigned char const *>(blocks), full * static_cast<size_type>(sizeof(block_type)));
       } else {
@@ -1013,7 +1085,11 @@ private:
   }
 
  public:
-  // ---------- five rules ----------
+
+  // ---------------------------------------------------------------------------
+  // Special member functions
+  // ---------------------------------------------------------------------------
+
   constexpr inlined_bitset() noexcept : base { allocator_type {} }  { }
 
   constexpr inlined_bitset(inlined_bitset const &other)
@@ -1067,7 +1143,10 @@ private:
     return *this;
   }
 
-  // ---------- init ----------
+  // ---------------------------------------------------------------------------
+  // Construction
+  // ---------------------------------------------------------------------------
+
   constexpr explicit inlined_bitset(allocator_type const &alloc)  : base { alloc }  { }
 
   constexpr explicit inlined_bitset(size_type nbits, allocator_type const &alloc = allocator_type {})
@@ -1096,6 +1175,11 @@ private:
   }
 
 private:
+
+  // ---------------------------------------------------------------------------
+  // Bit Constructor Backends
+  // ---------------------------------------------------------------------------
+
   template <std::input_iterator InputIt>
   requires std::convertible_to<std::iter_reference_t<InputIt>, bool>
   static constexpr block_type pack_bits_to_block_(InputIt &src, size_type const nbits_in_block)
@@ -1181,6 +1265,10 @@ private:
     set_size_(nblocks, base::heap_flag);
     bit_size_ = nbits;
   }
+
+  // ---------------------------------------------------------------------------
+  // String Constructor Backends
+  // ---------------------------------------------------------------------------
 
   template <class CharT, class Traits>
   static constexpr block_type pack_string_to_block_(
@@ -1301,7 +1389,11 @@ private:
   }
 
 public:
-  // ---------- iterator-range (bit-wise) ----------
+
+  // ---------------------------------------------------------------------------
+  // Construction
+  // ---------------------------------------------------------------------------
+
   template <std::input_iterator InputIt, std::sentinel_for<InputIt> InSent>
   requires std::convertible_to<std::iter_reference_t<InputIt>, bool>
   constexpr inlined_bitset(InputIt first, InSent last, allocator_type const &alloc = allocator_type {})
@@ -1324,7 +1416,6 @@ public:
     }
   }
 
-  // ---------- initializer_list (bit-wise) ----------
   template <class T>
   requires std::convertible_to<std::remove_cv_t<T>, bool>
   constexpr inlined_bitset(std::initializer_list<T> ilist, allocator_type const &alloc = allocator_type {})
@@ -1333,7 +1424,6 @@ public:
   }
 
 #if defined(__cpp_lib_containers_ranges)
-  // ---------- from_range (bit-wise) ----------
   template <std::ranges::input_range Rng>
   requires std::convertible_to<std::ranges::range_reference_t<Rng>, bool>
   constexpr inlined_bitset(std::from_range_t, Rng &&range, allocator_type const &alloc = allocator_type {})
@@ -1342,7 +1432,6 @@ public:
   }
 #endif
 
-  // ---------- iterator-range (block-wise) ----------
   template <std::input_iterator InputIt, std::sentinel_for<InputIt> InSent>
   requires std::unsigned_integral<std::remove_cvref_t<std::iter_value_t<InputIt>>>
         && std::convertible_to<std::iter_reference_t<InputIt>, block_type>
@@ -1368,7 +1457,6 @@ public:
     }
   }
 
-  // ---------- initializer_list (block-wise) ----------
   template <std::unsigned_integral T>
   requires std::convertible_to<T, block_type>
   constexpr inlined_bitset(from_blocks_t, std::initializer_list<T> ilist, allocator_type const &alloc = allocator_type {})
@@ -1376,7 +1464,6 @@ public:
   {
   }
 
-  // ---------- from_range (block-wise) ----------
 #if defined(__cpp_lib_ranges)
   template <std::ranges::input_range Rng>
   requires std::unsigned_integral<std::remove_cvref_t<std::ranges::range_value_t<Rng>>>
@@ -1387,7 +1474,6 @@ public:
   }
 #endif
 
-  // ---------- string (std::bitset shape: last char is bit 0) ----------
   template <class CharT, class Traits>
   constexpr explicit inlined_bitset(
       std::basic_string_view<CharT, Traits> str,
@@ -1437,6 +1523,10 @@ public:
   {
   }
 
+  // ---------------------------------------------------------------------------
+  // Assignment
+  // ---------------------------------------------------------------------------
+
   template <class T>
   requires std::same_as<T, bool>
   constexpr inlined_bitset &operator= (std::initializer_list<T> list)
@@ -1453,6 +1543,10 @@ public:
     return *this;
   }
 
+  // ---------------------------------------------------------------------------
+  // Iterators
+  // ---------------------------------------------------------------------------
+
   [[nodiscard]] constexpr iterator begin() noexcept { return iterator(data(), size_type { 0 }); }
   [[nodiscard]] constexpr const_iterator begin() const noexcept { return const_iterator(data(), size_type { 0 }); }
   [[nodiscard]] constexpr iterator end() noexcept { return iterator(data(), bit_size_); }
@@ -1465,6 +1559,10 @@ public:
   [[nodiscard]] constexpr const_iterator cend() const noexcept { return end(); }
   [[nodiscard]] constexpr const_reverse_iterator crbegin() const noexcept { return rbegin(); }
   [[nodiscard]] constexpr const_reverse_iterator crend() const noexcept { return rend(); }
+
+  // ---------------------------------------------------------------------------
+  // Block Iterators
+  // ---------------------------------------------------------------------------
 
   [[nodiscard]] constexpr block_iterator block_begin() noexcept { return base::begin(); }
   [[nodiscard]] constexpr block_const_iterator block_begin() const noexcept { return base::begin(); }
@@ -1480,6 +1578,11 @@ public:
   [[nodiscard]] constexpr block_const_reverse_iterator block_crend() const noexcept { return base::crend(); }
 
 public:
+
+  // ---------------------------------------------------------------------------
+  // Storage Interface
+  // ---------------------------------------------------------------------------
+
   using base::data;
   using base::get_allocator;
 
@@ -1487,6 +1590,10 @@ public:
   using base::is_stack;
 
   using base::shrink_to_fit;
+
+  // ---------------------------------------------------------------------------
+  // Capacity
+  // ---------------------------------------------------------------------------
 
   [[nodiscard]] constexpr size_type block_count() const noexcept { return base::size(); }
   [[nodiscard]] constexpr size_type block_capacity() const noexcept { return base::capacity(); }
@@ -1502,6 +1609,10 @@ public:
 
     return max_blocks > (max_bits / bits_per_block) ? max_bits : max_blocks * bits_per_block;
   }
+
+  // ---------------------------------------------------------------------------
+  // Element access
+  // ---------------------------------------------------------------------------
 
   [[nodiscard]] constexpr reference operator[] (size_type pos) noexcept
   {
@@ -1541,19 +1652,32 @@ public:
     return old;
   }
 
+  // ---------------------------------------------------------------------------
+  // Observers
+  // ---------------------------------------------------------------------------
+
   [[nodiscard]] constexpr bool all() const noexcept { return as_const_view().all(); }
   [[nodiscard]] constexpr bool any() const noexcept { return as_const_view().any(); }
   [[nodiscard]] constexpr bool none() const noexcept { return as_const_view().none(); }
   [[nodiscard]] constexpr size_type count() const noexcept { return as_const_view().count(); }
 
 private:
+
+  // ---------------------------------------------------------------------------
+  // Range Operations
+  // ---------------------------------------------------------------------------
+
   enum class range_op { set_bits, clear_bits, flip_bits };
 
-  /// Applies a bitwise mask operation over [pos, pos + len). Requires
-  /// pos + len <= bit_size_; len == 0 is a no-op. Only the two boundary blocks
-  /// need per-bit masking: the interior is fully covered, so set/clear there
-  /// collapse to a block fill (memset for 0 / all-ones) instead of a per-block
-  /// OR/AND loop.
+  /**
+   * @brief Applies `Op` over bits [pos, pos + len).
+   *
+   * @details
+   * Requires `pos + len <= bit_size_`; `len == 0` is a no-op. Only the two
+   * boundary blocks need per-bit masking. The interior is fully covered, so
+   * set/clear there collapse to a single block fill instead of a per-block
+   * OR/AND loop.
+   */
   template <range_op Op>
   constexpr void apply_range_unchecked_(size_type const pos, size_type const len) noexcept
   {
@@ -1591,6 +1715,11 @@ private:
   }
 
 public:
+
+  // ---------------------------------------------------------------------------
+  // Modifiers
+  // ---------------------------------------------------------------------------
+
   constexpr inlined_bitset &set() noexcept
   {
     size_type const n = block_count();
@@ -1854,8 +1983,8 @@ public:
     // resize grows with value (old-tail OR included) and masks the new tail;
     // only the kept prefix still holds stale bits.
     resize(bit_count, value);
-    // NOTE: set takes (pos, len, value); reset takes (pos, len) — a two-arg
-    // set call would reinterpret len as the bit value.
+    // NOTE: `set` takes (pos, len, value); `reset` takes (pos, len) - a
+    // two-arg `set` call would reinterpret `len` as the bit value.
     if (value) {
       set(size_type { 0 }, (std::min) (old_bits, bit_count), true);
     } else {
@@ -1935,6 +2064,11 @@ public:
   }
 
 public:
+
+  // ---------------------------------------------------------------------------
+  // Block-wise Modifiers
+  // ---------------------------------------------------------------------------
+
   constexpr void resize(from_blocks_t, size_type nblocks, block_type value = block_type {})
   {
     if (nblocks > max_size() / bits_per_block) [[unlikely]] throw_overflow_error_();
@@ -2113,6 +2247,11 @@ public:
   }
 
 public:
+
+  // ---------------------------------------------------------------------------
+  // Conversions
+  // ---------------------------------------------------------------------------
+
   template <class CharT = char, class Traits = std::char_traits<CharT>, class StrAlloc = std::allocator<CharT>>
   [[nodiscard]] constexpr auto to_string(CharT zero = CharT('0'), CharT one = CharT('1')) const
       -> std::basic_string<CharT, Traits, StrAlloc>
@@ -2123,9 +2262,17 @@ public:
   [[nodiscard]] constexpr unsigned long to_ulong() const { return as_const_view().to_ulong(); }
   [[nodiscard]] constexpr unsigned long long to_ullong() const { return as_const_view().to_ullong(); }
 
+  // ---------------------------------------------------------------------------
+  // Set Relations
+  // ---------------------------------------------------------------------------
+
   [[nodiscard]] constexpr bool is_subset_of(inlined_bitset const &other) const { return as_const_view().is_subset_of(other.as_const_view()); }
   [[nodiscard]] constexpr bool is_proper_subset_of(inlined_bitset const &other) const { return as_const_view().is_proper_subset_of(other.as_const_view()); }
   [[nodiscard]] constexpr bool intersects(inlined_bitset const &other) const { return as_const_view().intersects(other.as_const_view()); }
+
+  // ---------------------------------------------------------------------------
+  // Lookup
+  // ---------------------------------------------------------------------------
 
   [[nodiscard]] constexpr size_type find_first() const noexcept { return as_const_view().find_first(); }
   [[nodiscard]] constexpr size_type find_next(size_type prev) const noexcept { return as_const_view().find_next(prev); }
@@ -2137,6 +2284,11 @@ public:
   [[nodiscard]] constexpr size_type find_prev_zero(size_type next) const noexcept { return as_const_view().find_prev_zero(next); }
 
 public:
+
+  // ---------------------------------------------------------------------------
+  // Operators
+  // ---------------------------------------------------------------------------
+
   [[nodiscard]] constexpr inlined_bitset operator~ () const
   {
     inlined_bitset result(*this);
@@ -2261,6 +2413,10 @@ public:
     return *this;
   }
 
+  // ---------------------------------------------------------------------------
+  // Swap and Equality
+  // ---------------------------------------------------------------------------
+
   constexpr void swap(inlined_bitset &other) noexcept(noexcept(std::declval<base &>().swap(std::declval<base &>())))
   {
     base::swap(other);
@@ -2279,12 +2435,13 @@ public:
   }
 
 public:
-  /// Non-owning read-only view over a packed block array: the single home of
-  /// every const query.
-  /// 
-  /// It stores only what a query needs (raw block pointer, block count, bit count),
-  /// so the owning container delegates its whole const surface here and freeze()
-  /// materialises one over consteval-baked static data.
+  /**
+   * @brief Non-owning read-only view over a packed block array.
+   *
+   * It stores only what a query needs (block pointer, block count, bit count),
+   * so the owning container delegates its whole const surface here and
+   * `freeze()` materialises one over static storage.
+   */
   class const_view
   {
   public:
@@ -2310,6 +2467,10 @@ public:
     static constexpr size_type bits_per_block = inlined_bitset::bits_per_block;
     static constexpr size_type npos           = inlined_bitset::npos;
 
+    // -------------------------------------------------------------------------
+    // Construction
+    // -------------------------------------------------------------------------
+
     constexpr const_view() noexcept = default;
 
     constexpr const_view(const_pointer data_arg, size_type size_arg, size_type bit_size) noexcept
@@ -2326,12 +2487,19 @@ public:
     {
     }
 
+    // -------------------------------------------------------------------------
+    // Storage Access
+    // -------------------------------------------------------------------------
+
     [[nodiscard]] constexpr const_pointer data() const noexcept { return data_; }
     [[nodiscard]] constexpr size_type block_count() const noexcept { return size_; }
     [[nodiscard]] constexpr size_type size() const noexcept { return bit_size_; }
     [[nodiscard]] constexpr bool empty() const noexcept { return bit_size_ == 0; }
 
-    // iterators (bit-level, const only)
+    // -------------------------------------------------------------------------
+    // Iterators
+    // -------------------------------------------------------------------------
+
     [[nodiscard]] constexpr const_iterator begin() const noexcept { return inlined_bitset::make_const_iterator_(data_, size_type { 0 }); }
     [[nodiscard]] constexpr const_iterator end() const noexcept { return inlined_bitset::make_const_iterator_(data_, bit_size_); }
     [[nodiscard]] constexpr const_iterator cbegin() const noexcept { return begin(); }
@@ -2341,7 +2509,10 @@ public:
     [[nodiscard]] constexpr const_reverse_iterator crbegin() const noexcept { return rbegin(); }
     [[nodiscard]] constexpr const_reverse_iterator crend() const noexcept { return rend(); }
 
-    // block-level access
+    // -------------------------------------------------------------------------
+    // Block Iterators
+    // -------------------------------------------------------------------------
+
     [[nodiscard]] constexpr block_const_iterator block_begin() const noexcept { return data_; }
     [[nodiscard]] constexpr block_const_iterator block_end() const noexcept { return data_ + size_; }
     [[nodiscard]] constexpr block_const_iterator block_cbegin() const noexcept { return block_begin(); }
@@ -2351,7 +2522,10 @@ public:
     [[nodiscard]] constexpr block_const_reverse_iterator block_crbegin() const noexcept { return block_rbegin(); }
     [[nodiscard]] constexpr block_const_reverse_iterator block_crend() const noexcept { return block_rend(); }
 
-    // element access
+    // -------------------------------------------------------------------------
+    // Element access
+    // -------------------------------------------------------------------------
+
     [[nodiscard]] constexpr bool operator[] (size_type pos) const noexcept
     {
       size_type const block_index = pos / bits_per_block;
@@ -2374,13 +2548,19 @@ public:
       return (*this)[pos];
     }
 
-    // observers
+    // -------------------------------------------------------------------------
+    // Observers
+    // -------------------------------------------------------------------------
+
     [[nodiscard]] constexpr bool all() const noexcept { return all_blocks_(data_, bit_size_); }
     [[nodiscard]] constexpr bool any() const noexcept { return any_blocks_(data_, size_); }
     [[nodiscard]] constexpr bool none() const noexcept { return !any(); }
     [[nodiscard]] constexpr size_type count() const noexcept { return count_blocks_(data_, bit_size_); }
 
-    // find (bit index or npos)
+    // -------------------------------------------------------------------------
+    // Lookup
+    // -------------------------------------------------------------------------
+
     [[nodiscard]] constexpr size_type find_first() const noexcept
     {
       for (size_type i = 0; i < size_; ++i) {
@@ -2526,7 +2706,10 @@ public:
       return npos;
     }
 
-    // conversions
+    // -------------------------------------------------------------------------
+    // Conversions
+    // -------------------------------------------------------------------------
+
     template <class CharT = char, class Traits = std::char_traits<CharT>, class StrAlloc = std::allocator<CharT>>
     [[nodiscard]] constexpr std::basic_string<CharT, Traits, StrAlloc> to_string(CharT zero = CharT('0'), CharT one = CharT('1')) const
     {
@@ -2573,7 +2756,10 @@ public:
       return result;
     }
 
-    // relational
+    // -------------------------------------------------------------------------
+    // Set Relations
+    // -------------------------------------------------------------------------
+
     [[nodiscard]] constexpr bool is_subset_of(const_view const &other) const
     {
       if (bit_size_ != other.bit_size_) [[unlikely]] throw_size_mismatch_();
@@ -2611,13 +2797,17 @@ public:
     size_type bit_size_ = 0;
   };
 
+  // ---------------------------------------------------------------------------
+  // Views
+  // ---------------------------------------------------------------------------
+
   [[nodiscard]] constexpr const_view as_const_view() const noexcept
   {
     return const_view { data(), block_count(), bit_size_ };
   }
 
 #if defined(__cpp_lib_define_static)
-  /// Bake the blocks into static storage and return a read-only view over them.
+  /** @brief Returns a view over the blocks copied into static storage. */
   [[nodiscard]] static consteval const_view freeze(inlined_bitset const &src)
   {
     static_assert(std::is_structural_v<block_type>,
@@ -2667,6 +2857,10 @@ private:
 private:
   size_type bit_size_ {};
 };
+
+// ---------------------------------------------------------------------------
+// Non-member functions: operations
+// ---------------------------------------------------------------------------
 
 template <std::unsigned_integral Block, std::size_t N, class Allocator>
 [[nodiscard]] constexpr inlined_bitset<Block, N, Allocator> operator& (inlined_bitset<Block, N, Allocator> const &lhs,
@@ -2761,10 +2955,15 @@ std::basic_istream<CharT, Traits> &operator>> (std::basic_istream<CharT, Traits>
 
 } // namespace stdex
 
-// ---------- pmr alias ----------
+// -----------------------------------------------------------------------------
+// PMR aliases
+// -----------------------------------------------------------------------------
+
 #include <memory_resource>
+
 namespace stdex::pmr
 {
+/** @brief `inlined_bitset` using `std::pmr::polymorphic_allocator`. */
 template <std::unsigned_integral Block = std::uint64_t, std::size_t N = 0>
 using inlined_bitset = stdex::inlined_bitset<Block, N, std::pmr::polymorphic_allocator<Block>>;
 } // namespace stdex::pmr
@@ -2772,14 +2971,21 @@ using inlined_bitset = stdex::inlined_bitset<Block, N, std::pmr::polymorphic_all
 #if defined(__cpp_lib_format) && __cpp_lib_format >= 202110L && defined(__cpp_lib_format_ranges) && __cpp_lib_format_ranges >= 202207L
 #  include <format>
 
+// -----------------------------------------------------------------------------
+// std::formatter Specialization
+// -----------------------------------------------------------------------------
+
 namespace std
 {
 template <class Block, std::size_t N, class Allocator>
 inline constexpr range_format format_kind<stdex::inlined_bitset<Block, N, Allocator>> = range_format::sequence;
 
-/// The mutable iterator dereferences to a bit proxy, so the standard range
-/// formatter's formattable<range_reference_t<R>> check needs a formatter for
-/// the proxy.
+/**
+ * @brief Formatter for the mutable bit proxy.
+ *
+ * The standard range formatter checks `formattable<range_reference_t<R>>`, so
+ * the proxy needs its own formatter.
+ */
 template <class Block, class CharT>
 requires std::same_as<CharT, char> || std::same_as<CharT, wchar_t>
 struct formatter<stdex::bitset_detail::bit_reference<Block>, CharT>
@@ -2803,3 +3009,7 @@ private:
 } // namespace std
 
 #endif // defined(__cpp_lib_format) && __cpp_lib_format >= 202110L && defined(__cpp_lib_format_ranges) && __cpp_lib_format_ranges >= 202207L
+
+#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_AMD64) || (defined(_M_IX86) && _M_IX86_FP >= 2))
+#undef STDEX_MSVC_RT_INSTRUCTION_SET_ARCHITECTURE_DISPATCH_
+#endif

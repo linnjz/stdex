@@ -18,13 +18,44 @@
 #include <stdexcept> // std::out_of_range
 #include <version>   // __cpp_lib_containers_ranges
 
-#include "unordered_flat_detail/ufmap_traits.hpp"
-#include "unordered_flat_detail/hash_table.hpp"
-#include "hash.hpp"
-#include "optional.hpp"
+#include "unordered_flat_detail/ufmap_traits.hpp" // ufmap_traits
+#include "unordered_flat_detail/hash_table.hpp"   // hash_table, guide_*
+#include "hash.hpp"                               // stdex::hash
+#include "optional.hpp"                           // stdex::optional, nullopt
 
 namespace stdex
 {
+/**
+ * @brief Flat hash map with optional inline storage and average O(1) lookup.
+ *
+ * @details
+ * Keys and mapped values are stored in one contiguous array; a separate array
+ * of 15-slot groups stores the fingerprint and occupancy bits used to skip
+ * empty slots. Insertion past `N` moves the table to a heap block; `reset`
+ * clears the table and moves it back when `N != 0`.
+ *
+ * The interface is `std::unordered_map` plus `lookup`, `reset`, `capacity`,
+ * `inline_capacity`, `is_heap`, and `is_stack`. `const_view` and `freeze`
+ * expose a pointer-only read-only view for statically stored tables.
+ *
+ * @tparam KeyType Key type; must be an object type.
+ * @tparam MappedType Mapped value type; must be an object type.
+ * @tparam N Inline element count; `0` disables inline storage. Other values
+ *         must equal `groups * 15 - 1` (29, 59, 119, ...), matching the
+ *         group-of-15 layout.
+ * @tparam Hasher Hash function type.
+ * @tparam KeyEqual Key equality type.
+ * @tparam Allocator Allocator type; rebound to `std::pair<KeyType,
+ *         MappedType>`.
+ *
+ * @par Complexity
+ * Lookup, insertion, and erase are average O(1); the worst case is O(n) when
+ * every key lands in one group.
+ *
+ * @warning Insertion and `rehash` may move elements, invalidating all
+ * iterators and references when the table grows. Erase invalidates only the
+ * erased element. `clear` and `reset` invalidate every iterator and reference.
+ */
 template <class KeyType, class MappedType, std::size_t N = 0,
           class Hasher = stdex::hash<KeyType>,
           class KeyEqual = std::equal_to<KeyType>,
@@ -42,14 +73,21 @@ class unordered_flat_map : public unordered_flat_detail::hash_table<unordered_fl
   static_assert(std::is_same_v<typename Allocator::value_type, typename base::value_type>,
                 "allocator value_type must match the container value_type");
 public:
-  // ---------- exported member types ----------
+  // ---------------------------------------------------------------------------
+  // Types
+  // ---------------------------------------------------------------------------
+
+  // Re-exposed from `hash_table`; the contracts live on the base class.
   using typename base::hasher;
   using typename base::key_equal;
   using typename base::allocator_type;
-  
+
+  /** @brief Read-only view over a frozen table (see `freeze`). */
   using typename base::const_view;
 
+  /** @brief Mapped value type stored with each key. */
   using mapped_type = typename traits::mapped_type;
+
   using typename base::key_type;
   using typename base::value_type;
   using typename base::size_type;
@@ -66,34 +104,44 @@ public:
   using typename base::node_type;
   using typename base::insert_return_type;
 
+  // ---------------------------------------------------------------------------
+  // Forwarded Interface
+  // ---------------------------------------------------------------------------
+
+  // The base stays public so the standard container requirements hold; these
+  // declarations keep the full surface visible in this header.
+
+  /** @brief Number of elements stored inline; equal to `N`. */
   using base::inline_capacity;
+
+  // Storage-state observers; with `N == 0`, `is_heap()` is always true.
   using base::is_heap;
   using base::is_stack;
 
-  // ---------- exported observers ----------
+  // Observers.
   using base::get_allocator;
   using base::hash_function;
   using base::key_eq;
 
-  // ---------- exported capacity ----------
+  // Capacity. `bucket_count()` equals `capacity()`; both report the slot
+  // count (`groups * 15 - 1` once storage is allocated).
   using base::bucket_count;
   using base::capacity;
   using base::empty;
   using base::load_factor;
-  using base::max_load_factor;
+  using base::max_load_factor; // Fixed at 0.875; the setter is ignored.
   using base::max_size;
   using base::size;
 
-  // ---------- exported iterators ----------
+  // Iterators.
   using base::begin;
   using base::cbegin;
   using base::cend;
   using base::end;
 
-  // ---------- exported swap ----------
+  // Modifiers. `rehash` takes a slot count; `reserve` takes an element count;
+  // `reset` returns a heap-backed table to inline storage when `N != 0`.
   using base::swap;
-
-  // ---------- exported modifiers ----------
   using base::rehash;
   using base::reserve;
   using base::clear;
@@ -107,14 +155,17 @@ public:
   using base::extract;
   using base::merge;
 
-  // ---------- exported lookup ----------
+  // Lookup.
   using base::find;
   using base::count;
   using base::contains;
   using base::equal_range;
 
 public:
-  // ---------- five rules ----------
+  // ---------------------------------------------------------------------------
+  // Special member functions
+  // ---------------------------------------------------------------------------
+
   constexpr unordered_flat_map()
       : base { hasher {}, key_equal {}, allocator_type {} } { };
 
@@ -157,7 +208,10 @@ public:
     return *this;
   }
 
-  // ---------- bucket / hash / key_equal constructor ----------
+  // ---------------------------------------------------------------------------
+  // Construction
+  // ---------------------------------------------------------------------------
+
   constexpr explicit unordered_flat_map(size_type buckets)
       : base { hasher {}, key_equal {}, allocator_type {} }
   {
@@ -194,7 +248,7 @@ public:
     if (buckets > 0) this->reserve(buckets);
   }
 
-  // ---------- iterator-range constructor ----------
+  // Iterator-range constructors.
   template <class Iter>
   constexpr unordered_flat_map(Iter first, Iter last)
       : base { hasher {}, key_equal {}, allocator_type {} }
@@ -258,7 +312,7 @@ public:
   }
 
 #ifdef __cpp_lib_containers_ranges
-  // ---------- from_range constructor ----------
+  // From-range constructors.
   template <unordered_flat_detail::container_compatible_range<value_type> Rng>
   constexpr unordered_flat_map(std::from_range_t, Rng &&rng)
       : base { hasher {}, key_equal {}, allocator_type {} }
@@ -322,7 +376,7 @@ public:
   }
 #endif // __cpp_lib_containers_ranges
 
-  // ---------- initializer_list constructor ----------
+  // Initializer-list constructors.
   constexpr unordered_flat_map(std::initializer_list<value_type> ilist)
       : base { hasher {}, key_equal {}, allocator_type {} }
   {
@@ -377,7 +431,10 @@ public:
     this->insert(ilist.begin(), ilist.end());
   }
 
-  // ---------- initializer_list assignment ----------
+  // ---------------------------------------------------------------------------
+  // Assignment
+  // ---------------------------------------------------------------------------
+
   constexpr unordered_flat_map &operator= (std::initializer_list<value_type> ilist)
   {
     this->clear();
@@ -385,7 +442,10 @@ public:
     return *this;
   }
 
-  // ---------- element access ----------
+  // ---------------------------------------------------------------------------
+  // Element access
+  // ---------------------------------------------------------------------------
+
   constexpr mapped_type &operator[] (key_type const &key_val)
   {
     return this->emplace(std::piecewise_construct, std::forward_as_tuple(key_val), std::forward_as_tuple()).first->second;
@@ -426,7 +486,10 @@ public:
     return it->second;
   }
 
-  // ---------- lookup ----------
+  // ---------------------------------------------------------------------------
+  // Lookup
+  // ---------------------------------------------------------------------------
+
   [[nodiscard]] constexpr stdex::optional<mapped_type &> lookup(key_type const &key_val)
   {
     auto it = this->find(key_val);
@@ -457,7 +520,10 @@ public:
     return it->second;
   }
 
-  // ---------- try_emplace ----------
+  // ---------------------------------------------------------------------------
+  // Modifiers
+  // ---------------------------------------------------------------------------
+
   template <class... Mappedty>
   constexpr std::pair<iterator, bool> try_emplace(key_type const &key_val, Mappedty &&...args)
   {
@@ -486,7 +552,6 @@ public:
     return try_emplace(std::move(key_val), std::forward<Mappedty>(args)...).first;
   }
 
-  // ---------- insert_or_assign ----------
   template <class Mappedty>
   constexpr std::pair<iterator, bool> insert_or_assign(key_type const &key_val, Mappedty &&obj)
   {
@@ -526,7 +591,11 @@ public:
   }
 };
 
-// ---------- CTAD iterator-range ----------
+// -----------------------------------------------------------------------------
+// Deduction guides
+// -----------------------------------------------------------------------------
+
+// Iterator-range guides.
 template <class Iter,
           class Hash  = stdex::hash<unordered_flat_detail::guide_key_t<Iter>>,
           class KeyEq = std::equal_to<unordered_flat_detail::guide_key_t<Iter>>,
@@ -558,7 +627,7 @@ unordered_flat_map(Iter, Iter, unordered_flat_detail::guide_size_type_t<Alloc>, 
 unordered_flat_map<unordered_flat_detail::guide_key_t<Iter>, unordered_flat_detail::guide_mapped_t<Iter>, 0,
                    Hash, std::equal_to<unordered_flat_detail::guide_key_t<Iter>>, Alloc>;
 
-// ---------- CTAD initializer_list ----------
+// Initializer-list guides.
 template <class Key, class T,
           class Hash  = stdex::hash<Key>,
           class KeyEq = std::equal_to<Key>,
@@ -586,7 +655,7 @@ unordered_flat_map(std::initializer_list<std::pair<Key, T>>, unordered_flat_deta
 unordered_flat_map<Key, T, 0, Hash, std::equal_to<Key>, Alloc>;
 
 #ifdef __cpp_lib_containers_ranges
-// ---------- CTAD from_range ----------
+// From-range guides.
 template <std::ranges::input_range Rng,
           class Hash  = stdex::hash<unordered_flat_detail::range_key_t<Rng>>,
           class KeyEq = std::equal_to<unordered_flat_detail::range_key_t<Rng>>,
@@ -617,7 +686,10 @@ unordered_flat_map<unordered_flat_detail::range_key_t<Rng>, unordered_flat_detai
                    Hash, std::equal_to<unordered_flat_detail::range_key_t<Rng>>, Alloc>;
 #endif // __cpp_lib_containers_ranges
 
-// ---------- non-member swap ----------
+// -----------------------------------------------------------------------------
+// Non-member functions: swap/erase_if
+// -----------------------------------------------------------------------------
+
 template <class KeyType, class MappedType, std::size_t N, class Hasher, class KeyEqual, class Allocator>
 constexpr void swap(unordered_flat_map<KeyType, MappedType, N, Hasher, KeyEqual, Allocator> &a,
                     unordered_flat_map<KeyType, MappedType, N, Hasher, KeyEqual, Allocator> &b)
@@ -626,7 +698,6 @@ constexpr void swap(unordered_flat_map<KeyType, MappedType, N, Hasher, KeyEqual,
   a.swap(b);
 }
 
-// ---------- erase_if ----------
 template <class KeyType, class MappedType, std::size_t N, class Hasher, class KeyEqual, class Allocator, class Pred>
 typename unordered_flat_map<KeyType, MappedType, N, Hasher, KeyEqual, Allocator>::size_type
 erase_if(unordered_flat_map<KeyType, MappedType, N, Hasher, KeyEqual, Allocator> &c, Pred pred)
@@ -634,14 +705,17 @@ erase_if(unordered_flat_map<KeyType, MappedType, N, Hasher, KeyEqual, Allocator>
   using map_t = unordered_flat_map<KeyType, MappedType, N, Hasher, KeyEqual, Allocator>;
   auto const old_size = c.size();
   for (auto it = c.begin(); it != c.end(); ) {
-    if (pred(*it)) it = c.erase(it);   // lazy_iterator → iterator
+    if (pred(*it)) it = c.erase(it);   // lazy_iterator -> iterator
     else           ++it;
   }
   return static_cast<typename map_t::size_type>(old_size - c.size());
 }
 } // namespace stdex
 
-// ---------- pmr alias ----------
+// -----------------------------------------------------------------------------
+// PMR aliases
+// -----------------------------------------------------------------------------
+
 #include <memory_resource>
 namespace stdex::pmr
 {
@@ -658,6 +732,10 @@ using unordered_flat_map = stdex::unordered_flat_map<
 
 #if defined(__cpp_lib_format) && __cpp_lib_format >= 202110L && defined(__cpp_lib_format_ranges) && __cpp_lib_format_ranges >= 202207L
 #  include <format>
+
+// -----------------------------------------------------------------------------
+// std::format_kind Specialization
+// -----------------------------------------------------------------------------
 
 namespace std
 {

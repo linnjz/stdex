@@ -36,15 +36,25 @@
 namespace stdex
 {
 /**
- * @brief Contiguous sequence with up to @p N inline elements and a heap
- *        fallback, built directly on @c inline_storage.
+ * @brief Contiguous sequence with `N` elements of inline storage before the
+ * heap.
  *
- * @details This is @c inlined_bitset with the bit packing removed: the same
- * five-rule wiring, iterator/observer/proxy-free surface, assign/insert/erase
- * family and comparisons, over one @c inline_storage instance. That base owns
- * exactly one allocator and one inline-or-heap block, so a container built on
- * it never carries a second allocator the way composing std::vector members
- * would.
+ * @details
+ * The first `inline_capacity` elements live in a buffer inside the object.
+ * Growth past that moves every element to a heap block, and the container keeps
+ * using the heap until `shrink_to_fit()` finds `size() <= inline_capacity` and
+ * moves the elements back. `clear()` never releases a heap block.
+ *
+ * `inlined_bitset` uses the same storage with bit packing added; this header is
+ * the byte-per-element counterpart. A `std::format_kind` specialization is
+ * provided when the standard library supports range formatting.
+ *
+ * `append`, `append_range`, `is_heap`, and `is_stack` are extensions to the
+ * standard container interface.
+ *
+ * @tparam T Element type.
+ * @tparam N Inline element count; `0` sends every element to the heap.
+ * @tparam Allocator Allocator type, rebound to `T`.
  */
 template <class T, std::size_t N, class Allocator = std::allocator<T>>
 class inlined_vector : private inline_storage<T, N, Allocator>
@@ -52,6 +62,8 @@ class inlined_vector : private inline_storage<T, N, Allocator>
   using base = inline_storage<T, N, Allocator>;
 
 public:
+  // Re-exposed individually: private inheritance hides the base's names, and
+  // the public interface should not spell aliases as `base::value_type`.
   using typename base::value_type;
   using typename base::allocator_type;
   using typename base::allocator_traits;
@@ -66,9 +78,12 @@ public:
   using typename base::reverse_iterator;
   using typename base::const_reverse_iterator;
 
+  /** @brief Number of elements stored inline; equal to `N`. */
   using base::inline_capacity;
 
 private:
+  // Base helpers used by the definitions below; naming them once keeps the
+  // bodies free of `base::` qualifiers.
   using base::copy_assignment_from_;
   using base::copy_construct_from_;
   using base::assign_range_;
@@ -86,7 +101,8 @@ private:
   using base::throw_length_error_;
 
 public:
-  // Re-expose base observers that private inheritance would otherwise hide.
+  // Re-exposed observers, iterators, capacity, and modifiers; private
+  // inheritance would otherwise hide this whole surface.
   using base::begin;
   using base::capacity;
   using base::cbegin;
@@ -109,7 +125,10 @@ public:
   using base::size;
   using base::swap;
 
-  // ---------- construction ----------
+  // ---------------------------------------------------------------------------
+  // Construction
+  // ---------------------------------------------------------------------------
+
   constexpr inlined_vector() noexcept
       : base { allocator_type {} }
   {
@@ -164,6 +183,10 @@ public:
 
   constexpr ~inlined_vector() = default;
 
+  // ---------------------------------------------------------------------------
+  // Assignment
+  // ---------------------------------------------------------------------------
+
   constexpr inlined_vector &operator= (inlined_vector const &other)
   {
     copy_assignment_from_(other);
@@ -186,7 +209,10 @@ public:
     return *this;
   }
 
-  // ---------- element access ----------
+  // ---------------------------------------------------------------------------
+  // Element access
+  // ---------------------------------------------------------------------------
+
   [[nodiscard]] constexpr reference operator[] (size_type const index) noexcept
   {
     assert(index < size());
@@ -235,7 +261,10 @@ public:
     return data()[size() - 1];
   }
 
-  // ---------- modifiers ----------
+  // ---------------------------------------------------------------------------
+  // Modifiers
+  // ---------------------------------------------------------------------------
+
   template <class... Args>
   requires std::constructible_from<value_type, Args...>
   constexpr reference emplace_back(Args &&...args)
@@ -418,7 +447,10 @@ public:
   }
 #endif
 
-  // ---------- comparison ----------
+  // ---------------------------------------------------------------------------
+  // Comparison
+  // ---------------------------------------------------------------------------
+
   [[nodiscard]] constexpr bool operator== (inlined_vector const &other) const
   {
     if (size() != other.size()) return false;
@@ -431,6 +463,10 @@ public:
     return std::lexicographical_compare_three_way(begin(), end(), other.begin(), other.end(),
                                                   base::synth_three_way);
   }
+
+  // ---------------------------------------------------------------------------
+  // Swap
+  // ---------------------------------------------------------------------------
 
   constexpr void swap(inlined_vector &other) noexcept(noexcept(base::swap(other)))
   {
@@ -454,8 +490,12 @@ private:
 };
 } // namespace stdex
 
-// ---------- pmr alias ----------
 #include <memory_resource>
+
+// -----------------------------------------------------------------------------
+// PMR aliases
+// -----------------------------------------------------------------------------
+
 namespace stdex::pmr
 {
 template <class T, std::size_t N>
@@ -464,6 +504,10 @@ using inlined_vector = stdex::inlined_vector<T, N, std::pmr::polymorphic_allocat
 
 #if defined(__cpp_lib_format) && __cpp_lib_format >= 202110L && defined(__cpp_lib_format_ranges) && __cpp_lib_format_ranges >= 202207L
 #  include <format>
+
+// -----------------------------------------------------------------------------
+// std::formatter Specialization
+// -----------------------------------------------------------------------------
 
 namespace std
 {

@@ -16,20 +16,17 @@
 
 #pragma once
 
-#include <algorithm>        // std::copy, std::equal, std::fill_n, std::move,
-                            // std::lexicographical_compare_three_way, std::swap_ranges
-#include <compare>
-#include <concepts>         // std::constructible_from, std::default_initializable,
-                            // std::equality_comparable, std::swappable
+#include <algorithm>        // std::copy, std::equal, std::fill_n, std::move
+#include <compare>          // std::strong_ordering
+#include <concepts>         // std::constructible_from, std::swappable
 #include <cstddef>          // std::size_t
 #include <initializer_list> // std::initializer_list
-#include <iterator>         // std::input_iterator, std::sentinel_for, std::iter_reference_t
+#include <iterator>         // std::input_iterator, std::sentinel_for
 #include <memory>           // std::addressof, std::destroy_n
 #include <ranges>           // std::from_range_t, std::ranges::begin/end
-#include <tuple>            // std::tuple_size, std::tuple_element (structured bindings)
-#include <type_traits>      // std::is_object_v, std::is_nothrow_*, std::is_assignable_v,
-                            // std::is_trivially_*, std::integral_constant
-#include <utility>          // std::in_place_t
+#include <tuple>            // std::tuple_size, std::tuple_element
+#include <type_traits>      // std::is_nothrow_*, std::is_trivially_*
+#include <utility>          // std::in_place_t, std::move
 #include <version>          // __cpp_lib_containers_ranges
 
 #include "inplace_storage.hpp"
@@ -37,6 +34,20 @@
 
 namespace stdex
 {
+/**
+ * @brief Fixed-size contiguous container with embedded elements.
+ *
+ * @details
+ * Except for the `uninitialized_t` constructor, all `N` slots stay alive for
+ * the lifetime of the container: construction requires exactly `N` elements,
+ * and element access plus comparison mirror `std::array`. The default
+ * constructor value-initializes every element and therefore requires
+ * `std::default_initializable<T>`; `inplace_array(uninitialized_t)` leaves the
+ * slots to the caller instead.
+ *
+ * @tparam T Element type.
+ * @tparam N Number of elements; may be zero.
+ */
 template <class T, std::size_t N>
 class inplace_array : private inplace_storage<inplace_storage_detail::storage_no_size_base, T, N>
 {
@@ -44,6 +55,10 @@ class inplace_array : private inplace_storage<inplace_storage_detail::storage_no
   using base = inplace_storage<inplace_storage_detail::storage_no_size_base, T, N>;
 
 public:
+  // ---------------------------------------------------------------------------
+  // Types
+  // ---------------------------------------------------------------------------
+
   using value_type             = base::value_type;
   using pointer                = base::pointer;
   using const_pointer          = base::const_pointer;
@@ -56,6 +71,10 @@ public:
   using reverse_iterator       = base::reverse_iterator;
   using const_reverse_iterator = base::const_reverse_iterator;
 
+  // ---------------------------------------------------------------------------
+  // Special member functions
+  // ---------------------------------------------------------------------------
+
   constexpr inplace_array() noexcept(std::is_nothrow_default_constructible_v<value_type>)
   requires std::default_initializable<value_type>
       : base {}
@@ -63,18 +82,25 @@ public:
     ::stdex::uninitialized_value_construct_n(data(), static_cast<difference_type>(size()));
   }
 
-  /// Leaves all N slots uninitialized. Precondition: the caller constructs
-  /// every element before this object is destroyed; until then the container's
-  /// destructor (which destroys N elements) would run over dead storage.
+  /**
+   * @brief Creates the array without constructing any element.
+   *
+   * @details
+   * Unlike every other constructor, this one leaves all `N` slots
+   * uninitialized. The caller constructs each element and keeps the invariant
+   * that the full array is alive before destruction.
+   *
+   * @pre The behavior is undefined unless all `N` elements are constructed
+   *      before the array is destroyed.
+   */
   constexpr inplace_array(uninitialized_t) noexcept
       : base {}
   {
   }
 
-  // ---------- rule of five ----------
   // Destruction lives here (not in the storage base): see the note in
-  // inplace_storage's destructor: the base subobject is destroyed during a
-  // throwing constructor, when fewer than N elements are alive.
+  // `inplace_storage`'s destructor: the base subobject is destroyed during a
+  // throwing constructor, when fewer than `N` elements are alive.
   constexpr ~inplace_array() requires std::is_trivially_destructible_v<T> = default;
   constexpr ~inplace_array() noexcept
   requires (!std::is_trivially_destructible_v<T>)
@@ -119,6 +145,20 @@ public:
     return *this;
   }
 
+  // ---------------------------------------------------------------------------
+  // Construction
+  // ---------------------------------------------------------------------------
+
+  /**
+   * @brief Constructs every element in place from the same arguments.
+   *
+   * @details
+   * Every element is constructed from the same argument pack; the one-argument
+   * case takes the `uninitialized_fill_n` fast path.
+   *
+   * @tparam Args Element constructor argument types.
+   * @param args Arguments forwarded to every element constructor.
+   */
   template <class... Args>
   requires std::constructible_from<value_type, Args const &...>
   constexpr inplace_array(std::in_place_t, Args const &...args)
@@ -145,7 +185,6 @@ public:
     (void) ::stdex::uninitialized_copy(ilist.begin(), ilist.end(), data(), data() + size());
   }
 
-  // ---------- iterator-pair construction ----------
   template <std::forward_iterator It, std::sentinel_for<It> Sent>
   requires std::constructible_from<value_type, std::iter_reference_t<It>>
   constexpr inplace_array(It first, Sent last)
@@ -184,19 +223,28 @@ public:
   }
 #endif
 
-  // ---------- element access ----------
+  // ---------------------------------------------------------------------------
+  // Element access
+  // ---------------------------------------------------------------------------
+
   using base::operator[];
   using base::at;
   using base::front;
   using base::back;
   using base::data;
 
-  // ---------- capacity ----------
+  // ---------------------------------------------------------------------------
+  // Capacity
+  // ---------------------------------------------------------------------------
+
   using base::empty;
   using base::max_size;
   using base::size;
 
-  // ---------- iterators ----------
+  // ---------------------------------------------------------------------------
+  // Iterators
+  // ---------------------------------------------------------------------------
+
   using base::begin;
   using base::end;
   using base::rbegin;
@@ -206,6 +254,10 @@ public:
   using base::crbegin;
   using base::crend;
 
+  // ---------------------------------------------------------------------------
+  // Modifiers
+  // ---------------------------------------------------------------------------
+
   constexpr void fill(const_reference value)
   requires std::is_assignable_v<value_type &, const_reference>
   {
@@ -213,7 +265,7 @@ public:
     std::fill_n(data(), size(), value);
   }
 
-  // Matches std::array: swapping an object with itself is undefined behavior
+  // Matches `std::array`: swapping an object with itself is undefined behavior
   // (the element ranges alias), so no self-check is performed.
   constexpr void swap(inplace_array &other) noexcept(std::is_nothrow_swappable_v<value_type>)
   requires std::swappable<value_type>
@@ -226,7 +278,10 @@ public:
     lhs.swap(rhs);
   }
 
-  // ---------- comparison ----------
+  // ---------------------------------------------------------------------------
+  // Comparison
+  // ---------------------------------------------------------------------------
+
   friend constexpr bool operator== (inplace_array const &lhs, inplace_array const &rhs)
   requires std::equality_comparable<value_type>
   {
@@ -243,6 +298,16 @@ public:
   }
 };
 
+/**
+ * @brief Zero-element `inplace_array` specialization.
+ *
+ * @details
+ * The array is permanently empty. The initializer-list, iterator-range, and
+ * `from_range` constructors throw `std::length_error` when given any element;
+ * `fill()` and `swap()` are no-ops, and every pair of objects compares equal.
+ *
+ * @tparam T Element type.
+ */
 template <class T>
 class inplace_array<T, 0> : private inplace_storage<inplace_storage_detail::storage_no_size_base, T, 0>
 {
@@ -250,6 +315,10 @@ class inplace_array<T, 0> : private inplace_storage<inplace_storage_detail::stor
   using base = inplace_storage<inplace_storage_detail::storage_no_size_base, T, 0>;
 
 public:
+  // ---------------------------------------------------------------------------
+  // Types
+  // ---------------------------------------------------------------------------
+
   using typename base::value_type;
   using typename base::pointer;
   using typename base::const_pointer;
@@ -262,7 +331,7 @@ public:
   using typename base::reverse_iterator;
   using typename base::const_reverse_iterator;
 
-  // element access / capacity / iterators: reuse the empty versions from the base
+  // Element access, capacity, and iterators are inherited empty from the base.
   using base::operator[];
   using base::at;
   using base::front;
@@ -280,6 +349,10 @@ public:
   using base::crbegin;
   using base::crend;
 
+  // ---------------------------------------------------------------------------
+  // Special member functions
+  // ---------------------------------------------------------------------------
+
   constexpr inplace_array() noexcept = default;
   constexpr inplace_array(uninitialized_t) noexcept {}
   constexpr inplace_array(inplace_array const &) = default;
@@ -287,6 +360,10 @@ public:
   constexpr inplace_array &operator= (inplace_array const &) = default;
   constexpr inplace_array &operator= (inplace_array &&) = default;
   constexpr ~inplace_array() = default;
+
+  // ---------------------------------------------------------------------------
+  // Construction
+  // ---------------------------------------------------------------------------
 
   template <class... Args>
   constexpr inplace_array(std::in_place_t, Args const &...) noexcept {}
@@ -313,9 +390,17 @@ public:
   }
 #endif
 
+  // ---------------------------------------------------------------------------
+  // Modifiers
+  // ---------------------------------------------------------------------------
+
   constexpr void fill(const_reference) noexcept {}
   constexpr void swap(inplace_array &) noexcept {}
   friend constexpr void swap(inplace_array &, inplace_array &) noexcept {}
+
+  // ---------------------------------------------------------------------------
+  // Comparison
+  // ---------------------------------------------------------------------------
 
   friend constexpr bool operator== (inplace_array const &, inplace_array const &)
   requires std::equality_comparable<value_type>
@@ -332,7 +417,25 @@ public:
   }
 };
 
-/// Non-member interface mirroring std::array: get<I>() and to_inplace_array()
+// -----------------------------------------------------------------------------
+// Non-member functions
+// -----------------------------------------------------------------------------
+
+/**
+ * @brief Returns the `I`th element of an `inplace_array`.
+ *
+ * @details
+ * The four overloads mirror `std::get` for built-in arrays and forward
+ * constness and value category. An index outside `[0, N)` is a compile-time
+ * error.
+ *
+ * @tparam I Element index.
+ * @tparam T Element type.
+ * @tparam N Number of elements.
+ *
+ * @return A reference to `arr[I]` with the overload's constness and value
+ * category.
+ */
 template <std::size_t I, class T, std::size_t N>
 [[nodiscard]] constexpr T &get(inplace_array<T, N> &arr) noexcept
 {
@@ -361,6 +464,14 @@ template <std::size_t I, class T, std::size_t N>
   return std::move(arr[I]);
 }
 
+/**
+ * @brief Copies a built-in array into an `inplace_array`.
+ *
+ * @tparam T Element type of the source array.
+ * @tparam N Number of elements; deduced from the source.
+ *
+ * @return An `inplace_array` holding copies of the source elements.
+ */
 template <class T, std::size_t N>
 [[nodiscard]] constexpr inplace_array<std::remove_cv_t<T>, N> to_inplace_array(T (&a)[N])
 {
@@ -370,6 +481,14 @@ template <class T, std::size_t N>
   return inplace_array<std::remove_cv_t<T>, N>(a, a + N);
 }
 
+/**
+ * @brief Moves a built-in array into an `inplace_array`.
+ *
+ * @tparam T Element type of the source array.
+ * @tparam N Number of elements; deduced from the source.
+ *
+ * @return An `inplace_array` holding the moved elements.
+ */
 template <class T, std::size_t N>
 [[nodiscard]] constexpr inplace_array<std::remove_cv_t<T>, N> to_inplace_array(T (&&a)[N])
 {
@@ -380,8 +499,9 @@ template <class T, std::size_t N>
 }
 } // namespace stdex
 
-/// Structured-binding support: std::tuple_size / std::tuple_element for
-/// inplace_array (the element lookup itself goes through stdex::get via ADL).
+// Structured-binding support: `std::tuple_size` and `std::tuple_element`
+// describe the fixed size to structured bindings; element lookup goes through
+// `stdex::get` via ADL.
 namespace std
 {
 template <class T, std::size_t N>
@@ -395,6 +515,10 @@ struct tuple_element<I, stdex::inplace_array<T, N>>
   using type = T;
 };
 } // namespace std
+
+// -----------------------------------------------------------------------------
+// std::format_kind Specialization
+// -----------------------------------------------------------------------------
 
 #if defined(__cpp_lib_format) && __cpp_lib_format >= 202110L && defined(__cpp_lib_format_ranges) && __cpp_lib_format_ranges >= 202207L
 #  include <format>

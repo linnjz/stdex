@@ -28,7 +28,7 @@
 #include <array>            // std::array
 #include <bit>              // std::has_single_bit, std::popcount
 #include <cassert>          // assert
-#include <concepts>         // std::assignable_from, std::invocable, std::predicate, std::same_as
+#include <concepts>         // std::assignable_from, std::invocable
 #include <cstddef>          // std::ptrdiff_t, std::size_t
 #include <cstdint>          // std::uint32_t
 #include <cstdlib>          // std::abort
@@ -37,12 +37,12 @@
 #include <initializer_list> // std::initializer_list
 #include <ios>              // std::ios_base, std::streamsize
 #include <istream>          // std::basic_istream
-#include <meta>             // std::define_static_string, std::meta::*
+#include <meta>             // std::define_static_*, std::meta::*
 #include <ostream>          // std::basic_ostream
 #include <ranges>           // std::views::filter, std::views::iota
 #include <string>           // std::basic_string, std::string, std::to_string
 #include <string_view>      // std::string_view
-#include <type_traits>      // std::integral_constant, std::invoke_result_t, std::is_*
+#include <type_traits>      // std::*_t, std::is_*
 #include <utility>          // std::forward, std::move, std::to_underlying
 
 #if STDEX_ENUMS_NAME_MODE != 0
@@ -55,6 +55,11 @@
 
 namespace stdex
 {
+
+// -----------------------------------------------------------------------------
+// Enumeration concepts
+// -----------------------------------------------------------------------------
+
 template <class E>
 concept enumeration = std::is_enum_v<E>;
 
@@ -72,18 +77,27 @@ concept underlying_unsigned_enumeration = std::is_enum_v<E> && std::is_unsigned_
 
 namespace enums
 {
+
+// -----------------------------------------------------------------------------
+// Reflected metadata
+// -----------------------------------------------------------------------------
+
+/** @brief One reflected enumerator together with its unqualified name. */
 template <enumeration E>
 struct entry
 {
-  E value;
-  std::string_view name;
+  E value;               ///< Enumerator value.
+  std::string_view name; ///< Unqualified name in static storage.
 };
 
 namespace detail
 {
-/// std::make_unsigned_t is ill-formed for bool, but bool is a valid enum
-/// underlying type.  unsigned char covers the same value range, which is all
-/// the offset/flag arithmetic below needs.
+/// @brief Maps an enum's underlying type to an unsigned type of the same
+/// width.
+///
+/// `std::make_unsigned_t` is ill-formed for bool, but bool is a valid enum
+/// underlying type. `unsigned char` covers the same value range, which is all
+/// the offset and flag arithmetic below needs.
 template <class T>
 struct unsigned_underlying
 {
@@ -136,32 +150,35 @@ struct case_insensitive_equal
 };
 
 #if STDEX_ENUMS_NAME_MODE != 0
-/// Scope-chain and segment helpers shared by qualified-name modes 1 and 2.
 namespace qualified
 {
-/// @brief Joined scope chain and the offsets that address every requested name
-///        depth within one stored full name.
+/// @brief Joined scope chain and the offsets that address every requested
+///        name depth within one stored full name.
 ///
 /// `prefix` is build-time state: the final metadata keeps only the full-name
 /// blob, whose entries already begin with this prefix.
 struct scope_info
 {
-  std::string prefix; ///< Outer-to-inner segments joined with `"::"`.
-  /// offsets[d] starts the suffix with d trailing scopes; offsets[0] is the
-  /// enumerator name itself.
+  std::string prefix; ///< Outer-to-inner segments joined by `"::"`.
+
+  ///< Suffix start for each scope depth.
+  ///< `offsets[d]` starts the suffix with `d` trailing scopes; `offsets[0]` is
+  ///< the enumerator name itself.
   std::vector<std::size_t> offsets;
+
   std::size_t depth = 0; ///< Number of scope segments in `prefix`.
 };
 
-/// @brief Truncates at the first template `[with ...]` note and rewrites
-///        libstdc++/libc++ inline namespaces (`std::__cxx11::`, `std::__1::`)
-///        to `std::`.
+/// @brief Truncates at the first template `[with ...]` note and rewrites libstdc++/libc++
+///         inline namespaces (`std::__cxx11::`, `std::__1::`) to `std::`.
+///
 /// @param text Diagnostic spelling to normalize.
 /// @return Normalized spelling.
-/// @note TODO: adapt to GCC, Clang, and MSVC.  The `[with ...]` suffix and
-///       the `std::__cxx11::` / `std::__1::` inline-namespace spellings are
-///       library- and compiler-specific.  Currently only GCC 16.2 is
-///       supported; its reflection implementation is an unstable nightly.
+///
+/// @todo Adapt to GCC, Clang, and MSVC. The `[with ...]` suffix and the
+///       `std::__cxx11::` / `std::__1::` spellings are library- and
+///       compiler-specific. As of GCC 16.2, only the upstream nightly reflection
+///       implementation is supported.
 consteval std::string normalize(std::string_view text)
 {
   if (auto const pos = text.find(" [with "); pos != std::string_view::npos) {
@@ -187,12 +204,13 @@ consteval std::string normalize(std::string_view text)
 
 /// @brief Tests whether a diagnostic spelling denotes a lambda closure or its
 ///        call operator.
+///
 /// @param spelling Diagnostic spelling to inspect.
 /// @return True when the spelling contains `<lambda` or `lambda at`.
-/// @note TODO: adapt to GCC, Clang, and MSVC.  `<lambda` and `lambda at` are
-///       GCC/Clang diagnostic spellings; MSVC uses a different form.
-///       Currently only GCC 16.2 is supported; its reflection implementation
-///       is an unstable nightly.
+///
+/// @todo Adapt to GCC, Clang, and MSVC. `<lambda` and `lambda at` are GCC and
+///       Clang diagnostic spellings; MSVC uses a different form. As of GCC 16.2,
+///       only the upstream nightly reflection implementation is supported.
 consteval bool is_lambda_spelling(std::string_view spelling)
 {
   return spelling.find("<lambda") != std::string_view::npos ||
@@ -201,13 +219,15 @@ consteval bool is_lambda_spelling(std::string_view spelling)
 
 /// @brief Builds a structural `return name(args) cv ref noexcept` segment for
 ///        a named function.
+///
 /// @param entity Function or function-template specialization to describe.
 /// @return Segment; constructors and destructors use their display spelling.
-/// @note TODO: adapt to GCC, Clang, and MSVC.  Function signatures are
-///       reconstructed from display strings, which differ across compilers in
-///       calling conventions, elaborated type keywords, template arguments,
-///       and constructor/destructor spelling.  Currently only GCC 16.2 is
-///       supported; its reflection implementation is an unstable nightly.
+///
+/// @todo Adapt to GCC, Clang, and MSVC. Function signatures are reconstructed
+///       from display strings, which differ across compilers in calling
+///       conventions, elaborated type keywords, template arguments, and
+///       constructor/destructor spelling. As of GCC 16.2, only the upstream nightly
+///       reflection implementation is supported.
 consteval std::string function_segment(std::meta::info entity)
 {
   if (std::meta::is_constructor(entity) || std::meta::is_destructor(entity)) {
@@ -242,12 +262,14 @@ consteval std::string function_segment(std::meta::info entity)
 }
 
 /// @brief Builds a `name<arg, ...>` segment for a template specialization.
+///
 /// @param entity Specialization on the parent chain.
 /// @return Segment with each template argument normalized.
-/// @note TODO: adapt to GCC, Clang, and MSVC.  Template-argument display
-///       strings and the reflection queries for alias and member templates
-///       differ across implementations.  Currently only GCC 16.2 is
-///       supported; its reflection implementation is an unstable nightly.
+///
+/// @todo Adapt to GCC, Clang, and MSVC. Template-argument display strings and
+///       the reflection queries for alias and member templates differ across
+///       implementations. As of GCC 16.2, only the upstream nightly reflection
+///       implementation is supported.
 consteval std::string template_segment(std::meta::info entity)
 {
   auto const template_entity = std::meta::template_of(entity);
@@ -269,15 +291,17 @@ consteval std::string template_segment(std::meta::info entity)
 #if STDEX_ENUMS_NAME_MODE == 2
 /// @brief Returns the mode 2 canonical segment for one entity on the parent
 ///        chain.
+/// 
 /// @param entity Namespace, type, function, or other reflected entity.
 /// @return Identifier or structured segment; anonymous scopes/types use
 ///         `{...-anonymous}` placeholders, lambda call operators are skipped,
 ///         and other entities use their normalized display spelling.
-/// @note TODO: adapt to GCC, Clang, and MSVC.  The lambda and anonymous-class
-///       branches rely on GCC 16.2 reflection behavior and diagnostic
-///       spellings, including the struct/class discriminator.  Currently only
-///       GCC 16.2 is supported; its reflection implementation is an unstable
-///       nightly.
+/// 
+/// @todo Adapt to GCC, Clang, and MSVC. The lambda and anonymous-class
+///       branches rely on GCC 16.2 reflection behavior and diagnostic spellings,
+///       including the struct/class discriminator. As of GCC 16.2, only the upstream
+///       nightly reflection implementation is supported. Owner: LinnJz.
+///       Tracking: P2996.
 consteval std::string canonical_segment(std::meta::info entity)
 {
   if (std::meta::is_namespace(entity)) {
@@ -289,7 +313,7 @@ consteval std::string canonical_segment(std::meta::info entity)
 
   if (std::meta::is_function(entity)) {
     // GCC 16.2 exposes the lambda call operator as an unidentified function
-    // and its closure type as an unidentified class.  Keeping only the
+    // and its closure type as an unidentified class. Keeping only the
     // closure yields one segment per lambda without merging nested lambdas.
     if (!std::meta::has_identifier(entity)) {
       auto const spelling = std::meta::display_string_of(entity);
@@ -345,13 +369,15 @@ consteval std::string canonical_segment(std::meta::info entity)
 ///
 /// Diagnostic spellings already contain the enclosing path; only the final
 /// component belongs in a joined scope chain.
+///
 /// @param spelling Full diagnostic spelling.
 /// @return View into `spelling` after the last `::`, or all of it when no
 ///         separator exists.
-/// @note TODO: adapt to GCC, Clang, and MSVC.  Splitting on the last `::`
-///       assumes the compiler's diagnostic spelling; MSVC and template
-///       arguments may require a dedicated parser.  Currently only GCC 16.2
-///       is supported; its reflection implementation is an unstable nightly.
+///
+/// @todo Adapt to GCC, Clang, and MSVC. Splitting on the last `::` assumes the
+///       compiler's diagnostic spelling; MSVC and template arguments may require a
+///       dedicated parser. As of GCC 16.2, only the upstream nightly reflection
+///       implementation is supported.
 consteval std::string_view last_display_segment(std::string_view spelling) noexcept
 {
   auto const separator = spelling.rfind("::");
@@ -359,15 +385,16 @@ consteval std::string_view last_display_segment(std::string_view spelling) noexc
 }
 
 /// @brief Returns the mode 1 segment for one entity on the parent chain.
+///
 /// @param entity Namespace, type, function, or other reflected entity.
 /// @return Identifier or structured segment; anonymous scopes and types use
-///         the last display component, lambda call operators are skipped, and
-///         other anonymous functions and non-type entities use their
-///         normalized display spelling.
-/// @note TODO: adapt to GCC, Clang, and MSVC.  This mode-1 path parses
-///       compiler diagnostic spellings for anonymous scopes/types and
-///       lambdas.  Currently only GCC 16.2 is supported; its reflection
-///       implementation is an unstable nightly.
+///         the last display component, lambda call operators are skipped, and other
+///         anonymous functions and non-type entities use their normalized display
+///         spelling.
+///
+/// @todo Adapt to GCC, Clang, and MSVC. This mode-1 path parses compiler
+///       diagnostic spellings for anonymous scopes/types and lambdas. As of GCC
+///       16.2, only the upstream nightly reflection implementation is supported.
 consteval std::string display_segment(std::meta::info entity)
 {
   if (std::meta::is_namespace(entity)) {
@@ -414,14 +441,16 @@ consteval std::string display_segment(std::meta::info entity)
 
 /// @brief Walks `E`'s parent chain once and builds the joined scope prefix plus
 ///        the per-depth suffix offsets.
+///
 /// @tparam E Enum type whose declaration context is described.
 /// @return Scope info where `offsets[0]` is the unqualified-name offset and
 ///         `offsets[depth]` is zero.
-/// @note TODO: adapt to GCC, Clang, and MSVC.  Parent-chain termination and
-///       the representation of global, anonymous, and local scopes differ
-///       across implementations; the reflection facilities used by this path
-///       are also compiler-specific.  Currently only GCC 16.2 is supported;
-///       its reflection implementation is an unstable nightly.
+///
+/// @todo Adapt to GCC, Clang, and MSVC. Parent-chain termination and the
+///       representation of global, anonymous, and local scopes differ across
+///       implementations; the reflection facilities used by this path are also
+///       compiler-specific. As of GCC 16.2, only the upstream nightly reflection
+///       implementation is supported.
 template <enumeration E>
 consteval scope_info make_scope_info()
 {
@@ -462,10 +491,20 @@ consteval scope_info make_scope_info()
 #endif
 } // namespace detail
 
+/**
+ * @brief ASCII-only case-insensitive name matcher for `from_string` and `contains`.
+ */
 inline constexpr detail::case_insensitive_equal case_insensitive {};
 
 /**
- * @brief Reflected metadata for an enum type E.
+ * @brief Reflected metadata for an enum type `E`.
+ *
+ * @details
+ * All metadata is computed once by a `consteval` lambda and stored in
+ * `static constexpr` arrays, so every accessor is constant-evaluable and
+ * allocation-free. `values` keeps declaration order; `min` and `max` compare
+ * the underlying integers, while `front` and `back` follow declaration order.
+ *
  * @tparam E The enum type to reflect.
  */
 template <enumeration E>
@@ -476,6 +515,7 @@ struct traits
   using unsigned_type   = typename detail::unsigned_underlying<underlying_type>::type;
 
 private:
+  /// Reflected enumerators in declaration order.
   static constexpr auto enumerators = std::define_static_array(std::meta::enumerators_of(^^E));
 
 public:
@@ -483,27 +523,35 @@ public:
   static constexpr std::size_t count = enumerators.size();
 
 private:
+  /// Derived metadata, computed once during constant evaluation.
   static constexpr auto data_ = [] consteval noexcept {
     struct data_type
     {
-      std::array<E, count> values {};
+      std::array<E, count> values {};  ///< Values in declaration order.
+
+      ///< Stored name views: unqualified in mode 0; full names including the
+      ///< scope chain in modes 1 and 2. Use `name(i)` for the unqualified view.
       std::array<std::string_view, count> names {};
+
+      ///< Declaration-order indices of single-bit enumerators; only the first
+      ///< `single_bit_count` entries are meaningful.
       std::array<std::size_t, count> single_bit_indices {};
-      std::size_t single_bit_count = 0;
+
+      std::size_t single_bit_count = 0;  ///< Single-bit values seen so far.
 #if STDEX_ENUMS_NAME_MODE != 0
-      std::span<std::size_t const> scope_offsets {};
-      std::size_t scope_depth        = 0;
-      std::size_t unqualified_offset = 0;
+      std::span<std::size_t const> scope_offsets {};  ///< Offsets per depth.
+      std::size_t scope_depth        = 0;  ///< Scope segments in the name.
+      std::size_t unqualified_offset = 0;  ///< Offset of the unqualified name.
 #endif
-      E min {};
-      E max {};
-      E front {};
-      E back {};
-      unsigned_type bitmask {};
-      bool has_duplicates = false;
-      bool has_zero       = false;
-      bool is_contiguous  = false;
-      bool is_flags       = false;
+      E min {};  ///< Smallest value; `E{}` when empty.
+      E max {};  ///< Largest value; `E{}` when empty.
+      E front {};  ///< First in declaration order.
+      E back {};  ///< Last in declaration order.
+      unsigned_type bitmask {};  ///< OR of every reflected enumerator.
+      bool has_duplicates = false;  ///< Two enumerators share a value.
+      bool has_zero       = false;  ///< Zero is one of the enumerators.
+      bool is_contiguous  = false;  ///< Unique consecutive range; non-empty.
+      bool is_flags       = false;  ///< Single-bit basis spans every value.
     } d;
 
     unsigned_type single_bit_mask {};
@@ -610,7 +658,7 @@ private:
                         static_cast<unsigned_type>((hi - lo) + unsigned_type { 1 }) == static_cast<unsigned_type>(count);
 
       // A flag enum needs a non-empty basis of single-bit enumerators; any
-      // other enumerator must be exactly a combination of that basis.  This
+      // other enumerator must be exactly a combination of that basis. This
       // accepts common `all = read | write | exec` aliases while rejecting
       // arbitrary sparse values such as `{2, 3}` where bit 0 has no name.
       // d.bitmask already ORs every enumerator, so one mask test replaces the
@@ -623,50 +671,24 @@ private:
   }();
 
 public:
-  /// True when zero is one of the reflected enumerators.
   static constexpr bool has_zero = data_.has_zero;
-  /// True when two enumerators share the same value (red = 0, blue = 0).
   static constexpr bool has_duplicates = data_.has_duplicates;
-  /// True when all enumerator values are unique and form one consecutive
-  /// integer range (red = 0, blue = 1, green = 2).  Declaration order is
-  /// irrelevant; an empty enum is not contiguous.
   static constexpr bool is_contiguous = data_.is_contiguous;
-  /// True when the enumerators contain a single-bit basis and every value is
-  /// a combination of those bits (0, 1, 2, 4, 8… plus aliases such as
-  /// read | write).  Duplicate values disqualify; a value of zero is allowed;
-  /// an empty enum is not a flag enum.
   static constexpr bool is_flags = data_.is_flags;
 
-  /// Smallest reflected value by underlying integer comparison, or E{} when
-  /// the enum is empty.
   static constexpr E min = data_.min;
-  /// Largest reflected value by underlying integer comparison, or E{} when
-  /// the enum is empty.
   static constexpr E max = data_.max;
-  /// First reflected enumerator in declaration order, or E{} when the enum is
-  /// empty.
   static constexpr E front = data_.front;
-  /// Last reflected enumerator in declaration order, or E{} when the enum is
-  /// empty.
   static constexpr E back = data_.back;
 
-  /// OR of every reflected enumerator, in the enum's unsigned storage type.
   static constexpr unsigned_type bitmask = data_.bitmask;
 
-  /// Number of reflected enumerators whose value has exactly one bit set.
   static constexpr std::size_t single_bit_count = data_.single_bit_count;
 
-  /// Reflected enumerator values in declaration order.
   static constexpr auto const values = data_.values;
-  /// Stored name views: unqualified in mode 0; full names including the scope
-  /// chain in modes 1 and 2.  Use name(i) for the unqualified view.
   static constexpr auto const names = data_.names;
-  /// Declaration-order indices of single-bit enumerators; only the first
-  /// single_bit_count entries are meaningful.
   static constexpr auto const single_bit_indices = data_.single_bit_indices;
 
-  /// Unqualified enumerator name; always available.
-  /// @param i Declaration-order enumerator index.
   [[nodiscard]] static constexpr std::string_view name(std::size_t i) noexcept
   {
 #if STDEX_ENUMS_NAME_MODE == 0
@@ -676,14 +698,19 @@ public:
 #endif
   }
 
-  /// Full name truncated to the last depth scope segments; depth is clamped.
-  /// In mode 0 this returns name(i) because no qualified names are stored.
-  /// @param i      Declaration-order enumerator index.
-  /// @param depth  Number of scope segments to keep.
+  /**
+   * @brief Full name truncated to the last depth scope segments; depth is
+   *        clamped.
+   *
+   * In mode 0 this returns `name(i)` because no qualified names are stored.
+   *
+   * @param i Declaration-order enumerator index.
+   * @param depth Number of scope segments to keep.
+   */
   [[nodiscard]] static constexpr std::string_view qualified_name(std::size_t i, std::size_t depth) noexcept
   {
 #if STDEX_ENUMS_NAME_MODE == 0
-    (void)depth;
+    (void) depth;
     return name(i);
 #else
     auto const clamped = depth < data_.scope_depth ? depth : data_.scope_depth;
@@ -693,23 +720,34 @@ public:
   }
 };
 
+/** @brief Per-enum flag basis test used by `flag_enumeration`. */
 template <enumeration E>
 inline constexpr bool is_flag_enum = traits<E>::is_flags;
 
+/** @brief Enumeration whose reflected values form a flag bit basis. */
 template <class E>
 concept flag_enumeration = enumeration<E> && is_flag_enum<E>;
+
+// -----------------------------------------------------------------------------
+// Flag sets
+// -----------------------------------------------------------------------------
 
 /**
  * @brief Type-safe bit set over a reflected flag enum.
  *
- * @details The value type is distinct from E, so `read | write` cannot
- *          silently become an unrelated integer.  Storage is the unsigned
- *          counterpart of the enum's underlying type (unsigned char for bool):
- *          the width is never reduced to int, and every operation stays
- *          well-defined for signed underlying types.
- *          Unknown bits are preserved by from_underlying/from_bits so values
- *          arriving from serialization can be checked with valid() instead of
- *          being truncated.
+ * @details
+ * The value type is distinct from `E`, so `read | write` cannot silently
+ * become an unrelated integer. Storage is the unsigned counterpart of the
+ * enum's underlying type (`unsigned char` for `bool`): the width is never
+ * reduced to `int`, and every operation stays well-defined for signed
+ * underlying types.
+ *
+ * Unknown bits are preserved by `from_underlying` and `from_bits` so values
+ * arriving from serialization can be checked with `valid()` instead of being
+ * truncated.
+ *
+ * @tparam E Flag enum type; every value must be a combination of single-bit
+ *         enumerators.
  */
 template <flag_enumeration E>
 class flags
@@ -719,10 +757,18 @@ public:
   using underlying_type = std::underlying_type_t<E>;
   using unsigned_type   = typename detail::unsigned_underlying<underlying_type>::type;
 
+  // ---------------------------------------------------------------------------
+  // Construction
+  // ---------------------------------------------------------------------------
+
   constexpr flags() noexcept = default;
 
-  /// Intentionally implicit to keep QFlags-style construction and compound
-  /// assignment terse; the destination type is still flags<E>, never E.
+  /**
+   * @brief Implicit conversion from the enum type.
+   *
+   * Intentionally implicit to keep QFlags-style construction and compound
+   * assignment terse; the destination type is still `flags<E>`, never `E`.
+   */
   constexpr flags(E value) noexcept
       : bits_ { to_bits(value) }
   {
@@ -750,6 +796,10 @@ public:
     return result;
   }
 
+  // ---------------------------------------------------------------------------
+  // Observers
+  // ---------------------------------------------------------------------------
+
   [[nodiscard]] constexpr underlying_type to_underlying() const noexcept
   {
     return static_cast<underlying_type>(bits_);
@@ -757,19 +807,35 @@ public:
 
   [[nodiscard]] constexpr unsigned_type bits() const noexcept { return bits_; }
 
+  [[nodiscard]] constexpr bool valid() const noexcept
+  {
+    auto const unknown_mask = static_cast<unsigned_type>(~traits<E>::bitmask);
+    return (bits_ & unknown_mask) == unsigned_type { 0 };
+  }
+
+  [[nodiscard]] constexpr flags normalized() const noexcept
+  {
+    return from_bits(static_cast<unsigned_type>(bits_ & traits<E>::bitmask));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Capacity
+  // ---------------------------------------------------------------------------
+
   [[nodiscard]] constexpr bool empty() const noexcept { return bits_ == unsigned_type { 0 }; }
   [[nodiscard]] constexpr bool any() const noexcept { return !empty(); }
   [[nodiscard]] constexpr bool is_zero() const noexcept { return empty(); }
   [[nodiscard]] constexpr explicit operator bool() const noexcept { return !empty(); }
 
-  /// Number of set bits in the underlying storage, including unknown bits.
   [[nodiscard]] constexpr std::size_t count() const noexcept
   {
     return static_cast<std::size_t>(std::popcount(bits_));
   }
 
-  /// True when every bit of flag is present.  A zero flag is contained in
-  /// every set by the empty-set convention; test_any always rejects it.
+  // ---------------------------------------------------------------------------
+  // Element access
+  // ---------------------------------------------------------------------------
+
   [[nodiscard]] constexpr bool test(E flag) const noexcept
   {
     auto const mask = to_bits(flag);
@@ -791,18 +857,9 @@ public:
     return (bits_ & set.bits_) != unsigned_type { 0 };
   }
 
-  /// False when the value contains bits that no reflected enumerator covers.
-  [[nodiscard]] constexpr bool valid() const noexcept
-  {
-    auto const unknown_mask = static_cast<unsigned_type>(~traits<E>::bitmask);
-    return (bits_ & unknown_mask) == unsigned_type { 0 };
-  }
-
-  /// Drops unknown bits while preserving every reflected flag.
-  [[nodiscard]] constexpr flags normalized() const noexcept
-  {
-    return from_bits(static_cast<unsigned_type>(bits_ & traits<E>::bitmask));
-  }
+  // ---------------------------------------------------------------------------
+  // Modifiers
+  // ---------------------------------------------------------------------------
 
   constexpr flags &set(E flag, bool value = true) noexcept
   {
@@ -822,7 +879,6 @@ public:
     return *this;
   }
 
-  /// Sets every reflected bit and clears unknown bits.
   constexpr flags &set() noexcept
   {
     bits_ = traits<E>::bitmask;
@@ -835,7 +891,6 @@ public:
     return *this;
   }
 
-  /// Flips every reflected bit and clears unknown bits.
   constexpr flags &flip() noexcept
   {
     bits_ = static_cast<unsigned_type>(traits<E>::bitmask & static_cast<unsigned_type>(~bits_));
@@ -860,6 +915,10 @@ public:
     return *this;
   }
 
+  // ---------------------------------------------------------------------------
+  // Non-member functions
+  // ---------------------------------------------------------------------------
+
   [[nodiscard]] friend constexpr flags operator| (flags lhs, flags rhs) noexcept
   {
     return from_bits(static_cast<unsigned_type>(lhs.bits_ | rhs.bits_));
@@ -875,9 +934,14 @@ public:
     return from_bits(static_cast<unsigned_type>(lhs.bits_ ^ rhs.bits_));
   }
 
-  /// Complement within the reflected bitmask, not within the storage width:
-  /// `~flags<E>(E::read)` is every known flag except read and is always valid.
-  [[nodiscard]] friend constexpr flags operator~ (flags value) noexcept
+  /**
+   * @brief Complement within the reflected bitmask, not within the storage
+   *        width.
+   *
+   * `~flags<E>(E::read)` is every known flag except `read`, and the result is
+   * always valid.
+   */
+  [[nodiscard]] friend constexpr flags operator~(flags value) noexcept
   {
     return from_bits(static_cast<unsigned_type>(traits<E>::bitmask & static_cast<unsigned_type>(~value.bits_)));
   }
@@ -895,6 +959,8 @@ private:
 
 namespace detail
 {
+/// @brief Exact unqualified name for a flag set, or an empty view when the set
+///        has no single named enumerator.
 template <flag_enumeration E>
 [[nodiscard]] constexpr std::string_view exact_flag_name(flags<E> value) noexcept
 {
@@ -912,11 +978,14 @@ template <flag_enumeration E>
 /**
  * @brief Builds a flag set from one or more enumerators.
  *
- * @details Reflection cannot inject `operator|(E, E)` into E's namespace
- *          without a macro, so this is the macro-free spelling for
- *          `E::read | E::write`.
- * @param first  First enumerator.
- * @param rest   Remaining enumerators to OR in.
+ * @details
+ * Reflection cannot inject `operator|(E, E)` into `E`'s namespace without a
+ * macro, so this is the macro-free spelling for `E::read | E::write`.
+ *
+ * @param first First enumerator.
+ * @param rest Remaining enumerators to OR in.
+ *
+ * @return The union of every argument.
  */
 template <flag_enumeration E, class... Es>
 requires (std::same_as<std::remove_cvref_t<Es>, E> && ...)
@@ -927,13 +996,21 @@ requires (std::same_as<std::remove_cvref_t<Es>, E> && ...)
   return result;
 }
 
+// -----------------------------------------------------------------------------
+// String conversion
+// -----------------------------------------------------------------------------
+
 /**
  * @brief Returns the unqualified enumerator name.
  *
- * @details Returns an empty view when value is not one of the reflected
- *          enumerators (including empty enums).  With duplicate values the
- *          first declaration wins.
- * @param value  The enumerator to name.
+ * @details
+ * Returns an empty view when `value` is not one of the reflected enumerators
+ * (including empty enums). With duplicate values the first declaration wins.
+ *
+ * @param value The enumerator to name.
+ *
+ * @return The unqualified name, or an empty view when `value` is not
+ * reflected.
  */
 template <enumeration E>
 [[nodiscard]] constexpr std::string_view to_string(E value) noexcept
@@ -948,22 +1025,28 @@ template <enumeration E>
  * @brief Returns the enumerator name qualified by @p scoped_depth enclosing
  *        scopes.
  *
- * @details Available when @c STDEX_ENUMS_NAME_MODE is non-zero.  Depth 0
- *          yields the enumerator alone, depth 1 prepends the enum name, and
- *          each further level prepends the next enclosing namespace, type, or
- *          function.  The depth is clamped to the available scope count, so a
- *          sufficiently large value yields the full declaration chain.  Scopes
- *          come from the enumerator's declaration context rather than the
- *          caller's spelling, so namespace and type aliases are reported under
- *          their real names.  Mode 2 emits canonical segments with
- *          `{...-anonymous}` placeholders; mode 1 uses the same structured
- *          segments but derives anonymous entities from the compiler's display
- *          spelling.  The chain is diagnostic, not necessarily a valid
- *          qualified-id.  With duplicate values the first declaration wins.
- *          Unknown values and empty enums yield an empty view.  The result
- *          points into static storage and remains valid.
- * @param value         The enumerator to name.
- * @param scoped_depth  Number of enclosing scopes to include.
+ * @details
+ * Available when `STDEX_ENUMS_NAME_MODE` is non-zero. Depth 0 yields the
+ * enumerator alone, depth 1 prepends the enum name, and each further level
+ * prepends the next enclosing namespace, type, or function. The depth is
+ * clamped to the available scope count, so a sufficiently large value yields
+ * the full declaration chain.
+ *
+ * Scopes come from the enumerator's declaration context rather than the
+ * caller's spelling, so namespace and type aliases are reported under their
+ * real names. Mode 2 emits canonical segments with `{...-anonymous}`
+ * placeholders; mode 1 uses the same structured segments but derives
+ * anonymous entities from the compiler's display spelling. The chain is
+ * diagnostic, not necessarily a valid qualified-id.
+ *
+ * With duplicate values the first declaration wins. Unknown values and empty
+ * enums yield an empty view. The result points into static storage and
+ * remains valid.
+ *
+ * @param value The enumerator to name.
+ * @param scoped_depth Number of enclosing scopes to include.
+ *
+ * @return The qualified name, or an empty view when `value` is not reflected.
  */
 template <enumeration E>
 // The sizeof term keeps the constraint dependent in mode 0; a non-dependent
@@ -978,11 +1061,13 @@ requires (STDEX_ENUMS_NAME_MODE != 0 && sizeof(E) > 0)
 }
 
 /**
- * @brief Returns the unqualified reflected name, or fallback when value is
+ * @brief Returns the unqualified reflected name, or `fallback` when `value` is
  *        not a reflected enumerator.
- * 
- * @param value     The enumerator to name.
- * @param fallback  Value returned when value is not reflected.
+ *
+ * @param value The enumerator to name.
+ * @param fallback Value returned when `value` is not reflected.
+ *
+ * @return The unqualified name, or `fallback`.
  */
 template <enumeration E>
 [[nodiscard]] constexpr std::string_view to_string_or(E value, std::string_view fallback) noexcept
@@ -992,13 +1077,17 @@ template <enumeration E>
 }
 
 /**
- * @brief Compile-time name as a structural fixed_string.
+ * @brief Returns the compile-time name as a structural `fixed_string`.
  *
- * @details Suitable for use as a non-type template parameter. Unlike
- *          to_string, the result owns its characters and has a length
- *          encoded in its type.  The name is unqualified in every mode.
- * @tparam E      The enum type.
- * @tparam Value  The enumerator value to name.
+ * @details
+ * Suitable for use as a non-type template parameter. Unlike `to_string`, the
+ * result owns its characters and has a length encoded in its type. The name
+ * is unqualified in every mode.
+ *
+ * @tparam E The enum type.
+ * @tparam Value The enumerator value to name.
+ *
+ * @return The unqualified name as a `fixed_string` of matching length.
  */
 template <enumeration E, E Value>
 [[nodiscard]] consteval auto to_fixed_string() noexcept
@@ -1014,25 +1103,33 @@ template <enumeration E, E Value>
 }
 
 /**
- * @brief Unqualified enumerator name as a compile-time fixed_string.
- * 
- * @tparam E      The enum type.
- * @tparam Value  The enumerator value.
+ * @brief Unqualified enumerator name as a compile-time `fixed_string`.
+ *
+ * @tparam E The enum type.
+ * @tparam Value The enumerator value.
  */
 template <enumeration E, E Value>
 inline constexpr auto fixed_name = to_fixed_string<E, Value>();
 
+// -----------------------------------------------------------------------------
+// Flag formatting
+// -----------------------------------------------------------------------------
+
 /**
  * @brief Formats a flag set as a string.
  *
- * @details Uses an unqualified exact enumerator name when possible
- *          (including a named zero or `all` alias), otherwise unqualified
- *          single-bit enumerator names joined by separator. Returns an empty
- *          string when the set contains an unknown bit, is empty without an
- *          exact name, or has no complete decomposition.
- * @tparam E        The flag enum type.
- * @param value     The flag set to format.
- * @param separator  Character joining single-bit names (default '|').
+ * @details
+ * Uses an unqualified exact enumerator name when possible (including a named
+ * zero or `all` alias), otherwise unqualified single-bit enumerator names
+ * joined by `separator`.
+ *
+ * @tparam E The flag enum type.
+ * @param value The flag set to format.
+ * @param separator Character joining single-bit names (default `'|'`).
+ *
+ * @return The formatted set, or an empty string when the set contains an
+ *         unknown bit, is empty without an exact name, or has no complete
+ *         decomposition.
  */
 template <flag_enumeration E>
 [[nodiscard]] constexpr std::string format_flags(flags<E> value, char separator = '|')
@@ -1065,13 +1162,19 @@ template <flag_enumeration E>
 }
 
 /**
- * @brief Returns the flag decomposition, or fallback when format_flags would
- *        return an empty string (unknown bits, an unnamed empty set, or an
- *        incomplete decomposition).
- * @tparam E         The flag enum type.
- * @param value      The flag set to format.
- * @param fallback   Value returned when decomposition fails.
- * @param separator  Character joining single-bit names (default '|').
+ * @brief Returns the flag decomposition, or `fallback` when `format_flags`
+ *        would return an empty string.
+ *
+ * @details
+ * An empty `format_flags` result means unknown bits, an unnamed empty set, or
+ * an incomplete decomposition.
+ *
+ * @tparam E The flag enum type.
+ * @param value The flag set to format.
+ * @param fallback Value returned when decomposition fails.
+ * @param separator Character joining single-bit names (default `'|'`).
+ *
+ * @return The formatted set, or `fallback`.
  */
 template <flag_enumeration E>
 [[nodiscard]] constexpr std::string format_flags_or(flags<E> value, std::string_view fallback, char separator = '|')
@@ -1080,13 +1183,21 @@ template <flag_enumeration E>
   return result.empty() ? std::string(fallback) : result;
 }
 
+// -----------------------------------------------------------------------------
+// Parsing and lookup
+// -----------------------------------------------------------------------------
+
 /**
- * @brief Exact, case-sensitive name lookup.
+ * @brief Looks up an enumerator by exact, case-sensitive name.
  *
- * @details Matches the unqualified names from traits<E>::name(i).  With duplicate
- *          values the first declaration wins.
- * @tparam E    The enum type.
- * @param name  Enumerator name to look up.
+ * @details
+ * Matches the unqualified names from `traits<E>::name(i)`. With duplicate
+ * values the first declaration wins.
+ *
+ * @tparam E The enum type.
+ * @param name Enumerator name to look up.
+ *
+ * @return The matching enumerator, or `stdex::nullopt`.
  */
 template <enumeration E>
 [[nodiscard]] constexpr stdex::optional<E> from_string(std::string_view name) noexcept
@@ -1098,14 +1209,18 @@ template <enumeration E>
 }
 
 /**
- * @brief Name lookup with a user matcher.
+ * @brief Looks up an enumerator with a user-supplied matcher.
  *
- * @details pred(input_name, candidate_name) is expected to return true on a
- *          match; candidate_name is the unqualified name from name(i).
- * @tparam E     The enum type.
- * @tparam Pred  Matcher callable taking two string_view arguments.
- * @param name   Name to look up.
- * @param pred   Matcher predicate.
+ * @details
+ * `pred(input_name, candidate_name)` is expected to return true on a match;
+ * `candidate_name` is the unqualified name from `name(i)`.
+ *
+ * @tparam E The enum type.
+ * @tparam Pred Matcher callable taking two `std::string_view` arguments.
+ * @param name Name to look up.
+ * @param pred Matcher predicate.
+ *
+ * @return The first matching enumerator, or `stdex::nullopt`.
  */
 template <enumeration E, class Pred>
 requires std::predicate<Pred, std::string_view, std::string_view>
@@ -1119,9 +1234,13 @@ requires std::predicate<Pred, std::string_view, std::string_view>
 }
 
 /**
- * @brief Compile-time name lookup via a fixed_string NTTP.
- * @tparam E     The enum type.
- * @tparam Name  Enumerator name as a fixed_string NTTP.
+ * @brief Looks up an enumerator from a `fixed_string` non-type template
+ *        parameter at compile time.
+ *
+ * @tparam E The enum type.
+ * @tparam Name Enumerator name as a `fixed_string`.
+ *
+ * @return The matching enumerator, or `stdex::nullopt`.
  */
 template <enumeration E, stdex::fixed_string Name>
 [[nodiscard]] constexpr stdex::optional<E> from_string() noexcept
@@ -1130,13 +1249,17 @@ template <enumeration E, stdex::fixed_string Name>
 }
 
 /**
- * @brief Runtime fixed_string overload for name lookup.
+ * @brief Accepts a runtime `fixed_string` for name lookup.
  *
- * @details The string_view overload also accepts fixed_string implicitly,
- *          but this keeps the intended API explicit.
- * @tparam E    The enum type.
- * @tparam N    Length of the fixed_string.
- * @param name  Name to look up.
+ * @details
+ * The `std::string_view` overload also accepts `fixed_string` implicitly, but
+ * this keeps the intended API explicit.
+ *
+ * @tparam E The enum type.
+ * @tparam N Length of the `fixed_string`.
+ * @param name Name to look up.
+ *
+ * @return The matching enumerator, or `stdex::nullopt`.
  */
 template <enumeration E, std::size_t N>
 [[nodiscard]] constexpr stdex::optional<E> from_string(stdex::fixed_string<N> name) noexcept
@@ -1145,19 +1268,21 @@ template <enumeration E, std::size_t N>
 }
 
 /**
- * @brief Parses separator-delimited unqualified enumerator names into a flag
- *        set.
+ * @brief Parses separator-delimited unqualified enumerator names into a flag set.
  *
- * @details The separator is required so the one-argument overload above
- *          remains the exact enum-value lookup rather than silently changing
- *          its return type. pred(input_name, candidate_name) may be supplied
- *          to customize matching, where candidate_name is the unqualified
- *          name from name(i).
- * @tparam E     The flag enum type.
- * @tparam Pred  Matcher callable taking two string_view arguments.
- * @param text   Separator-delimited names to parse.
- * @param separator  Delimiter between names.
- * @param pred    Matcher predicate.
+ * @details
+ * The separator is required so the one-argument overload above remains the
+ * exact enum-value lookup rather than silently changing its return type.
+ * `pred(input_name, candidate_name)` may be supplied to customize matching,
+ * where `candidate_name` is the unqualified name from `name(i)`.
+ *
+ * @tparam E The flag enum type.
+ * @tparam Pred Matcher callable taking two `std::string_view` arguments.
+ * @param text Separator-delimited names to parse.
+ * @param separator Delimiter between names.
+ * @param pred Matcher predicate.
+ *
+ * @return The parsed set, or `stdex::nullopt` when any token is unmatched.
  */
 template <flag_enumeration E, class Pred>
 requires std::predicate<Pred, std::string_view, std::string_view>
@@ -1189,12 +1314,14 @@ requires std::predicate<Pred, std::string_view, std::string_view>
 }
 
 /**
- * @brief Parses separator-delimited unqualified names into a flag set (exact
- *        matching).
- * 
- * @tparam E     The flag enum type.
- * @param text   Names to parse.
- * @param separator  Delimiter between names.
+ * @brief Parses separator-delimited unqualified names into a flag set, using
+ *        exact matching.
+ *
+ * @tparam E The flag enum type.
+ * @param text Names to parse.
+ * @param separator Delimiter between names.
+ *
+ * @return The parsed set, or `stdex::nullopt` when any token is unmatched.
  */
 template <flag_enumeration E>
 [[nodiscard]] constexpr stdex::optional<flags<E>> from_string(std::string_view text, char separator) noexcept
@@ -1203,11 +1330,13 @@ template <flag_enumeration E>
 }
 
 /**
- * @brief Compile-time flag-name parsing via a fixed_string NTTP.
- * 
- * @tparam E     The flag enum type.
- * @tparam Text  Names as a fixed_string NTTP.
- * @param separator  Delimiter between names.
+ * @brief Parses flag names from a `fixed_string` non-type template parameter.
+ *
+ * @tparam E The flag enum type.
+ * @tparam Text Names as a `fixed_string`.
+ * @param separator Delimiter between names.
+ *
+ * @return The parsed set, or `stdex::nullopt` when any token is unmatched.
  */
 template <flag_enumeration E, stdex::fixed_string Text>
 [[nodiscard]] constexpr stdex::optional<flags<E>> from_string(char separator) noexcept
@@ -1216,12 +1345,14 @@ template <flag_enumeration E, stdex::fixed_string Text>
 }
 
 /**
- * @brief Runtime fixed_string overload for flag-name parsing.
- * 
- * @tparam E    The flag enum type.
- * @tparam N    Length of the fixed_string.
- * @param text  Names to parse.
- * @param separator  Delimiter between names.
+ * @brief Parses flag names from a runtime `fixed_string`.
+ *
+ * @tparam E The flag enum type.
+ * @tparam N Length of the `fixed_string`.
+ * @param text Names to parse.
+ * @param separator Delimiter between names.
+ *
+ * @return The parsed set, or `stdex::nullopt` when any token is unmatched.
  */
 template <flag_enumeration E, std::size_t N>
 [[nodiscard]] constexpr stdex::optional<flags<E>> from_string(stdex::fixed_string<N> text, char separator) noexcept
@@ -1230,11 +1361,14 @@ template <flag_enumeration E, std::size_t N>
 }
 
 /**
- * @brief Integer lookup: finds the enumerator with the given underlying value.
+ * @brief Finds the enumerator with the given underlying value.
  *
- * @details With duplicate values the first declaration wins.
- * @tparam E     The enum type.
- * @param value  Underlying integer value to look up.
+ * @details
+ * With duplicate values the first declaration wins.
+ * @tparam E The enum type.
+ * @param value Underlying integer value to look up.
+ *
+ * @return The matching enumerator, or `stdex::nullopt`.
  */
 template <enumeration E>
 [[nodiscard]] constexpr stdex::optional<E> from_underlying(std::underlying_type_t<E> value) noexcept
@@ -1246,14 +1380,18 @@ template <enumeration E>
 }
 
 /**
- * @brief All entries whose underlying value equals value, in declaration
- *        order.
+ * @brief Yields every entry whose underlying value equals `value`, in
+ *        declaration order.
  *
- * @details Returns a non-owning view over the static metadata; no
- *          allocation.  The filter runs over the value column so only the
- *          matching rows project into `entry<E>`.
- * @tparam E     The enum type.
- * @param value  Underlying integer value to match.
+ * @details
+ * Returns a non-owning view over the static metadata; no allocation. The
+ * filter runs over the value column so only matching rows project into
+ * `entry<E>`.
+ *
+ * @tparam E The enum type.
+ * @param value Underlying integer value to match.
+ *
+ * @return A view of matching `entry<E>` objects.
  */
 template <enumeration E>
 [[nodiscard]] constexpr auto from_underlying_all(std::underlying_type_t<E> value) noexcept
@@ -1268,10 +1406,12 @@ template <enumeration E>
 }
 
 /**
- * @brief Declaration-order index -> enumerator.
- * 
- * @tparam E  The enum type.
- * @param i   Zero-based declaration-order index.
+ * @brief Maps a declaration-order index to its enumerator.
+ *
+ * @tparam E The enum type.
+ * @param i Zero-based declaration-order index.
+ *
+ * @return The enumerator at `i`, or `stdex::nullopt` when `i` is out of range.
  */
 template <enumeration E>
 [[nodiscard]] constexpr stdex::optional<E> from_index(std::size_t i) noexcept
@@ -1281,11 +1421,14 @@ template <enumeration E>
 }
 
 /**
- * @brief Enumerator -> declaration-order index.
+ * @brief Maps an enumerator to its declaration-order index.
  *
- * @details With duplicate values the first declaration wins.
- * @tparam E     The enum type.
- * @param value  The enumerator to locate.
+ * @details
+ * With duplicate values the first declaration wins.
+ * @tparam E The enum type.
+ * @param value The enumerator to locate.
+ *
+ * @return The index, or `stdex::nullopt` when `value` is not reflected.
  */
 template <enumeration E>
 [[nodiscard]] constexpr stdex::optional<std::size_t> to_index(E value) noexcept
@@ -1297,10 +1440,10 @@ template <enumeration E>
 }
 
 /**
- * @brief True when value is one of the reflected enumerators.
- * 
- * @tparam E     The enum type.
- * @param value  The enumerator to test.
+ * @brief Returns true when `value` is one of the reflected enumerators.
+ *
+ * @tparam E The enum type.
+ * @param value The enumerator to test.
  */
 template <enumeration E>
 [[nodiscard]] constexpr bool contains(E value) noexcept
@@ -1309,10 +1452,10 @@ template <enumeration E>
 }
 
 /**
- * @brief True when value is one of the reflected underlying values.
- * 
- * @tparam E     The enum type.
- * @param value  Underlying integer to test.
+ * @brief Returns true when `value` is one of the reflected underlying values.
+ *
+ * @tparam E The enum type.
+ * @param value Underlying integer to test.
  */
 template <enumeration E>
 [[nodiscard]] constexpr bool contains(std::underlying_type_t<E> value) noexcept
@@ -1321,10 +1464,11 @@ template <enumeration E>
 }
 
 /**
- * @brief True when name is one of the unqualified reflected enumerator names.
- * 
- * @tparam E    The enum type.
- * @param name  Name to test.
+ * @brief Returns true when `name` is one of the unqualified reflected
+ *        enumerator names.
+ *
+ * @tparam E The enum type.
+ * @param name Name to test.
  */
 template <enumeration E>
 [[nodiscard]] constexpr bool contains(std::string_view name) noexcept
@@ -1333,13 +1477,12 @@ template <enumeration E>
 }
 
 /**
- * @brief True when name matches an unqualified enumerator under the given
- *        matcher.
- * 
- * @tparam E     The enum type.
- * @tparam Pred  Matcher callable taking two string_view arguments.
- * @param name   Name to test.
- * @param pred   Matcher predicate.
+ * @brief Returns true when `name` matches an unqualified enumerator under `pred`.
+ *
+ * @tparam E The enum type.
+ * @tparam Pred Matcher callable taking two `std::string_view` arguments.
+ * @param name Name to test.
+ * @param pred Matcher predicate.
  */
 template <enumeration E, class Pred>
 requires std::predicate<Pred, std::string_view, std::string_view>
@@ -1350,11 +1493,11 @@ requires std::predicate<Pred, std::string_view, std::string_view>
 }
 
 /**
- * @brief True when every bit of flag is set in value.
- * 
- * @tparam E     The flag enum type.
- * @param value  The flag set.
- * @param flag   The flag whose bits must all be set.
+ * @brief Returns true when every bit of `flag` is set in `value`.
+ *
+ * @tparam E The flag enum type.
+ * @param value The flag set.
+ * @param flag The flag whose bits must all be set.
  */
 template <flag_enumeration E>
 [[nodiscard]] constexpr bool contains(flags<E> value, E flag) noexcept
@@ -1363,11 +1506,11 @@ template <flag_enumeration E>
 }
 
 /**
- * @brief True when every bit of subset is set in value.
- * 
- * @tparam E      The flag enum type.
- * @param value   The flag set.
- * @param subset  The flag set whose bits must all be set.
+ * @brief Returns true when every bit of `subset` is set in `value`.
+ *
+ * @tparam E The flag enum type.
+ * @param value The flag set.
+ * @param subset The flag set whose bits must all be set.
  */
 template <flag_enumeration E>
 [[nodiscard]] constexpr bool contains(flags<E> value, flags<E> subset) noexcept
@@ -1375,16 +1518,23 @@ template <flag_enumeration E>
   return value.test(subset);
 }
 
+// -----------------------------------------------------------------------------
+// Navigation
+// -----------------------------------------------------------------------------
+
 /**
- * @brief Number of declaration-order steps separating from and to (absolute
- *        value).
+ * @brief Returns the number of declaration-order steps separating `from` and `to`.
  *
- * @details Values are located with to_index, so duplicate values use the
- *          first declaration.  Returns nullopt when either endpoint is not a
- *          reflected enumerator.
- * @tparam E    The enum type.
- * @param from  Starting enumerator.
- * @param to    Ending enumerator.
+ * @details
+ * Returns the absolute distance. Values are located with `to_index`, so
+ * duplicate values use the first declaration.
+ *
+ * @tparam E The enum type.
+ * @param from Starting enumerator.
+ * @param to Ending enumerator.
+ *
+ * @return The absolute distance, or `stdex::nullopt` when either endpoint is
+ * not reflected.
  */
 template <enumeration E>
 [[nodiscard]] constexpr stdex::optional<std::size_t> distance(E from, E to) noexcept
@@ -1400,16 +1550,18 @@ template <enumeration E>
 
 namespace detail
 {
+/// @brief Direction folded into `shift` and `cyclic_shift`.
 enum class direction
 {
-  backward,
-  forward
+  backward, ///< Toward `front()`.
+  forward   ///< Toward `back()`.
 };
 
-/// Shared bounded shift used by prev/next.  Positive n moves toward back()
-/// when D is direction::forward, otherwise toward front(); negative n
-/// reverses that.  D is a template parameter so the direction test folds
-/// away entirely.
+/// @brief Shared bounded shift used by `prev` and `next`.
+///
+/// Positive @p n moves toward `back()` when `D` is `direction::forward`,
+/// otherwise toward `front()`; negative @p n reverses that. `D` is a template
+/// parameter so the direction test folds away entirely.
 template <enumeration E, direction D>
 [[nodiscard]] constexpr stdex::optional<E> shift(E value, std::ptrdiff_t n) noexcept
 {
@@ -1439,6 +1591,10 @@ template <enumeration E, direction D>
   }
 }
 
+/// @brief Shared cyclic shift used by `cyclic_prev` and `cyclic_next`.
+///
+/// The step is reduced modulo the enumerator count, so any distance wraps
+/// around the declaration-order ring.
 template <enumeration E, direction D>
 [[nodiscard]] constexpr E cyclic_shift(E value, std::ptrdiff_t n) noexcept
 {
@@ -1465,12 +1621,15 @@ template <enumeration E, direction D>
 /**
  * @brief Bounded movement backward in declaration order.
  *
- * @details n < 0 moves in the opposite direction. Returns nullopt when value
- *          is not reflected or the step would leave the declaration-order
- *          range.
- * @tparam E     The enum type.
- * @param value  Starting enumerator.
- * @param n      Number of steps (default 1).
+ * @details
+ * A negative @p n moves in the opposite direction.
+ *
+ * @tparam E The enum type.
+ * @param value Starting enumerator.
+ * @param n Number of steps (default 1).
+ *
+ * @return The target enumerator, or `stdex::nullopt` when `value` is not
+ *         reflected or the step would leave the declaration-order range.
  */
 template <enumeration E>
 [[nodiscard]] constexpr stdex::optional<E> prev(E value, std::ptrdiff_t n = 1) noexcept
@@ -1481,12 +1640,15 @@ template <enumeration E>
 /**
  * @brief Bounded movement forward in declaration order.
  *
- * @details n < 0 moves in the opposite direction. Returns nullopt when value
- *          is not reflected or the step would leave the declaration-order
- *          range.
- * @tparam E     The enum type.
- * @param value  Starting enumerator.
- * @param n      Number of steps (default 1).
+ * @details
+ * A negative @p n moves in the opposite direction.
+ *
+ * @tparam E The enum type.
+ * @param value Starting enumerator.
+ * @param n Number of steps (default 1).
+ *
+ * @return The target enumerator, or `stdex::nullopt` when `value` is not
+ *         reflected or the step would leave the declaration-order range.
  */
 template <enumeration E>
 [[nodiscard]] constexpr stdex::optional<E> next(E value, std::ptrdiff_t n = 1) noexcept
@@ -1497,11 +1659,15 @@ template <enumeration E>
 /**
  * @brief Cyclic movement backward in declaration order.
  *
- * @details n < 0 moves in the opposite direction. The input must be a
- *          reflected enumerator and the enum must not be empty.
- * @tparam E     The enum type.
- * @param value  Starting enumerator.
- * @param n      Number of steps (default 1).
+ * @details
+ * A negative @p n moves in the opposite direction. The input must be a
+ * reflected enumerator and the enum must not be empty.
+ *
+ * @tparam E The enum type.
+ * @param value Starting enumerator.
+ * @param n Number of steps (default 1).
+ *
+ * @return The target enumerator.
  */
 template <enumeration E>
 [[nodiscard]] constexpr E cyclic_prev(E value, std::ptrdiff_t n = 1) noexcept
@@ -1512,11 +1678,15 @@ template <enumeration E>
 /**
  * @brief Cyclic movement forward in declaration order.
  *
- * @details n < 0 moves in the opposite direction. The input must be a
- *          reflected enumerator and the enum must not be empty.
- * @tparam E     The enum type.
- * @param value  Starting enumerator.
- * @param n      Number of steps (default 1).
+ * @details
+ * A negative @p n moves in the opposite direction. The input must be a
+ * reflected enumerator and the enum must not be empty.
+ *
+ * @tparam E The enum type.
+ * @param value Starting enumerator.
+ * @param n Number of steps (default 1).
+ *
+ * @return The target enumerator.
  */
 template <enumeration E>
 [[nodiscard]] constexpr E cyclic_next(E value, std::ptrdiff_t n = 1) noexcept
@@ -1524,12 +1694,16 @@ template <enumeration E>
   return detail::cyclic_shift<E, detail::direction::forward>(value, n);
 }
 
+// -----------------------------------------------------------------------------
+// Iteration
+// -----------------------------------------------------------------------------
+
 /**
  * @brief Visits every reflected enumerator in declaration order.
- * 
- * @tparam E   The enum type.
- * @tparam F   Visitor callable taking an enumerator E.
- * @param f    Visitor invoked once per enumerator.
+ *
+ * @tparam E The enum type.
+ * @tparam F Visitor callable taking an enumerator `E`.
+ * @param f Visitor invoked once per enumerator.
  */
 template <enumeration E, class F>
 requires std::invocable<F, E>
@@ -1541,18 +1715,23 @@ constexpr void for_each(F &&f)
 }
 
 /**
- * @brief Visits the reflected enumerator matching value.
+ * @brief Visits the reflected enumerator matching `value`.
  *
- * @details The visitor receives an integral_constant<E, V>, so overloads can
- *          distinguish enumerators at compile time; a visitor taking E by
- *          value still works through the implicit conversion. The result type
- *          is deduced from the first enumerator; every branch must be
- *          convertible to it (or is discarded when it is void). Calls
- *          std::abort() if value is not a reflected enumerator.
- * @tparam E        The enum type.
- * @tparam Visitor  Visitor callable.
- * @param vis       Visitor invoked with the matching integral_constant.
- * @param value     Enumerator to locate.
+ * @details
+ * The visitor receives a `std::integral_constant<E, V>`, so overloads can
+ * distinguish enumerators at compile time; a visitor taking `E` by value
+ * still works through the implicit conversion. The result type is deduced
+ * from the first enumerator; every branch must be convertible to it, or is
+ * discarded when the result is `void`.
+ *
+ * @tparam E The enum type.
+ * @tparam Visitor Visitor callable.
+ * @param vis Visitor invoked with the matching `std::integral_constant`.
+ * @param value Enumerator to locate.
+ *
+ * @return The visitor result for the matching enumerator.
+ *
+ * @warning Calls `std::abort()` when `value` is not a reflected enumerator.
  */
 template <enumeration E, class Visitor>
 constexpr decltype(auto) visit(Visitor &&vis, E value)
@@ -1577,14 +1756,16 @@ constexpr decltype(auto) visit(Visitor &&vis, E value)
 }
 
 /**
- * @brief Visits the reflected enumerator matching value, with an explicit
- *        return type R.
- * 
- * @tparam R        Explicit result type.
- * @tparam E        The enum type.
- * @tparam Visitor  Visitor callable.
- * @param vis       Visitor invoked with the matching integral_constant.
- * @param value     Enumerator to locate.
+ * @brief Visits the reflected enumerator matching `value`, with an explicit
+ *        return type `R`.
+ *
+ * @tparam R Explicit result type; `void` discards the visitor result.
+ * @tparam E The enum type.
+ * @tparam Visitor Visitor callable.
+ * @param vis Visitor invoked with the matching `std::integral_constant`.
+ * @param value Enumerator to locate.
+ *
+ * @return The visitor result converted to `R`.
  */
 template <class R, enumeration E, class Visitor>
 constexpr R visit(Visitor &&vis, E value)
@@ -1597,6 +1778,10 @@ constexpr R visit(Visitor &&vis, E value)
 }
 } // namespace enums
 } // namespace stdex
+
+// -----------------------------------------------------------------------------
+// Stream and format support
+// -----------------------------------------------------------------------------
 
 namespace std
 {

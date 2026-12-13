@@ -31,18 +31,30 @@
 
 #include "union_storage.hpp" // union_storage
 
-/// expected is [[nodiscard]] by default so an unobserved result cannot be
-/// silently dropped. Define this before inclusion for std::expected-compatible
-/// (discardable) behavior.
+/**
+ * @brief Makes `expected` `[[nodiscard]]` unless `STDEX_EXPECTED_NO_NODISCARD`
+ *        is defined before inclusion.
+ *
+ * @details
+ * An unobserved `expected` is usually a dropped error. Defining the macro
+ * gives the discardable behavior of `std::expected`.
+ */
 #if defined(STDEX_EXPECTED_NO_NODISCARD)
 #  define STDEX_EXPECTED_NODISCARD
 #else
 #  define STDEX_EXPECTED_NODISCARD [[nodiscard]]
 #endif
 
-/// operator*/operator->/error() keep their standard precondition contract.
-/// In debug builds it is an assert; defining STDEX_EXPECTED_HARDENING turns it
-/// into an unconditional abort so release builds fail fast instead of invoking UB.
+/**
+ * @brief Precondition check used by `operator*`, `operator->`, and `error()`.
+ *
+ * @details
+ * Debug builds use `assert`. Defining `STDEX_EXPECTED_HARDENING` turns a
+ * violated precondition into an unconditional `std::abort`, so release builds
+ * fail fast instead of continuing with undefined behavior.
+ *
+ * @param expr Expression that must hold.
+ */
 #if defined(STDEX_EXPECTED_HARDENING)
 #  define STDEX_EXPECTED_CHECK(expr) ((expr) ? static_cast<void>(0) : std::abort())
 #else
@@ -71,26 +83,31 @@ struct is_unexpected<unexpected<E>> : std::true_type
 template <class T>
 inline constexpr bool is_unexpected_v = is_unexpected<std::remove_cvref_t<T>>::value;
 
-/// E must be a cv-unqualified, non-array object type and not an unexpected
-/// specialization ([expected.un.general]).
+/// @brief Whether `E` is a valid error type: a cv-unqualified, non-array
+/// object type that is not an `unexpected` specialization
+/// ([expected.un.general]).
 template <class E>
 inline constexpr bool is_valid_error_type =
     std::is_object_v<E> && !std::is_array_v<E> && !std::is_const_v<E> && !std::is_volatile_v<E> &&
     !is_unexpected_v<E>;
 } // namespace expected_detail
 
-/// Tag selecting the unexpected (error) constructor.
+/** @brief Tag selecting the unexpected (error) constructor. */
 struct unexpect_t
 {
   explicit constexpr unexpect_t() = default;
 };
 
+/** @brief Instance of `unexpect_t` passed to the error-side constructor. */
 inline constexpr unexpect_t unexpect {};
 
-/// ---- bad_expected_access ----
 template <class E>
 class bad_expected_access; // primary
 
+/**
+ * @brief Common base of every `bad_expected_access<E>`; the `void`
+ * specialization carries no error value.
+ */
 template <>
 class bad_expected_access<void> : public std::exception
 {
@@ -106,10 +123,15 @@ public:
   char const *what() const noexcept override { return "bad expected access"; }
 };
 
+/**
+ * @brief Exception thrown by `expected::value()` when an error is stored.
+ *
+ * @tparam E Stored error type; a copy is kept for `error()`.
+ */
 template <class E>
 class bad_expected_access : public bad_expected_access<void>
 {
-  E err_;
+  E err_; ///< Copy of the error that caused the access.
 
 public:
   explicit bad_expected_access(E e)
@@ -123,14 +145,24 @@ public:
   E const &&error() const && noexcept { return std::move(err_); }
 };
 
-/// ---- unexpected ----
+/**
+ * @brief Wraps an error value for the error-side `expected` constructor and
+ *        for comparison with `unexpect`.
+ *
+ * @details
+ * The constructor is implicit when `E` is implicitly constructible from the
+ * argument, matching `std::unexpected`. There is no default constructor.
+ *
+ * @tparam E Error type; must be a cv-unqualified, non-array object type that
+ *         is not an `unexpected` specialization.
+ */
 template <class E>
 class unexpected
 {
   static_assert(expected_detail::is_valid_error_type<E>,
                 "unexpected<E> requires a cv-unqualified, non-array object type that is not an unexpected specialization");
 
-  E err_;
+  E err_; ///< Stored error.
 
 public:
   unexpected() = delete;
@@ -178,8 +210,16 @@ public:
   }
 };
 
+// -----------------------------------------------------------------------------
+// Deduction guides
+// -----------------------------------------------------------------------------
+
 template <class E>
 unexpected(E) -> unexpected<E>;
+
+// ---------------------------------------------------------------------------
+// Non-member functions: Swap
+// ---------------------------------------------------------------------------
 
 template <class E>
 constexpr void swap(unexpected<E> &lhs, unexpected<E> &rhs) noexcept(noexcept(lhs.swap(rhs)))
@@ -198,12 +238,14 @@ template <class T, class E>
 struct is_expected<expected<T, E>> : std::true_type
 {
 };
+
 template <class T>
 inline constexpr bool is_expected_v = is_expected<std::remove_cvref_t<T>>::value;
 
-/// True iff X exposes an `error_type` equal to E. Enforces that and_then's
-/// returned expected shares this expected's error type, SFINAE-safely (an
-/// X without error_type yields false rather than a hard error).
+/// @brief Whether `X::error_type` exists and equals `E`.
+///
+/// `and_then` requires its returned `expected` to share this `expected`'s error
+/// type. An `X` without `error_type` yields `false` instead of a hard error.
 template <class X, class E, class = void>
 struct same_error_type : std::false_type
 {
@@ -228,13 +270,19 @@ template <class E>
 } // namespace expected_detail
 
 /**
- * @brief expected<T,E>: holds exactly one of a value T or an error E, and is never valueless.
+ * @brief Holds exactly one of a value `T` or an error `E`, and is never
+ *        valueless.
  *
- * Storage and P0848 special members use union_storage<T,E> (index 0 = value,
- * index 1 = error). State transitions that must preserve the "never valueless"
- * invariant (copy/move assignment, converting assignment) use reinit_expected_
- * below. It constructs a temporary first so that a throwing construction leaves
- * the object unchanged (strong exception guarantee) whenever the alternatives allow it.
+ * @details
+ * Storage and the P0848 special members use `union_storage<T, E>` (index 0 =
+ * value, index 1 = error). Transitions that must preserve the invariant
+ * (copy/move assignment and converting assignment) construct a temporary
+ * first, so a throwing construction leaves the object unchanged whenever the
+ * alternatives allow it.
+ *
+ * @tparam T Value type; must be a non-reference object type.
+ * @tparam E Error type; must be a cv-unqualified, non-array object type that
+ *         is not an `unexpected` specialization.
  */
 template <class T, class E>
 class STDEX_EXPECTED_NODISCARD expected
@@ -255,9 +303,14 @@ class STDEX_EXPECTED_NODISCARD expected
   template <class, class>
   friend class expected;
 
-  /// Build the stored alternative I directly from std::invoke(f, args...) with no
-  /// intervening temporary, so a non-movable value/error needs no extra move
-  /// (transform / transform_error; LWG-4509 analogue for expected).
+  /**
+   * @brief Builds the stored alternative `I` directly from
+   *        `std::invoke(f, args...)`.
+   *
+   * No intervening temporary, so a non-movable value or error needs no extra
+   * move (`transform` and `transform_error`; LWG-4509 analogue for
+   * `expected`).
+   */
   template <std::size_t I, class F, class... Args>
   constexpr explicit expected(union_storage_detail::from_invoke_t<I>, F &&f, Args &&...args)
   {
@@ -269,10 +322,14 @@ public:
   using error_type      = E;
   using unexpected_type = unexpected<E>;
 
+  /** @brief `expected` with value type `U` and the same `error_type`. */
   template <class U>
   using rebind = expected<U, error_type>;
 
-  /// ---- constructors ----
+  // ---------------------------------------------------------------------------
+  // Construction
+  // ---------------------------------------------------------------------------
+
   constexpr expected() noexcept(std::is_nothrow_default_constructible_v<T>)
   requires (std::is_default_constructible_v<T>)
       : s_()
@@ -380,7 +437,14 @@ public:
 
   constexpr ~expected() = default;
 
-  /// ---- assignment: P0848-conditional triviality, else strong-guarantee reinit ----
+  // ---------------------------------------------------------------------------
+  // Assignment
+  // ---------------------------------------------------------------------------
+
+  /**
+   * @note P0848-conditional triviality; otherwise the state transition
+   *       reinitializes under the strong guarantee.
+   */
   constexpr expected &operator= (expected const &)
   requires (std::is_trivially_copy_constructible_v<T> && std::is_trivially_copy_assignable_v<T> && std::is_trivially_destructible_v<T> &&
             std::is_trivially_copy_constructible_v<E> && std::is_trivially_copy_assignable_v<E> && std::is_trivially_destructible_v<E>)
@@ -504,11 +568,18 @@ public:
     return *this;
   }
 
-  /// ---- observers ----
+  // ---------------------------------------------------------------------------
+  // Observers
+  // ---------------------------------------------------------------------------
+
   constexpr bool has_value() const noexcept { return s_.index() == val_index; }
   constexpr bool has_error() const noexcept { return !has_value(); }
 
   constexpr explicit operator bool() const noexcept { return has_value(); }
+
+  // ---------------------------------------------------------------------------
+  // Element access
+  // ---------------------------------------------------------------------------
 
   [[nodiscard]] constexpr T const *operator->() const noexcept
   {
@@ -608,6 +679,10 @@ public:
     return std::move(s_.template get<err_index>());
   }
 
+  // ---------------------------------------------------------------------------
+  // Fallback access
+  // ---------------------------------------------------------------------------
+
   template <class U = std::remove_cv_t<T>>
   [[nodiscard]] constexpr std::remove_cv_t<T> value_or(U &&default_value) const &
   {
@@ -636,10 +711,14 @@ public:
     return std::forward<U>(default_value);
   }
 
-  /// ---- value_or_construct (P3413R0): construct the fallback in place from
-  /// constructor arguments, only on the no-value path (companion to
-  /// value_or_else). Building directly from args constructs the fallback in
-  /// place, avoiding an intermediate temporary T that would then be moved. ----
+  /**
+   * @brief Constructs the fallback in place from `args` when no value is stored.
+   *
+   * @details
+   * The arguments are used only on the no-value path, so the fallback is built
+   * directly instead of through an intermediate `T` that would then be moved.
+   * This is the P3413R0 companion to `value_or_else`.
+   */
   template <class... Args>
   [[nodiscard]] constexpr T value_or_construct(Args &&...args) const &
   {
@@ -688,9 +767,14 @@ public:
     return T(il, std::forward<Args>(args)...);
   }
 
-  /// ---- value_or_else (P3413R0): lazy fallback. Accepts either a nullary
-  /// callable (as proposed by P3413) or an error-fed callable f(error());
-  /// the error-fed form wins when both are invocable. ----
+  /**
+   * @brief Returns the stored value, or the result of `f` when no value is stored.
+   *
+   * @details
+   * Accepts a nullary callable or an error-fed callable `f(error())`; the
+   * error-fed form is selected when both are invocable. This is the P3413R0
+   * lazy fallback.
+   */
   template <class F>
   requires (std::invocable<F> || std::invocable<F, E const &>)
   [[nodiscard]] constexpr T value_or_else(F &&f) const &
@@ -751,7 +835,10 @@ public:
     return std::move(s_.template get<err_index>());
   }
 
-  /// ---- monadic operations (C++23) ----
+  // ---------------------------------------------------------------------------
+  // Monadic operations
+  // ---------------------------------------------------------------------------
+
   template <class F>
   [[nodiscard]] constexpr auto and_then(F &&f) &
   {
@@ -988,7 +1075,10 @@ public:
                                  std::move(s_.template get<err_index>()));
   }
 
-  /// ---- modifiers ----
+  // ---------------------------------------------------------------------------
+  // Modifiers
+  // ---------------------------------------------------------------------------
+
   template <class... Args>
   requires (std::is_nothrow_constructible_v<T, Args...>)
   constexpr T &emplace(Args &&...args) noexcept
@@ -1012,6 +1102,10 @@ public:
     }
     return s_.template emplace<val_index>(il, std::forward<Args>(args)...);
   }
+
+  // ---------------------------------------------------------------------------
+  // Swap
+  // ---------------------------------------------------------------------------
 
   constexpr void swap(expected &other)
       noexcept(std::is_nothrow_move_constructible_v<T> && std::is_nothrow_swappable_v<T> &&
@@ -1054,9 +1148,12 @@ private:
     bool dismissed_ = false;
   };
 
-  /// Strong-guarantee state transition between alternatives NewI and OldI,
-  /// a temporary holds the new value until it is safe to destroy the old one,
-  /// so a throwing construction leaves the object unchanged.
+  /**
+   * @brief Strong-guarantee transition between alternatives `NewI` and `OldI`.
+   *
+   * A temporary holds the new value until the old alternative can be
+   * destroyed safely, so a throwing construction leaves the object unchanged.
+   */
   template <std::size_t NewI, std::size_t OldI, class... Args>
   static constexpr void reinit_expected_(storage_type &s, Args &&...args)
   {
@@ -1090,14 +1187,19 @@ private:
     static_assert(std::is_void_v<U> || std::is_object_v<U>, "expected::transform: f must return an object type or void");
   }
 
-  storage_type s_;
+  storage_type s_; ///< Storage; the active index selects the alternative.
 };
 
 /**
- * @brief expected<T, E> for cv void T: the success side carries no state, only success/failure.
+ * @brief Specialization for `T = cv void`: the success side carries no state,
+ *        only success or failure.
  *
- * Uses union_storage<E> for storage. Here "engaged (index 0)" means an error is present,
- * and "valueless" means success.
+ * @details
+ * `union_storage<E>` holds the error; index 0 engaged means an error is
+ * present, and "valueless" means success.
+ *
+ * @tparam E Error type; must be a cv-unqualified, non-array object type that
+ *         is not an `unexpected` specialization.
  */
 template <class T, class E>
 requires (std::is_void_v<T>)
@@ -1113,8 +1215,11 @@ class STDEX_EXPECTED_NODISCARD expected<T, E>
   template <class, class>
   friend class expected;
 
-  /// Build the stored error directly from std::invoke(f, args...) with no extra
-  /// move (transform_error with a non-movable error type).
+  /**
+   * @brief Builds the stored error directly from `std::invoke(f, args...)`.
+   *
+   * No extra move, so `transform_error` works with a non-movable error type.
+   */
   template <std::size_t I, class F, class... Args>
   constexpr explicit expected(union_storage_detail::from_invoke_t<I>, F &&f, Args &&...args)
   {
@@ -1126,8 +1231,13 @@ public:
   using error_type      = E;
   using unexpected_type = unexpected<E>;
 
+  /** @brief `expected` with value type `U` and the same `E`. */
   template <class U>
   using rebind = expected<U, E>;
+
+  // ---------------------------------------------------------------------------
+  // Construction
+  // ---------------------------------------------------------------------------
 
   constexpr expected() noexcept
       : s_()
@@ -1204,6 +1314,10 @@ public:
 
   constexpr ~expected() = default;
 
+  // ---------------------------------------------------------------------------
+  // Assignment
+  // ---------------------------------------------------------------------------
+
   constexpr expected &operator= (expected const &)
   requires (std::is_trivially_copy_constructible_v<E> && std::is_trivially_copy_assignable_v<E> && std::is_trivially_destructible_v<E>)
   = default;
@@ -1279,10 +1393,18 @@ public:
     return *this;
   }
 
+  // ---------------------------------------------------------------------------
+  // Observers
+  // ---------------------------------------------------------------------------
+
   constexpr bool has_value() const noexcept { return s_.valueless(); }
   constexpr bool has_error() const noexcept { return !has_value(); }
 
   constexpr explicit operator bool() const noexcept { return has_value(); }
+
+  // ---------------------------------------------------------------------------
+  // Element access
+  // ---------------------------------------------------------------------------
 
   constexpr void value() const &
   {
@@ -1327,6 +1449,10 @@ public:
     return std::move(s_.template get<err_index>());
   }
 
+  // ---------------------------------------------------------------------------
+  // Fallback access
+  // ---------------------------------------------------------------------------
+
   template <class G = E>
   [[nodiscard]] constexpr E error_or(G &&default_value) const &
   {
@@ -1349,25 +1475,9 @@ public:
     return std::move(s_.template get<err_index>());
   }
 
-  constexpr void emplace() noexcept
-  {
-    if (!s_.valueless()) {
-      s_.template destroy<err_index>();
-    }
-  }
-
-  constexpr void swap(expected &other) noexcept(std::is_nothrow_move_constructible_v<E> && std::is_nothrow_swappable_v<E>)
-  requires (std::is_swappable_v<E> && std::is_move_constructible_v<E>)
-  {
-    using std::swap;
-    if (!has_value() && !other.has_value()) {
-      swap(s_.template get<err_index>(), other.s_.template get<err_index>());
-    } else if (has_value() != other.has_value()) {
-      expected tmp(std::move(other));
-      other = std::move(*this);
-      *this = std::move(tmp);
-    }
-  }
+  // ---------------------------------------------------------------------------
+  // Monadic operations
+  // ---------------------------------------------------------------------------
 
   template <class F>
   [[nodiscard]] constexpr auto and_then(F &&f) &
@@ -1601,9 +1711,41 @@ public:
                                  std::move(s_.template get<err_index>()));
   }
 
+  // ---------------------------------------------------------------------------
+  // Modifiers
+  // ---------------------------------------------------------------------------
+
+  constexpr void emplace() noexcept
+  {
+    if (!s_.valueless()) {
+      s_.template destroy<err_index>();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Swap
+  // ---------------------------------------------------------------------------
+
+  constexpr void swap(expected &other) noexcept(std::is_nothrow_move_constructible_v<E> && std::is_nothrow_swappable_v<E>)
+  requires (std::is_swappable_v<E> && std::is_move_constructible_v<E>)
+  {
+    using std::swap;
+    if (!has_value() && !other.has_value()) {
+      swap(s_.template get<err_index>(), other.s_.template get<err_index>());
+    } else if (has_value() != other.has_value()) {
+      expected tmp(std::move(other));
+      other = std::move(*this);
+      *this = std::move(tmp);
+    }
+  }
+
 private:
   storage_type s_;
 };
+
+// -----------------------------------------------------------------------------
+// Non-member functions: swap
+// -----------------------------------------------------------------------------
 
 template <class T, class E>
 requires (std::is_void_v<T>) &&
@@ -1612,6 +1754,18 @@ constexpr void swap(expected<T, E> &lhs, expected<T, E> &rhs) noexcept(noexcept(
 {
   lhs.swap(rhs);
 }
+
+template <class T, class E>
+requires (std::is_swappable_v<T> && std::is_swappable_v<E> && std::is_move_constructible_v<T> &&
+          std::is_move_constructible_v<E> && (std::is_nothrow_move_constructible_v<T> || std::is_nothrow_move_constructible_v<E>) )
+constexpr void swap(expected<T, E> &lhs, expected<T, E> &rhs) noexcept(noexcept(lhs.swap(rhs)))
+{
+  lhs.swap(rhs);
+}
+
+// -----------------------------------------------------------------------------
+// Non-member functions: operator==
+// -----------------------------------------------------------------------------
 
 template <class T, class E, class T2, class E2>
 requires (std::is_void_v<T> && std::is_void_v<T2>) &&
@@ -1640,15 +1794,6 @@ constexpr bool operator== (unexpected<G> const &u, expected<T, E> const &rhs)
   return !rhs.has_value() && u.error() == rhs.error();
 }
 
-template <class T, class E>
-constexpr void swap(expected<T, E> &lhs, expected<T, E> &rhs) noexcept(noexcept(lhs.swap(rhs)))
-requires (std::is_swappable_v<T> && std::is_swappable_v<E> && std::is_move_constructible_v<T> &&
-          std::is_move_constructible_v<E> && (std::is_nothrow_move_constructible_v<T> || std::is_nothrow_move_constructible_v<E>) )
-{
-  lhs.swap(rhs);
-}
-
-/// ---- comparisons ----
 template <class T, class E, class T2, class E2>
 requires (!std::is_void_v<T> && !std::is_void_v<T2>) &&
          requires (T const &t, T2 const &u) { { t == u } -> std::convertible_to<bool>; } &&

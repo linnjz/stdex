@@ -16,29 +16,25 @@
 
 #pragma once
 
-#include <algorithm>        // std::find, std::sort, std::pop_heap, std::push_heap
+#include <algorithm>        // std::find, std::sort, std::push_heap
 #include <array>            // std::array
 #include <bit>              // std::has_single_bit
 #include <cassert>          // assert
-#include <concepts>         // std::convertible_to, std::same_as, std::regular_invocable, std::copy_constructible
+#include <concepts>         // std::convertible_to, std::same_as, std::invocable
 #include <cstddef>          // std::size_t, std::ptrdiff_t
 #include <cstdint>          // std::uint8_t, std::uint32_t, std::uint64_t
 #include <cstdlib>          // std::abort
 #include <cstring>          // std::memcpy
 #include <initializer_list> // std::initializer_list
-#include <iterator>         // std::forward_iterator, std::sentinel_for, std::iter_value_t
+#include <iterator>         // std::forward_iterator, std::sentinel_for
 #include <limits>           // std::numeric_limits
-#include <memory>           // std::allocator, std::allocator_traits, std::uninitialized_default_construct_n
-#include <ranges>           // std::ranges::forward_range, std::ranges::range_value_t,
-                            // std::ranges::begin, std::ranges::end, std::ranges::distance
+#include <memory>           // std::allocator, std::allocator_traits
+#include <ranges>           // std::ranges::forward_range, std::ranges::begin
 #include <span>             // std::span
 #include <stdexcept>        // std::length_error, std::runtime_error
-#include <type_traits>      // std::remove_cvref_t, std::remove_cv_t, std::invoke_result_t,
-                            // std::is_convertible_v, std::is_same_v, std::enable_if_t,
-                            // std::is_trivially_default_constructible_v,
-                            // std::is_trivially_destructible_v, std::is_nothrow_invocable_v
+#include <type_traits>      // std::remove_cvref_t, std::is_*_v
 #include <utility>          // std::move, std::pair, std::declval
-#include <version>          // __cpp_lib_containers_ranges, __cpp_lib_define_static
+#include <version>          // __cpp_lib_containers_ranges
 
 #if defined(__cpp_lib_define_static)
 #  include <meta>           // std::define_static_array
@@ -55,37 +51,66 @@
 
 namespace stdex
 {
+// -----------------------------------------------------------------------------
+// Configuration
+// -----------------------------------------------------------------------------
+
+/**
+ * @brief Bucket-size distribution used to derive a bucket from a hash.
+ *
+ * @details
+ * `linear` uses the hash unchanged; `cubic_eps` mixes a cubic transform with a
+ * 1/256 linear term, concentrating bucket sizes near the configured average
+ * while bounding the tail.
+ */
 enum class ptr_hash_bucket_distribution : std::uint8_t
 {
-  linear,
-  cubic_eps
+  linear,   ///< Uniform mapping of the hash to a bucket.
+  cubic_eps ///< Cubic distribution with a 1/256 linear term.
 };
 
+/**
+ * @brief Whether the index is compacted to exactly `key_count` slots.
+ *
+ * @details
+ * Both schemes are collision-free for the built keys. `perfect` keeps the
+ * sparse slot range, while `minimal_perfect` remaps occupied slots into
+ * `[0, key_count)`, trading a remap table for a dense index.
+ */
 enum class ptr_hash_scheme : std::uint8_t
 {
-  perfect,
-  minimal_perfect
+  perfect,         ///< Sparse slot index in `[0, slot_count)`.
+  minimal_perfect  ///< Dense index in `[0, key_count)` via a remap table.
 };
 
+/**
+ * @brief Where the build tables live.
+ *
+ * @details
+ * `heap` sizes the tables at runtime and owns them through an allocator;
+ * `stack` reserves compile-time bounds inline and never allocates.
+ */
 enum class ptr_hash_storage_policy : std::uint8_t
 {
-  heap,
-  stack
+  heap,  ///< Allocator-backed, runtime-sized tables.
+  stack  ///< Inline tables bounded at compile time.
 };
 
-/// Optional per-slot fingerprint stored alongside the index.
-///
-/// A wider fingerprint makes a false positive on a missing key
-/// astronomically less likely (probability ~= 2^-bits) at the
-/// cost of `bits/8` bytes per key.
-/// `none` stores nothing and every lookup falls back to a key-equality check.
+/**
+ * @brief Width of the optional per-slot fingerprint stored next to the index.
+ *
+ * @details
+ * A wider fingerprint lowers the false-positive rate of a missing key to about
+ * `2^-bits` at `bits/8` bytes per key. `none` stores nothing, so every probe
+ * falls back to comparing the key itself.
+ */
 enum class ptr_hash_fingerprint : std::uint8_t
 {
-  none = 0,
-  u8   = 8,
-  u16  = 16,
-  u32  = 32,
-  u64  = 64,
+  none = 0,  ///< No fingerprint; probes always compare keys.
+  u8   = 8,  ///< 8-bit fingerprint.
+  u16  = 16, ///< 16-bit fingerprint.
+  u32  = 32, ///< 32-bit fingerprint.
+  u64  = 64, ///< 64-bit fingerprint (the full hash).
 };
 
 namespace ptr_hash_detail
@@ -149,7 +174,7 @@ public:
 
   private:
     fixed_bitset &owner_;
-    size_type bit_;
+    size_type bit_;      
   };
 
   constexpr fixed_bitset() = default;
@@ -186,7 +211,7 @@ private:
     }
   }
 
-  std::array<block_type, block_count> blocks_ {};
+  std::array<block_type, block_count> blocks_ {}; ///< Packed bits.
 };
 
 [[nodiscard]] constexpr std::size_t align_up(std::size_t const value, std::size_t const alignment) noexcept
@@ -194,6 +219,10 @@ private:
   return ((value + alignment - 1U) / alignment) * alignment;
 }
 
+/// @brief Loads a `uint32` from `bytes` in native byte order.
+///
+/// The constexpr path uses `bit_cast`, so the same code works at compile time
+/// and avoids unaligned-load UB at runtime.
 [[nodiscard]] constexpr std::uint32_t load_u32(std::uint8_t const *const bytes) noexcept
 {
   if (std::is_constant_evaluated()) {
@@ -241,12 +270,16 @@ constexpr void store_uint(std::uint8_t *const bytes, UInt const value) noexcept
   }
 }
 
-/// Non-owning description of a built index blob: `[pilots | remap(u32) | fingerprint(uN)]`.
+/// @brief Non-owning description of a built index blob.
+///
+/// The blob is `[pilots | remap(u32) | fingerprint(uN)]`; `remap_offset`
+/// equals the bucket count and `fingerprint_offset` starts right after the
+/// remap words.
 struct ptr_hash_layout
 {
-  std::uint8_t const *bytes      = nullptr;
-  std::size_t remap_offset       = 0;
-  std::size_t fingerprint_offset = 0;
+  std::uint8_t const *bytes      = nullptr; ///< Start of the blob.
+  std::size_t remap_offset       = 0;       ///< Byte offset of the remap words.
+  std::size_t fingerprint_offset = 0;       ///< Offset of the fingerprints.
 };
 
 [[nodiscard]] constexpr std::uint8_t layout_pilot(ptr_hash_layout const layout, std::uint32_t const bucket) noexcept
@@ -265,6 +298,7 @@ template <class UInt>
   return load_uint<UInt>(layout.bytes + layout.fingerprint_offset + static_cast<std::size_t>(index) * sizeof(UInt));
 }
 
+/// @brief Maps a byte width to the unsigned integer that stores it.
 template <std::uint32_t Bytes>
 struct fingerprint_uint
 {
@@ -273,27 +307,32 @@ struct fingerprint_uint
                std::conditional_t<Bytes == 4, std::uint32_t, std::uint64_t>>>;
 };
 
+/// @brief Width-zero fallback; `none` never stores a fingerprint.
 template <>
 struct fingerprint_uint<0>
 {
-  using type = std::uint8_t; // unused: 'none' stores no fingerprint
+  using type = std::uint8_t; ///< Unused placeholder.
 };
 
+
 /**
- * @brief Single-allocation backing for the one-byte pilot table and the optional
- *        @c uint32 remap table.
+ * @brief Single-allocation backing for the pilot table and the optional remap
+ *        table.
  *
- * @details Both tables are fixed after the build and are only ever read during
- * queries. Packing them into one @c uninitialized_buffer<std::uint8_t> blob means
- * @c ptr_hash stores one allocator copy (inside this buffer) instead of one per
- * buffer plus a redundant member copy, and performs a single allocation for both.
- * The blob is allocated through the rebound allocator and reached via
- * @c std::to_address, so a fancy-pointer allocator works without std::vector's
- * raw-pointer assumptions. The remap words are moved through a four-byte
- * @c std::array and @c std::bit_cast, so no @c reinterpret_cast or union punning
- * is required and both compile-time and runtime use one code path (bit_cast is
- * constexpr and lowers to a single unaligned load/store).
- * @c remap_offset_ equals the pilot count and separates the two regions.
+ * @details
+ * Both tables are fixed after the build and only read during queries. Packing
+ * them into one `uninitialized_buffer<std::uint8_t>` blob means `ptr_hash`
+ * stores one allocator copy (inside this buffer) instead of one per buffer plus
+ * a redundant member copy, and performs a single allocation for both. The blob
+ * is allocated through the rebound allocator and reached via `std::to_address`,
+ * so a fancy-pointer allocator works without `std::vector`'s raw-pointer
+ * assumptions. The remap words go through a four-byte `std::array` and
+ * `std::bit_cast` at compile time and `std::memcpy` at runtime, so no
+ * `reinterpret_cast` or union punning is required. `remap_offset_` equals the
+ * pilot count and separates the two regions.
+ *
+ * @tparam Allocator Allocator rebound to `std::uint8_t` for the blob.
+ * @tparam FingerprintBytes Fingerprint width in bytes; zero stores none.
  */
 template <class Allocator, std::uint32_t FingerprintBytes>
 class heap_index_table
@@ -330,9 +369,12 @@ public:
     resize_bytes_(0);
   }
 
-  /// Layout is `[pilots | remap(u32) | fingerprint(uN)]`, each multi-byte region
-  /// aligned to its element size. `none` omits the fingerprint tail entirely, so
-  /// it contributes zero bytes. Called once per build (sizes depend on key_count).
+  /// @brief Sizes the blob for the given region counts.
+  ///
+  /// The layout is `[pilots | remap(u32) | fingerprint(uN)]`, each multi-byte
+  /// region aligned to its element size. `none` omits the fingerprint tail, so
+  /// it contributes zero bytes. Called once per build, since the sizes depend
+  /// only on `key_count`.
   constexpr void prepare(std::uint32_t const bucket_count, std::uint32_t const remap_count, std::uint32_t const fingerprint_count)
   {
     remap_offset_               = align_up(bucket_count, 4U);
@@ -384,16 +426,17 @@ public:
 
   [[nodiscard]] constexpr allocator_type get_allocator() const noexcept { return bytes_.get_allocator(); }
 
-  /// Non-owning description of the blob, so a view can read it without ownership.
   [[nodiscard]] constexpr std::uint8_t const * data() const noexcept { return bytes_.data(); }
   [[nodiscard]] constexpr std::size_t size() const noexcept { return bytes_.size(); }
   [[nodiscard]] constexpr std::size_t remap_offset() const noexcept { return remap_offset_; }
   [[nodiscard]] constexpr std::size_t fingerprint_offset() const noexcept { return fingerprint_offset_; }
 
 private:
-  /// Fancy-pointer-aware owning byte buffer. The blob is sized once per build and
-  /// never grows afterwards, so a plain allocator-backed array (not std::vector)
-  /// suffices and keeps the index allocation friendly to non-raw allocator pointers.
+  /// @brief Fancy-pointer-aware owning byte buffer.
+  ///
+  /// The blob is sized once per build and never grows afterwards, so a plain
+  /// allocator-backed array suffices and keeps the allocation friendly to
+  /// non-raw allocator pointers.
   using buffer_type = uninitialized_buffer<std::uint8_t, Allocator>;
 
   constexpr void resize_bytes_(std::size_t const count)
@@ -402,15 +445,18 @@ private:
     std::fill_n(bytes_.data(), count, std::uint8_t { 0 });
   }
 
-  std::size_t remap_offset_ {};
-  std::size_t fingerprint_offset_ {};
-  buffer_type bytes_;
+  std::size_t remap_offset_ {};       ///< Byte offset of the remap words.
+  std::size_t fingerprint_offset_ {}; ///< Byte offset of the fingerprints.
+  buffer_type bytes_;                 ///< Pilot, remap, and fingerprint bytes.
 };
 
-/// Inline twin of @c heap_index_table: one fixed byte array with the same accessor
-/// surface and the same `[pilots | remap | fingerprint]` layout computed at compile
-/// time. `none` simply shortens the array; no EBO/extra member is needed. Aligned so
-/// the multi-byte regions can be loaded as single words.
+/// @brief Inline twin of `heap_index_table` for the stack policy.
+///
+/// One fixed byte array with the same accessor surface and the same
+/// `[pilots | remap | fingerprint]` layout, computed from the compile-time
+/// bounds. `none` simply shortens the array; no empty-base or extra member is
+/// needed. The class is aligned so the multi-byte regions can be loaded as
+/// single words.
 template <std::uint32_t MaxSlotCount, std::uint32_t MaxBucketCount, std::uint32_t MaxKeyCount, std::uint32_t FingerprintBytes>
 class alignas(8) stack_index_table
 {
@@ -461,20 +507,27 @@ public:
   [[nodiscard]] constexpr std::size_t fingerprint_offset() const noexcept { return fingerprint_offset_; }
 
 private:
-  static constexpr std::size_t remap_offset_       = align_up(MaxBucketCount, 4);
-  static constexpr std::size_t remap_end_          = remap_offset_ + static_cast<std::size_t>(MaxSlotCount) * 4U;
+  ///< Byte offset of the remap words.
+  static constexpr std::size_t remap_offset_ = align_up(MaxBucketCount, 4);
+  ///< Byte offset just past the remap words.
+  static constexpr std::size_t remap_end_ = remap_offset_ + static_cast<std::size_t>(MaxSlotCount) * 4U;
+  ///< Byte offset of the fingerprints.
   static constexpr std::size_t fingerprint_offset_ = has_fingerprint ? align_up(remap_end_, FingerprintBytes) : remap_end_;
-  static constexpr std::size_t total_bytes_        = fingerprint_offset_ + (has_fingerprint ? static_cast<std::size_t>(FingerprintBytes) * MaxKeyCount : 0);
+  ///< Total blob size; one byte when empty so `std::array` stays valid.
+  static constexpr std::size_t total_bytes_ = fingerprint_offset_ +
+                                              (has_fingerprint ? static_cast<std::size_t>(FingerprintBytes) * MaxKeyCount : 0);
 
-  std::array<std::uint8_t, total_bytes_ == 0 ? 1 : total_bytes_> bytes_ {};
+  std::array<std::uint8_t, total_bytes_ == 0 ? 1 : total_bytes_> bytes_ {}; ///< Packed index bytes.
 };
 
-/// Allocator-backed, growable array of trivially copyable objects used by the
-/// heap build path (the eviction heap). It mirrors the small slice of
-/// `std::vector` that the build needs - append, pop, clear, heap algorithms - but
-/// stores `allocator_traits<Alloc>::pointer` and reaches elements through
-/// `std::to_address`, so it does not require the allocator pointer to emulate raw
-/// pointer arithmetic (which `std::vector` does on some standard libraries).
+/// @brief Allocator-backed, growable array of copy-constructible objects.
+///
+/// Used by the eviction heap of the build. It mirrors the small slice of
+/// `std::vector` that the build needs: append, pop, clear, and the heap
+/// algorithms. It stores `allocator_traits<Alloc>::pointer` and reaches
+/// elements through `std::to_address`, so it does not require the allocator
+/// pointer to emulate raw pointer arithmetic (which `std::vector` does on
+/// some standard libraries).
 template <class T, class Allocator = std::allocator<T>>
 class growable_buffer
 {
@@ -549,8 +602,8 @@ public:
 private:
   struct allocation_guard
   {
-    pointer data_;
-    size_type size_;
+    pointer data_;         
+    size_type size_;       
     allocator_type &alloc_;
 
     allocation_guard &operator= (allocation_guard const &) = delete;
@@ -579,11 +632,14 @@ private:
   }
 
   [[no_unique_address]] allocator_type allocator_;
-  pointer data_ {};
-  size_type size_ {};
-  size_type capacity_ {};
+  pointer data_ {};       ///< First element, or a null pointer.
+  size_type size_ {};     ///< Number of live elements.
+  size_type capacity_ {}; ///< Allocated element capacity.
 };
 
+/// @brief Type bundle describing an allocator-backed layout.
+///
+/// Every table is sized at runtime and allocated through `Allocator`.
 template <standard_allocator Allocator>
 struct heap_storage
 {
@@ -591,14 +647,15 @@ struct heap_storage
   template <typename T>
   using rebind_alloc_t = typename std::allocator_traits<allocator_type>::template rebind_alloc<T>;
 
-  using pilot_value_type   = std::uint8_t;
+  using pilot_value_type   = std::uint8_t; 
   using remap_value_type   = std::uint32_t;
   using slot_index_type    = std::uint32_t;
   using bucket_index_type  = std::uint32_t;
-  using bucket_length_type = std::uint32_t; // A bucket may hold up to key_count keys, so it cannot be uint8_t.
+  ///< Bucket length type; a bucket can hold up to `key_count` keys, so `std::uint8_t` is too narrow.
+  using bucket_length_type = std::uint32_t;
   using offset_type        = std::uint32_t;
 
-  // eviction heap: (bucket_length, bucket_index_type)
+  ///< Min-heap of (bucket length, bucket index) driving evictions.
   using eviction_heap_type        = growable_buffer<std::pair<bucket_length_type, bucket_index_type>, allocator_type>;
 
   using bucket_length_prefix_type = uninitialized_buffer<offset_type, allocator_type>;
@@ -610,10 +667,14 @@ struct heap_storage
   using occupied_slots_type       = inlined_bitset<std::uint64_t, 0, rebind_alloc_t<std::uint64_t>>;
 };
 
+/// @brief Type bundle describing a fully inline layout.
+///
+/// The sizes are bounded by `max_slot_count` and `max_bucket_count`, so every
+/// buffer lives inside the index object and no allocation is needed.
 template <std::uint32_t max_slot_count, std::uint32_t max_bucket_count>
 struct stack_storage
 {
-  using pilot_value_type   = std::uint8_t;
+  using pilot_value_type   = std::uint8_t; 
   using remap_value_type   = std::uint32_t;
   using slot_index_type    = std::uint32_t;
   using bucket_index_type  = std::uint32_t;
@@ -630,7 +691,12 @@ struct stack_storage
   using occupied_slots_type       = fixed_bitset<max_slot_count>;
 };
 
-template <ptr_hash_storage_policy Policy, class Allocator, std::uint32_t MaxSlotCount, std::uint32_t MaxBucketCount, std::uint32_t MaxKeyCount, std::uint32_t FingerprintBytes>
+/// @brief Selects the index table implementation for `Policy`.
+///
+/// The primary template serves the stack policy; the heap specialization below
+/// selects the allocator-backed table.
+template <ptr_hash_storage_policy Policy, class Allocator,
+          std::uint32_t MaxSlotCount, std::uint32_t MaxBucketCount, std::uint32_t MaxKeyCount, std::uint32_t FingerprintBytes>
 struct index_table_selector
 {
   using type = stack_index_table<MaxSlotCount, MaxBucketCount, MaxKeyCount, FingerprintBytes>;
@@ -642,6 +708,10 @@ struct index_table_selector<ptr_hash_storage_policy::heap, Allocator, MaxSlotCou
   using type = heap_index_table<Allocator, FingerprintBytes>;
 };
 
+/// @brief Selects the storage type bundle for `Policy`.
+///
+/// The primary template serves the stack policy; the heap specialization below
+/// selects `heap_storage`.
 template <ptr_hash_storage_policy Policy, class Allocator, std::uint32_t MaxSlotCount, std::uint32_t MaxBucketCount>
 struct ptr_hash_storage_selector
 {
@@ -654,6 +724,11 @@ struct ptr_hash_storage_selector<ptr_hash_storage_policy::heap, Allocator, MaxSl
   using type = heap_storage<Allocator>;
 };
 
+/// @brief Common aliases and limits of a storage policy.
+///
+/// `heap` accepts an allocator and has no compile-time key limit; `stack`
+/// accepts an `integral_constant` key bound and uses `std::allocator<char>` as
+/// an unused placeholder.
 template <ptr_hash_storage_policy Policy, class... Args>
 struct ptr_hash_storage_traits;
 
@@ -675,38 +750,60 @@ struct ptr_hash_storage_traits<ptr_hash_storage_policy::stack, std::integral_con
 
 } // namespace ptr_hash_detail
 
+/**
+ * @brief Build parameters and tuning knobs of `ptr_hash`.
+ *
+ * @details
+ * The values are read at compile time because the option set is a template
+ * argument, so every field must be a constant expression. The `profile_*`
+ * helpers return common presets, and `storage_traits` binds the option set to
+ * an allocator (heap) or a compile-time key bound (stack).
+ *
+ * @tparam Policy Storage policy; see `ptr_hash_storage_policy`.
+ * @tparam Args `Allocator` for the heap policy, or an `integral_constant` key
+ *         bound for the stack policy.
+ */
 template <ptr_hash_storage_policy Policy, class ... Args>
 struct ptr_hash_options
 {
+  ///< Perfect-hash scheme.
   ptr_hash_scheme hash_scheme { ptr_hash_scheme::minimal_perfect };
+  ///< Bucket distribution.
   ptr_hash_bucket_distribution bucket_distribution { ptr_hash_bucket_distribution::linear };
 
-  /// Optional per-slot fingerprint width.
-  /// 
-  /// A wider fingerprint makes a missing-key false positive ~= 2^-bits
-  /// less likely at `bits/8` extra bytes per key; `none` stores nothing
-  /// and every lookup relies on key equality instead.
-  /// Only valid for the `minimal_perfect` scheme (the `perfect` scheme
-  /// 
-  /// has holes a per-index fingerprint cannot cover), so the fast profile
-  /// disables it.
+  ///< Per-slot fingerprint width.
+  ///<
+  ///< A wider fingerprint lowers a missing-key false positive to about
+  ///< `2^-bits` at `bits/8` extra bytes per key; `none` stores nothing and every
+  ///< probe relies on key equality. Only `minimal_perfect` supports a
+  ///< fingerprint, because `perfect` leaves holes that a per-index table cannot
+  ///< cover, so the fast profile disables it.
   ptr_hash_fingerprint fingerprint { ptr_hash_fingerprint::u8 };
 
-  /// Number of times the hash seed is regenerated before the build fails.
+  ///< Hash seeds tried before the build fails.
   std::uint16_t max_build_attempts { 10 };
-  /// Abort a build attempt once a single bucket evicts this many slots.
+  ///< Maximum evictions per slot before an attempt aborts.
   std::uint16_t max_evictions_per_slot { 10 };
-  /// Number of pilots tried before a bucket falls back to eviction.
+  ///< Pilots tried before a bucket falls back to eviction.
   std::uint16_t pilot_search_limit { 256 };
 
-  /// Target ratio of keys to slots. Values close to 1.0 reduce memory but
-  /// make collision-free placement harder; must be in (0, 1).
+  ///< Target ratio of keys to slots.
+  ///<
+  ///< Values close to 1.0 reduce memory but make collision-free placement
+  ///< harder; must be in (0, 1).
   double slot_load_factor { 0.99 };
-  /// Target number of keys per bucket. Larger values reduce the pilot table
-  /// size but increase the probability of placement failures per bucket.
+  ///< Target number of keys per bucket.
+  ///<
+  ///< Larger values shrink the pilot table but increase the probability of
+  ///< placement failures per bucket.
   double average_bucket_size { 3.0 };
 
-  /// Parameters for the fast variant (perfect hash fn, linear, average_bucket_size = 3.0).
+  /**
+   * @brief Returns the fast preset: perfect, linear, no fingerprint.
+   * 
+   * The sparse slot space avoids both the remap table and the fingerprint
+   * tail, trading memory for simpler lookups.
+   */
   [[nodiscard]] static constexpr ptr_hash_options profile_fast() noexcept
   {
     return { .hash_scheme = ptr_hash_scheme::perfect, .fingerprint = ptr_hash_fingerprint::none };
@@ -714,7 +811,6 @@ struct ptr_hash_options
 
   [[nodiscard]] static constexpr ptr_hash_options profile_default() noexcept { return {}; }
 
-  /// Parameters for the balanced variant (minimal perfect hash fn, cubic_eps, average_bucket_size = 3.5).
   [[nodiscard]] static constexpr ptr_hash_options profile_balanced() noexcept
   {
     return {
@@ -723,7 +819,6 @@ struct ptr_hash_options
     };
   }
 
-  /// Parameters for the compact variant (minimal perfect hash fn, cubic_eps, average_bucket_size = 3.9).
   [[nodiscard]] static constexpr ptr_hash_options profile_compact() noexcept
   {
     return {
@@ -753,6 +848,32 @@ template <std::uint32_t N>
 inline constexpr bool is_ptr_hash_options_v<ptr_hash_options<ptr_hash_storage_policy::stack, std::integral_constant<std::uint32_t, N>>> = true;
 } // namespace ptr_hash_detail
 
+/**
+ * @brief Perfect hash index mapping keys to integer positions.
+ *
+ * @details
+ * The build hashes every key to 64 bits, sorts the hashes, and groups them into
+ * buckets. A per-bucket pilot byte selects a slot fold; a bucket is placed at
+ * the first pilot that maps all of its keys to free, distinct slots, and
+ * buckets that do not fit are retried through an eviction heap. The result is
+ * collision-free for the built keys, so a lookup is one hash, one pilot load,
+ * one slot fold, and an optional fingerprint check.
+ *
+ * The index stores no keys: `index()` returns a position in the caller's key
+ * storage, and the caller must compare the key at that position before trusting
+ * the hit. A fingerprint makes a missing key almost certainly report `npos`,
+ * while `none` returns some index for every hash.
+ *
+ * The heap policy owns allocator-backed tables and supports rebuilding at
+ * runtime through `try_build`; the stack policy keeps the tables inline and
+ * works at compile time. Construction throws `std::runtime_error` when the
+ * build fails and `std::length_error` when the key count exceeds the layout
+ * limits.
+ *
+ * @tparam KeyType Key type; must be an object type.
+ * @tparam Hasher Hash callable; defaults to `stdex::hash<KeyType>`.
+ * @tparam Options Compile-time option set; see `ptr_hash_options`.
+ */
 template <class KeyType, class Hasher = hash<KeyType>, auto Options = ptr_hash_heap_options<std::allocator<KeyType>>::profile_default()>
 requires ptr_hash_detail::key_hasher<Hasher, KeyType> &&
          ptr_hash_detail::is_ptr_hash_options_v<std::remove_cvref_t<decltype(Options)>>
@@ -773,17 +894,16 @@ class ptr_hash
   
 public:
   using key_type        = KeyType;
-  using hasher          = Hasher;
+  using hasher          = Hasher; 
   using size_type       = std::size_t;
   using difference_type = std::ptrdiff_t;
   using options_type    = std::remove_cvref_t<decltype(Options)>;
   using allocator_type  = typename options_type::storage_traits::allocator_type;
 
-  static constexpr options_type options_value { Options };
+  static constexpr options_type options_value { Options }; ///< The option set.
   static constexpr ptr_hash_storage_policy storage_policy { options_type::storage_traits::storage_policy };
   static constexpr std::uint32_t max_key_count { options_type::storage_traits::max_key_count };
 
-  /// Fingerprint configuration (derived from the option set at compile time).
   static constexpr std::uint8_t fingerprint_bits { static_cast<std::underlying_type_t<ptr_hash_fingerprint>>(options_value.fingerprint) };
   static constexpr std::uint8_t fingerprint_bytes { fingerprint_bits / 8U };
   static constexpr bool has_fingerprint { fingerprint_bytes != 0 };
@@ -853,26 +973,31 @@ private:
   using hash_buffer_type          = typename storage_type::hash_buffer_type;
   using occupied_slots_type       = typename storage_type::occupied_slots_type;
 
+  ///< Owner marker of a free slot.
   static constexpr remap_value_type vacant_slot     = (std::numeric_limits<remap_value_type>::max)();
+  ///< Recent-bucket marker for an empty ring entry.
   static constexpr remap_value_type no_bucket       = vacant_slot;
+  ///< Size of the recent-eviction ring.
   static constexpr size_type recent_bucket_capacity = 16;
 
-  /// Transient state shared by the bucket-placement routines below.
-  ///
-  /// `slot_owners` is only meaningful for occupied slots; free slots are left
-  /// untouched so the table does not need a full-table initialization.
+  /**
+   * @brief Transient state shared by the bucket-placement routines.
+   * 
+   * `slot_owners` is only meaningful for occupied slots; free slots are left
+   * untouched, so the table needs no full-table initialization.
+   */
   struct bucket_placement_context
   {
-    std::span<offset_type const> bucket_offsets;
-    std::span<std::uint64_t const> hashes;
-    std::span<bucket_index_type> slot_owners;
-    occupied_slots_type &occupied_slots;
-    eviction_heap_type &eviction_heap;
-    std::array<bucket_index_type, recent_bucket_capacity> &recent_buckets;
-    splitmix64 &random_engine;
-    std::uint32_t &eviction_count;
-    std::span<slot_index_type> slot_scratch;
-    std::uint32_t recent_index { 0 };
+    std::span<offset_type const> bucket_offsets; ///< Bucket start offsets.
+    std::span<std::uint64_t const> hashes;       ///< Sorted key hashes.
+    std::span<bucket_index_type> slot_owners;    ///< Occupied-slot owner.
+    occupied_slots_type &occupied_slots;         ///< Slot occupancy bits.
+    eviction_heap_type &eviction_heap;           ///< Heap of evicted buckets.
+    std::array<bucket_index_type, recent_bucket_capacity> &recent_buckets; ///< Ring of the recently evicted buckets.
+    splitmix64 &random_engine;                   ///< Picks the pilot start.
+    std::uint32_t &eviction_count;               ///< Evictions of this build.
+    std::span<slot_index_type> slot_scratch;     ///< Scratch slots.
+    std::uint32_t recent_index { 0 };            ///< Current ring position.
 
     [[nodiscard]] constexpr std::span<std::uint64_t const> bucket_hashes(bucket_index_type const bucket) const noexcept
     {
@@ -910,7 +1035,11 @@ private:
     }
   }
 
-public:  
+public:
+  // ---------------------------------------------------------------------------
+  // Construction
+  // ---------------------------------------------------------------------------
+
   constexpr ptr_hash() noexcept                         = default;
   constexpr ~ptr_hash() noexcept                        = default;
   constexpr ptr_hash(ptr_hash const &other)             = default;
@@ -948,7 +1077,7 @@ public:
   {
   }
 
-  // ---------- iterator-range constructors ----------
+  // Iterator-range construction
   template <std::forward_iterator Iterator, std::sentinel_for<Iterator> Sentinel>
   requires (storage_policy == ptr_hash_storage_policy::stack || std::default_initializable<allocator_type>)
   constexpr ptr_hash(Iterator first, Sentinel last)
@@ -970,7 +1099,7 @@ public:
   {
   }
 
-  // ---------- initializer_list constructors ----------
+  // Initializer-list construction
   constexpr ptr_hash(std::initializer_list<key_type> keys)
       : ptr_hash { keys.begin(), keys.end() }
   {
@@ -989,7 +1118,7 @@ public:
   }
 
 #ifdef __cpp_lib_containers_ranges
-  // ---------- from_range constructors ----------
+  // Range construction
   template <std::ranges::forward_range Range>
   requires (storage_policy == ptr_hash_storage_policy::stack || std::default_initializable<allocator_type>)
   constexpr explicit ptr_hash(std::from_range_t, Range &&keys)
@@ -1025,9 +1154,13 @@ private:
 
   constexpr void prepare_pilots_(std::uint32_t const bucket_count) { index_table_.clear_pilots(bucket_count); }
 
-  /// Size the single index allocation to hold @p bucket_count pilot bytes, @p remap_count
-  /// uint32 words, and @p fingerprint_count fingerprints. Fixed for a given key_count,
-  /// so it is done once per build attempt loop rather than re-grown on every seed retry.
+  /**
+   * @brief Sizes the single index allocation for one build.
+   * 
+   * The allocation holds `bucket_count` pilot bytes, `remap_count` words, and
+   * `fingerprint_count` fingerprints. Its size depends only on `key_count`, so
+   * it is prepared once per build instead of on every seed retry.
+   */
   constexpr void prepare_index_(std::uint32_t const bucket_count, std::uint32_t const remap_count, std::uint32_t const fingerprint_count)
   {
     index_table_.prepare(bucket_count, remap_count, fingerprint_count);
@@ -1136,9 +1269,6 @@ private:
     }
   }
 
-  /// Fill the per-index fingerprints from the built index. Runs after remap is
-  /// finalized; every key maps to a distinct index in [0, key_count), so each slot
-  /// is written once. No-op when fingerprints are disabled.
   constexpr void fill_fingerprints_(std::span<std::uint64_t const> const hashes)
   {
     if constexpr (has_fingerprint) {
@@ -1168,8 +1298,9 @@ private:
         return;
       }
 
-      // Entries for free high slots are never observed by a query, but keeping
-      // them in range preserves the `index() < size()` guarantee for every input.
+      // Entries for free high slots are never observed by a query, but
+      // keeping them in range preserves the `index() < size()` guarantee for
+      // every input.
       remap_value_type const fallback = key_count_ == 0 ? 0 : static_cast<remap_value_type>(key_count_ - 1);
       index_table_.fill_remap(remapped_slot_count, fallback);
 
@@ -1190,7 +1321,13 @@ private:
     }
   }
 
-  /// Places a bucket at the first pilot whose slots are all free and distinct.
+  /**
+   * @brief Places a bucket at the first pilot whose slots are all free.
+   *
+   * @details
+   * The slots must also be pairwise distinct, which the pilot search verifies
+   * for buckets of up to eight keys. Returns `false` when no pilot fits.
+   */
   template <std::uint32_t BucketSize>
   [[nodiscard]] constexpr bool try_place_fixed_size_bucket_(
       bucket_index_type const bucket, std::uint64_t const *const bucket_hashes, bucket_placement_context &context)
@@ -1282,8 +1419,14 @@ private:
     return false;
   }
 
-  /// Places a bucket by evicting already placed buckets with the smallest
-  /// squared collision score. Evicted buckets are retried through the heap.
+  /**
+   * @brief Places a bucket by evicting the cheapest already placed buckets.
+   *
+   * @details
+   * A pilot is scored by the squared lengths of the buckets it collides with;
+   * the best one is installed and every evicted bucket is pushed back into the
+   * retry heap. The recent ring rejects cycles between two buckets.
+   */
   [[nodiscard]] constexpr bool try_place_bucket_with_evict_(bucket_index_type const bucket, bucket_placement_context &context)
   {
     std::span<std::uint64_t const> const bucket_hashes { context.bucket_hashes(bucket) };
@@ -1508,8 +1651,9 @@ private:
     slot_scramble_multiplier_ = slot_count_ == 0 ? 0 : static_cast<std::uint64_t>((std::numeric_limits<std::uint64_t>::max)() / slot_count_ + 1U);
     bucket_count_    = static_cast<std::uint32_t>(bucket_count64);
 
-    // The pilot and remap tables have fixed sizes for a given key_count, so the
-    // single backing allocation is sized once here and reused across seed retries.
+    // The pilot and remap tables have fixed sizes for a given key_count, so
+    // the single backing allocation is sized once here and reused across seed
+    // retries.
     std::uint32_t const remap_count =
         (options_value.hash_scheme == ptr_hash_scheme::minimal_perfect && slot_count_ > key_count_)
             ? static_cast<std::uint32_t>(slot_count_ - key_count_)
@@ -1518,7 +1662,8 @@ private:
 
     hash_buffer_type hashes = make_hash_buffer_(key_count_);
     // Fixed-capacity storage has no allocator-backed fallback, so it always
-    // provides the explicit radix buffer instead of letting the sorter allocate.
+    // provides the explicit radix buffer instead of letting the sorter
+    // allocate.
     bool const uses_external_radix_buffer = (storage_policy == ptr_hash_storage_policy::stack) || key_count_ > kRadixSortThreshold;
     hash_buffer_type radix_sort_buffer = make_hash_buffer_(uses_external_radix_buffer ? key_count_ : std::uint32_t { 0 });
 
@@ -1557,6 +1702,10 @@ private:
   }
 
 public:
+  // ---------------------------------------------------------------------------
+  // Build operations
+  // ---------------------------------------------------------------------------
+
   template <std::forward_iterator Iterator, std::sentinel_for<Iterator> Sentinel>
   requires std::same_as<std::remove_cvref_t<std::iter_value_t<Iterator>>, key_type>
   [[nodiscard]] constexpr bool try_build(Iterator first, Sentinel last)
@@ -1576,6 +1725,10 @@ public:
     return try_build(std::ranges::begin(std::forward<Range>(keys)), std::ranges::end(std::forward<Range>(keys)));
   }
 
+  // ---------------------------------------------------------------------------
+  // Observers
+  // ---------------------------------------------------------------------------
+
   [[nodiscard]] constexpr bool empty() const noexcept { return key_count_ == 0; }
   [[nodiscard]] constexpr size_type size() const noexcept { return key_count_; }
   [[nodiscard]] constexpr size_type slot_count() const noexcept { return slot_count_; }
@@ -1589,6 +1742,10 @@ public:
   }
 
 private:
+  // ---------------------------------------------------------------------------
+  // Hashing
+  // ---------------------------------------------------------------------------
+
   template <class K>
   static constexpr bool hash_value_uses_seeded_call_v =
       std::same_as<std::remove_cv_t<hasher>, hash<key_type>> &&
@@ -1603,7 +1760,8 @@ private:
     // Hash the queried type K directly: a transparent hasher (e.g. hash<string>
     // accepting string_view) would otherwise force a temporary key_type
     // materialization on every heterogeneous lookup. The transparent overloads
-    // hash byte-identical input, so the 64-bit result matches the key_type path.
+    // hash byte-identical input, so the 64-bit result matches the key_type
+    // path.
     if constexpr (hash_value_uses_seeded_call_v<K>) {
 #if defined(__clang__)
 #  pragma clang diagnostic push
@@ -1623,9 +1781,6 @@ private:
     }
   }
 
-  /// Final index of @p hash without any fingerprint filtering. Used during the build
-  /// (reordering values, filling fingerprints) where the fingerprint table is not yet
-  /// valid. For a member key it is always the correct index.
   [[nodiscard]] static constexpr size_type index_from_hash_unfiltered_(
           ptr_hash_detail::ptr_hash_layout const layout,
           std::uint32_t const key_count,
@@ -1664,7 +1819,11 @@ public:
   {
     return hash_value_impl_(key, hash_seed_, hasher_);
   }
-  
+
+  // ---------------------------------------------------------------------------
+  // Lookup
+  // ---------------------------------------------------------------------------
+
   [[nodiscard]] constexpr size_type index_from_hash_unchecked(std::uint64_t const hash) const noexcept
   {
     assert(!empty() && "stdex::ptr_hash::index_from_hash called on an empty table");
@@ -1716,18 +1875,22 @@ public:
   }
 
 private:
-  /// Maps `hash ^ pilot_hash` into `[0, slot_count)` with a multiplicative fold.
-  ///
-  /// The bucket is already derived from the high bits of the hash, so the slot
-  /// must come from the low bits: a high-bit `mulhi` here (as `bucket_index_`
-  /// uses) would send every key of a bucket to the same slot. Multiplying by an
-  /// approximate reciprocal of `slot_count` first rotates low-order entropy into
-  /// the high bits, then `mulhi` by `slot_count` folds the product into range.
-  ///
-  /// This is deliberately NOT `(hash ^ pilot_hash) % slot_count`. `umul128(.,
-  /// slot_count).hi()` is always `< slot_count`, so the result is always a valid
-  /// index, and the placement logic re-verifies slot distinctness - a true
-  /// remainder is neither required nor relied upon.
+  /**
+   * @brief Scrambles `hash ^ pilot_hash` into `[0, slot_count)`.
+   *
+   * @details
+   * The bucket is already derived from the high bits of the hash, so the slot
+   * must come from the low bits: a high-bit `mulhi` here (as `bucket_index_`
+   * uses) would send every key of a bucket to the same slot. Multiplying by an
+   * approximate reciprocal of `slot_count` first rotates low-order entropy
+   * into the high bits, then `mulhi` by `slot_count` folds the product into
+   * range.
+   * 
+   * This is deliberately NOT `(hash ^ pilot_hash) % slot_count`. `umul128(.,
+   * slot_count).hi()` is always `< slot_count`, so the result is always a
+   * valid index, and the placement logic re-verifies slot distinctness - a
+   * true remainder is neither required nor relied upon.
+   */
   [[nodiscard]] static constexpr slot_index_type slot_index_(std::uint32_t const slot_count, std::uint64_t const scramble, std::uint64_t const hash, std::uint64_t const pilot_hash) noexcept
   {
     assert(slot_count != 0);
@@ -1785,21 +1948,34 @@ private:
   }
 
 private:
-  index_table_type index_table_;
-  std::uint32_t key_count_ {};
-  std::uint32_t slot_count_ {};
-  std::uint32_t bucket_count_ {};
-  /// Approximate `2^64 / slot_count`; folds `hash ^ pilot` into `[0, slot_count)`.
-  /// See `slot_index_` for the exact semantics (it is a scramble, not a remainder).
+  index_table_type index_table_; ///< Pilot, remap, and fingerprint bytes.
+  std::uint32_t key_count_ {};   ///< Number of built keys.
+  std::uint32_t slot_count_ {};  ///< Number of slots in the last build.
+  std::uint32_t bucket_count_ {}; ///< Number of buckets in the last build.
+
+  ///< Approximate `2^64 / slot_count` used by the slot fold. See `slot_index_`: it is a scramble, not a remainder.
   std::uint64_t slot_scramble_multiplier_ {};
-  std::uint64_t hash_seed_ {};
+  ///< Seed of the last successful build.
+  std::uint64_t hash_seed_ {}; 
   [[no_unique_address]] hasher hasher_ {};
 
 public:
-  /// Non-owning read-only descriptor over a built index blob.
+  /**
+   * @brief Non-owning read-only view over a built index blob.
+   *
+   * @details
+   * A view borrows the index tables plus the build parameters, so it answers
+   * lookups without the owning `ptr_hash` object. It is created by
+   * `as_const_view` or `freeze` and becomes invalid when the source index is
+   * rebuilt or destroyed.
+   */
   class const_view
   {
   public:
+    // -------------------------------------------------------------------------
+    // Types
+    // -------------------------------------------------------------------------
+
     using key_type        = typename ptr_hash::key_type;
     using hasher          = typename ptr_hash::hasher;
     using size_type       = typename ptr_hash::size_type;
@@ -1809,12 +1985,20 @@ public:
 
     const_view() = delete;
 
+    // -------------------------------------------------------------------------
+    // Observers
+    // -------------------------------------------------------------------------
+
     [[nodiscard]] constexpr bool empty() const noexcept { return key_count_ == 0; }
     [[nodiscard]] constexpr size_type size() const noexcept { return key_count_; }
     [[nodiscard]] constexpr size_type slot_count() const noexcept { return slot_count_; }
     [[nodiscard]] constexpr size_type bucket_count() const noexcept { return bucket_count_; }
     [[nodiscard]] constexpr std::uint64_t hash_seed() const noexcept { return hash_seed_; }
     [[nodiscard]] constexpr hasher hash_function() const noexcept(std::is_nothrow_copy_constructible_v<hasher>) { return hasher_; }
+
+    // -------------------------------------------------------------------------
+    // Hashing
+    // -------------------------------------------------------------------------
 
     [[nodiscard]] constexpr std::uint64_t hash_value(key_type const &key) const
         noexcept(hash_value_uses_seeded_call_v<key_type>
@@ -1833,6 +2017,10 @@ public:
     {
       return hash_value_impl_(key, hash_seed_, hasher_);
     }
+
+    // -------------------------------------------------------------------------
+    // Lookup
+    // -------------------------------------------------------------------------
 
     [[nodiscard]] constexpr size_type index_from_hash_unchecked(std::uint64_t const hash) const noexcept
     {
@@ -1905,12 +2093,12 @@ public:
     {
     }
 
-    ptr_hash_detail::ptr_hash_layout layout_ {};
-    std::uint32_t key_count_ {};
-    std::uint32_t slot_count_ {};
-    std::uint32_t bucket_count_ {};
-    std::uint64_t slot_scramble_multiplier_ {};
-    std::uint64_t hash_seed_ {};
+    ptr_hash_detail::ptr_hash_layout layout_ {}; ///< Borrowed index bytes.
+    std::uint32_t key_count_ {};                 ///< Number of built keys.
+    std::uint32_t slot_count_ {};                ///< Number of slots.
+    std::uint32_t bucket_count_ {};              ///< Number of buckets.
+    std::uint64_t slot_scramble_multiplier_ {};  ///< Slot-fold scramble.
+    std::uint64_t hash_seed_ {};                 ///< Seed of the viewed build.
     [[no_unique_address]] hasher hasher_ {};
   };
 
@@ -1922,7 +2110,7 @@ public:
   }
 
 #if defined(__cpp_lib_define_static)
-  /// Bake the index blob into static storage and return a read-only view over it.
+  /** @brief Bakes the index blob into static storage as a view. */
   [[nodiscard]] static consteval const_view freeze(ptr_hash const &src)
   {
     auto const baked = std::define_static_array(std::span<std::uint8_t const>(src.index_table_.data(), src.index_table_.size()));

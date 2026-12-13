@@ -16,19 +16,16 @@
 
 #pragma once
 
-#include <algorithm>        // std::copy_n, std::equal, std::fill_n, std::move, std::remove,
-                            // std::remove_if, std::rotate, std::swap
+#include <algorithm>        // std::copy_n, std::equal, std::fill_n, std::move
 #include <cassert>          // assert
 #include <compare>          // std::lexicographical_compare_three_way
-#include <concepts>         // std::constructible_from, std::default_initializable,
-                            // std::input_iterator, std::sentinel_for, std::forward_iterator,
-                            // std::movable, std::swappable, std::equality_comparable
+#include <concepts>         // std::constructible_from, std::input_iterator
 #include <cstddef>          // std::size_t, std::ptrdiff_t
 #include <cstring>          // std::memcpy, std::memmove, std::memset
 #include <initializer_list> // std::initializer_list
 #include <iterator>         // std::reverse_iterator, std::iter_reference_t
 #include <memory>           // std::destroy, std::addressof, std::to_address
-#include <ranges>           
+#include <ranges>           // std::ranges::subrange, std::ranges::begin/end
 #include <type_traits>      // std::is_nothrow_move_constructible_v
 #include <utility>          // std::forward, std::move, std::swap
 #include <version>          // __cpp_lib_containers_ranges
@@ -40,19 +37,19 @@
 namespace stdex
 {
 /**
- * @brief Fixed-capacity, dynamically-resizable contiguous container (P0843).
- * 
- * @details Elements are embedded in the object. @c T need not be
- * default-constructible; non-trivial values are constructed in place and
- * destroyed on removal.
- * 
+ * @brief Fixed-capacity contiguous container with a dynamic size (P0843).
+ *
+ * @details
+ * Elements are embedded in the object; `T` need not be default-constructible.
+ * Non-trivial values are constructed in place and destroyed on removal.
+ *
  * Before C++26 only trivial values are usable in constant expressions; from
- * C++26 on the union storage plus @c std::start_lifetime supports the same for
- * all types the compiler can constant-evaluate.
- * 
- * Exceeding @c capacity() throws @c std::bad_alloc, matching @c std::vector's
+ * C++26 on, the `inplace_storage` holder and `std::start_lifetime` extend this
+ * to every type the compiler can constant-evaluate.
+ *
+ * Growing past `capacity()` throws `std::bad_alloc`, matching `std::vector`'s
  * out-of-memory handling.
- * 
+ *
  * @tparam T Element type.
  * @tparam N Maximum number of elements the container can hold.
  */
@@ -63,6 +60,10 @@ class inplace_vector : private inplace_storage<inplace_storage_detail::storage_s
   using base = inplace_storage<inplace_storage_detail::storage_size_base, T, N>;
 
 public:
+  // ---------------------------------------------------------------------------
+  // Types
+  // ---------------------------------------------------------------------------
+
   using value_type             = base::value_type;
   using pointer                = base::pointer;
   using const_pointer          = base::const_pointer;
@@ -75,12 +76,15 @@ public:
   using reverse_iterator       = base::reverse_iterator;
   using const_reverse_iterator = base::const_reverse_iterator;
 
+  // ---------------------------------------------------------------------------
+  // Special member functions
+  // ---------------------------------------------------------------------------
+
   constexpr inplace_vector() noexcept
       : base {}
   {
   }
 
-  // ---------- rule of five ----------
   constexpr ~inplace_vector() requires std::is_trivially_destructible_v<T> = default;
   constexpr ~inplace_vector() noexcept
   requires (!std::is_trivially_destructible_v<T>)
@@ -127,6 +131,10 @@ public:
     return *this;
   }
 
+  // ---------------------------------------------------------------------------
+  // Construction
+  // ---------------------------------------------------------------------------
+
   constexpr explicit inplace_vector(size_type const count)
       : inplace_vector {}
   {
@@ -164,20 +172,30 @@ public:
   }
 #endif
 
+  // ---------------------------------------------------------------------------
+  // Assignment
+  // ---------------------------------------------------------------------------
+
   constexpr inplace_vector &operator= (std::initializer_list<value_type> ilist)
   {
     assign(ilist.begin(), ilist.end());
     return *this;
   }
 
-  // ---------- element access ----------
+  // ---------------------------------------------------------------------------
+  // Element access
+  // ---------------------------------------------------------------------------
+
   using base::operator[];
   using base::at;
   using base::front;
   using base::back;
   using base::data;
 
-  // ---------- capacity ----------
+  // ---------------------------------------------------------------------------
+  // Capacity
+  // ---------------------------------------------------------------------------
+
   using base::empty;
   using base::max_size;
   using base::size;
@@ -188,7 +206,10 @@ public:
     if (count > N) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
   }
 
-  // ---------- iterators ----------
+  // ---------------------------------------------------------------------------
+  // Iterators
+  // ---------------------------------------------------------------------------
+
   using base::begin;
   using base::end;
   using base::rbegin;
@@ -199,23 +220,30 @@ public:
   using base::crend;
 
 private:
-  /// @brief Destroys the element tail [new_size, size()) and sets size() to @p new_size.
-  ///
-  /// @details
-  /// The `if constexpr` guard is not merely an optimization.
-  /// For trivially destructible T, elements are sub-objects of the backing `std::array<T, N>`.
-  /// The array’s trivial destructor already ends element lifetimes, so explicit destruction is redundant.
-  ///
-  /// Critically, MSVC’s constant evaluator (cl.exe) considers `std::destroy`/`std::destroy_at` on
-  /// these sub-objects to terminate their lifetimes. Subsequent destruction of the parent `std::array`
-  /// then produces C2131: "destroying an object that has already been destroyed".
-  ///
-  /// This guard makes constexpr usage (clear, erase, shrink resize, shrink assign, swap) compile on MSVC.
-  /// GCC and Clang accept redundant destroy calls, but the guard is kept for MSVC compatibility;
-  /// it also avoids unnecessary destructor loops for POD types.
-  ///
-  /// @param new_size The size after destruction; must be <= size().
+  // ---------------------------------------------------------------------------
+  // Element lifetime and bulk assignment
+  // ---------------------------------------------------------------------------
 
+  /**
+   * @brief Destroys the tail `[new_size, size())` and lowers the size.
+   * 
+   * @details
+   * The `if constexpr` guard is not merely an optimization. For trivially
+   * destructible `T`, elements are subobjects of the backing
+   * `std::array<T, N>`; the array's trivial destructor already ends their
+   * lifetimes, so destroying them explicitly is redundant.
+   * 
+   * MSVC's constant evaluator (cl.exe) still treats `std::destroy` and
+   * `std::destroy_at` on those subobjects as ending their lifetimes, and the
+   * later destruction of the parent `std::array` then fails with C2131:
+   * "destroying an object that has already been destroyed".
+   * 
+   * The guard keeps constexpr uses (`clear`, `erase`, shrinking `resize`,
+   * shrinking `assign`, `swap`) compiling on MSVC. GCC and Clang accept the
+   * redundant calls, but the guard also skips pointless destructor loops.
+   * 
+   * The caller must pass `new_size <= size()`; debug builds assert it.
+   */
   constexpr void destroy_from_(size_type const new_size) noexcept
   {
     assert(new_size <= size());
@@ -297,7 +325,10 @@ private:
   }
 
 public:
-  // ---------- assign ----------
+  // ---------------------------------------------------------------------------
+  // Assignment
+  // ---------------------------------------------------------------------------
+
   template <std::input_iterator InputIt, std::sentinel_for<InputIt> Sentinel>
   requires std::constructible_from<value_type, std::iter_reference_t<InputIt>>
   constexpr void assign(InputIt first, Sentinel last)
@@ -370,13 +401,17 @@ private:
   }
 
 public:
+  // ---------------------------------------------------------------------------
+  // Modifiers
+  // ---------------------------------------------------------------------------
+
   constexpr void resize(size_type const count)
   requires std::default_initializable<value_type>
   {
     size_type const old = resize_prepare_(count);
     if (count <= old) return;
-    // Strong guarantee: uninitialized_value_construct_n rolls back (backout) on throw,
-    // and still takes the zero-memset fast path for scalars internally.
+    // Strong guarantee: uninitialized_value_construct_n rolls back (backout)
+    // on throw, and still takes the zero-memset fast path for scalars.
     (void) ::stdex::uninitialized_value_construct_n(data() + static_cast<difference_type>(old),
                                                     static_cast<difference_type>(count - old));
     this->size_ = count;
@@ -391,7 +426,6 @@ public:
     this->size_ = count;
   }
 
-  // ---------- modifiers ----------
   template <class... Args>
   requires std::constructible_from<value_type, Args...>
   constexpr reference unchecked_emplace_back(Args &&...args) noexcept(std::is_nothrow_constructible_v<value_type, Args...>)
@@ -645,7 +679,10 @@ public:
     lhs.swap(rhs);
   }
 
-  // ---------- comparison ----------
+  // ---------------------------------------------------------------------------
+  // Comparison
+  // ---------------------------------------------------------------------------
+
   friend constexpr bool operator== (inplace_vector const &lhs, inplace_vector const &rhs)
   requires std::equality_comparable<value_type>
   {
@@ -661,6 +698,17 @@ public:
   }
 };
 
+/**
+ * @brief Zero-capacity `inplace_vector` specialization.
+ *
+ * @details
+ * The container is permanently empty. Any operation that would need storage
+ * throws `std::bad_alloc`, the `try_*` modifiers return `stdex::nullopt`, and
+ * both `pop_back()` and erasing a non-empty range assert. All instances
+ * compare equal.
+ *
+ * @tparam T Element type.
+ */
 template <class T>
 class inplace_vector<T, 0> : private inplace_storage<inplace_storage_detail::storage_no_size_base, T, 0>
 {
@@ -668,6 +716,10 @@ class inplace_vector<T, 0> : private inplace_storage<inplace_storage_detail::sto
   using base = inplace_storage<inplace_storage_detail::storage_no_size_base, T, 0>;
 
 public:
+  // ---------------------------------------------------------------------------
+  // Types
+  // ---------------------------------------------------------------------------
+
   using typename base::value_type;
   using typename base::pointer;
   using typename base::const_pointer;
@@ -680,7 +732,7 @@ public:
   using typename base::reverse_iterator;
   using typename base::const_reverse_iterator;
 
-  // element access / capacity / iterators: reuse the empty versions from the base
+  // Element access, capacity, and iterators are inherited empty from the base.
   using base::operator[];
   using base::at;
   using base::front;
@@ -698,12 +750,20 @@ public:
   using base::crbegin;
   using base::crend;
 
+  // ---------------------------------------------------------------------------
+  // Special member functions
+  // ---------------------------------------------------------------------------
+
   constexpr inplace_vector() noexcept                          = default;
   constexpr ~inplace_vector()                                  = default;
   constexpr inplace_vector(inplace_vector const &)             = default;
   constexpr inplace_vector(inplace_vector &&)                  = default;
   constexpr inplace_vector &operator= (inplace_vector const &) = default;
   constexpr inplace_vector &operator= (inplace_vector &&)      = default;
+
+  // ---------------------------------------------------------------------------
+  // Construction
+  // ---------------------------------------------------------------------------
 
   constexpr explicit inplace_vector(size_type const count)
   {
@@ -734,6 +794,10 @@ public:
   }
 #endif
 
+  // ---------------------------------------------------------------------------
+  // Assignment
+  // ---------------------------------------------------------------------------
+
   constexpr inplace_vector &operator=(std::initializer_list<value_type> ilist)
   {
     if (ilist.size() != 0) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
@@ -762,6 +826,10 @@ public:
     if (ilist.size() != 0) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
   }
 
+  // ---------------------------------------------------------------------------
+  // Capacity
+  // ---------------------------------------------------------------------------
+
   [[nodiscard]] static constexpr size_type capacity() noexcept { return 0; }
   static constexpr void shrink_to_fit() noexcept {}
 
@@ -769,6 +837,10 @@ public:
   {
     if (count != 0) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
   }
+
+  // ---------------------------------------------------------------------------
+  // Modifiers
+  // ---------------------------------------------------------------------------
 
   constexpr void resize(size_type const count)
   {
@@ -850,6 +922,10 @@ public:
   constexpr void swap(inplace_vector &) noexcept {}
   friend constexpr void swap(inplace_vector &, inplace_vector &) noexcept {}
 
+  // ---------------------------------------------------------------------------
+  // Comparison
+  // ---------------------------------------------------------------------------
+
   friend constexpr bool operator==(inplace_vector const &, inplace_vector const &) noexcept { return true; }
   friend constexpr auto operator<=>(inplace_vector const &, inplace_vector const &) noexcept
   {
@@ -857,7 +933,10 @@ public:
   }
 };
 
-// ---------- erasure ----------
+// -----------------------------------------------------------------------------
+// Non-member functions: erase/erase_if
+// -----------------------------------------------------------------------------
+
 template <class T, std::size_t N, class U = T>
 constexpr typename inplace_vector<T, N>::size_type erase(inplace_vector<T, N> &container, U const &value)
 {
@@ -879,11 +958,16 @@ constexpr typename inplace_vector<T, N>::size_type erase_if(inplace_vector<T, N>
 }
 } // namespace stdex
 
+// -----------------------------------------------------------------------------
+// std::format_kind Specialization
+// -----------------------------------------------------------------------------
+
 #if defined(__cpp_lib_format) && __cpp_lib_format >= 202110L && defined(__cpp_lib_format_ranges) && __cpp_lib_format_ranges >= 202207L
 #  include <format>
 
 namespace std
 {
+// Opts `inplace_vector` into sequence formatting, `[a, b, c]`.
 template <class T, std::size_t N>
 inline constexpr range_format format_kind<stdex::inplace_vector<T, N>> = range_format::sequence;
 } // namespace std

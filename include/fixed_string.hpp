@@ -30,12 +30,18 @@
 
 namespace stdex
 {
-
 namespace basic_fixed_string_detail
 {
-
-/// Mandates check: the last element of the array must be a null terminator (see proposal sections [P3094R5]/9.4.3.4/9.4.3.8/9.4.3.9).
-/// Only called in a consteval context, using throw to trigger a compile-time error.
+/// @brief Mandates check: the last element of the array must be a null terminator.
+/// 
+/// @details
+/// Only called in a `consteval` context, using `throw` to trigger a
+/// compile-time error. See proposal sections [P3094R5]/9.4.3.4/9.4.3.8/9.4.3.9.
+/// 
+/// @tparam charT Character type.
+/// @tparam N Array bound including the terminator.
+/// @param arr Null-terminated character array to validate.
+/// @param what Error message reported when the check fails.
 template <class charT, std::size_t N>
 consteval void fixed_string_require_nt(charT const (&arr)[N], char const *what)
 {
@@ -44,11 +50,13 @@ consteval void fixed_string_require_nt(charT const (&arr)[N], char const *what)
   }
 }
 
-/// Initialize the storage array from a character pack expanded from index_sequence.
+/// @brief Initialize the storage array from a character pack expanded from index_sequence.
+/// 
+/// @details
 /// Writes characters to indices [0, N) and explicitly sets the terminator to charT{}.
-///
-/// @note Deviation from P3094R5:6.1 (synopsis: cb7-6 "charT data_[N+1] = {};").
-///
+/// 
+/// @note
+/// Deviation from P3094R5:6.1 (synopsis: cb7-6 "charT data_[N+1] = {};").
 /// The proposal relies on the default member initializer "= {}" to implicitly
 /// provide the null terminator at index N. However, that initializer makes the
 /// type non-trivial ("__is_trivial==false", not "is_trivially_default_constructible"),
@@ -57,10 +65,17 @@ consteval void fixed_string_require_nt(charT const (&arr)[N], char const *what)
 /// (libstdc++-v3/include/std/inplace_vector:845-857):
 ///   - "if constexpr (is_trivial_v<Tp>)" is used;
 ///   - otherwise, "__builtin_unreachable()" is invoked.
-///
 /// To resolve this, this implementation explicitly guarantees the terminator
 /// by writing "out[Size-1] = charT{}". This allows the class to remain trivial,
 /// as documented in the notes on "data_" and the defaulted default constructor.
+/// 
+/// @tparam charT Character type.
+/// @tparam Size Storage array size (payload N plus terminator).
+/// @tparam Is Index sequence for the payload positions.
+/// @tparam Chars Character pack types, each convertible to charT.
+/// @param out Storage array to initialize.
+/// @param Unused index sequence placeholder.
+/// @param chars Character values to copy into the payload.
 template <class charT, std::size_t Size, std::size_t... Is, std::convertible_to<charT>... Chars>
 constexpr void fixed_string_init(charT (&out)[Size], std::index_sequence<Is...> /*unused*/, Chars... chars) noexcept
 {
@@ -68,27 +83,35 @@ constexpr void fixed_string_init(charT (&out)[Size], std::index_sequence<Is...> 
   out[Size - 1] = charT {};
 }
 
-/// Copy values from the range [first, last) into the storage array.
+/// @brief Copy values from the range [first, last) into the storage array.
+/// 
+/// @details
 /// At most "Size-1" payload elements are copied; any remaining payload
 /// and the terminator are zero-initialized with "charT{}".
-///
-/// @note Deviation from P3094R5:6.1 -- same rationale as "fixed_string_init".
-///
+/// 
+/// @note
+/// Deviation from P3094R5:6.1 -- same rationale as "fixed_string_init".
 /// The proposal's wording assumes that "data_[N+1] = {}" zero-initializes
 /// the tail and the terminator. However, because "= {}" is removed in this
 /// implementation to preserve triviality, the tail must be cleared explicitly.
-///
 /// Consequently, the loop "for (; i < Size; ++i) out[i] = charT{}" writes both:
 ///   - the unused payload elements, and
 ///   - "out[Size-1]" (the exposition-only null terminator, per
 ///     [P3094R5]/9.4.3.3 p4: "[data(), data()+size()]" is valid and
 ///     "data()[size] == charT{}").
-///
 /// Without this explicit clearing, "consteval" construction leaves
 /// "data_[N]" indeterminate and triggers the error:
 ///   "error: is not a constant expression because it refers to an
 ///    incompletely initialized variable"
 /// when used in "constexpr std::inplace_vector" (observed on GCC 16.2).
+/// 
+/// @tparam charT Character type.
+/// @tparam Size Storage array size (payload N plus terminator).
+/// @tparam It Input iterator type.
+/// @tparam S Sentinel type for It.
+/// @param out Storage array to fill.
+/// @param first Beginning of the source range.
+/// @param last End of the source range.
 template <class charT, std::size_t Size, std::input_iterator It, std::sentinel_for<It> S>
 constexpr void fixed_string_copy(charT (&out)[Size], It first, S last) noexcept
 {
@@ -100,50 +123,37 @@ constexpr void fixed_string_copy(charT (&out)[Size], It first, S last) noexcept
     out[i] = charT {};
   }
 }
-
 } // namespace basic_fixed_string_detail
 
+/**
+ * @brief Compile-time fixed-capacity string with a guaranteed null terminator.
+ *
+ * @details
+ * C++20 NTTP (non-type template parameters) [P1907R1] requires a
+ * structural type to expose all its members publicly. The proposal P3094R5
+ * makes `data_` exposition-only with a default member initializer `= {}`
+ * and no default constructor, which makes the type non-trivial and breaks
+ * `constexpr` use with `std::inplace_vector`. This implementation diverges:
+ * `data_` has no default member initializer (preserving triviality), the
+ * null terminator invariant `data()[N] == charT{}` is established explicitly
+ * by `fixed_string_init` / `fixed_string_copy`, and an explicit trivial
+ * default constructor is provided. `N == 0` remains well-formed via the
+ * variadic constructor with an empty pack.
+ *
+ * @tparam charT Character type; must be integral.
+ * @tparam N Capacity; the buffer is `charT[N + 1]` with `data()[N] == charT{}`.
+ */
 template <std::integral charT, std::size_t N>
 class basic_fixed_string
 {
 public:
-  /// C++20 NTTP(non-type template parameters)-[P1907R1]
-  /// requires a structural type to expose all its members publicly.
-  ///
-  /// exposition-only
-  ///
-  /// @note Deviation from P3094R5:6.1 (synopsis: cb7-6 "charT data_[N+1] = {};").
-  ///
-  /// The proposal makes "data_" exposition-only with a default member initializer "= {}"
-  /// and provides no default constructor. As a result, the type is not default-constructible
-  /// and, because of the initializer, not trivial
-  /// ("__is_trivial==false", "is_trivially_default_constructible==false"
-  /// on GCC 16.2 / MSVC 19.51 / Clang 22).
-  ///
-  /// https://github.com/gcc-mirror/gcc/blob/master/libstdc%2B%2B-v3/include/std/inplace_vector As of Jul 2, 2026
-  ///
-  /// This violates the "is_trivial_v<Tp>" requirement of "std::inplace_vector"'s
-  /// "consteval" "_M_init()" ("inplace_vector:845-857"), causing
-  /// "constexpr inplace_vector<fixed_string>" to fail with
-  /// "__builtin_unreachable() is not a constant expression" and,
-  /// without an explicit terminator store, with "incompletely initialized variable".
-  ///
-  /// This implementation intentionally diverges as follows:
-  ///   - "data_" has no default member initializer, preserving triviality;
-  ///   - the null terminator invariant ("data()[N]==charT{}" per
-  ///     [P3094R5]/9.4.3.3 p4) is established explicitly by
-  ///     "fixed_string_init" / "fixed_string_copy" (see above);
-  ///   - an explicit trivial default constructor is provided.
-  ///
-  /// This makes the type default-constructible and trivial ("__is_trivial==true"),
-  /// which deviates from [P3094R5]/6.1 "No default constructor" but is required
-  /// for "constexpr" compatibility with "std::inplace_vector" and other
-  /// "trivial"-constrained containers. "N==0" remains well-formed via the
-  /// variadic constructor with an empty pack; the defaulted constructor is
-  /// harmless for "N>0" and never participates in the proposal's API.
+  /** @brief Underlying character buffer, size N + 1; data()[N] == charT{}. */
   charT data_[N + 1];
 
-  /// types
+  // ---------------------------------------------------------------------------
+  // Types
+  // ---------------------------------------------------------------------------
+
   using value_type             = charT;
   using pointer                = value_type *;
   using const_pointer          = value_type const *;
@@ -156,8 +166,11 @@ public:
   using size_type              = std::size_t;
   using difference_type        = std::ptrdiff_t;
 
-  /// @brief Trivial default constructor -- deviation from P3094R5:6.1 (see "data_" note).
-  /// Required to keep the type trivial and to satisfy "std::inplace_vector"'s "is_trivial_v" / "_Tp()" initialization path.
+  // ---------------------------------------------------------------------------
+  // Special member functions
+  // ---------------------------------------------------------------------------
+
+  /** @brief Trivial default constructor -- deviation from P3094R5:6.1 (see class @details). */
   constexpr basic_fixed_string() noexcept                                       = default;
   constexpr basic_fixed_string(basic_fixed_string const &) noexcept             = default;
   constexpr basic_fixed_string &operator= (basic_fixed_string const &) noexcept = default;
@@ -165,7 +178,10 @@ public:
   constexpr basic_fixed_string &operator= (basic_fixed_string &&) noexcept      = default;
   constexpr ~basic_fixed_string()                                               = default;
 
-  /// construction and assignment
+  // ---------------------------------------------------------------------------
+  // Construction
+  // ---------------------------------------------------------------------------
+
   template <std::convertible_to<charT>... Chars>
   requires (sizeof...(Chars) == N) && (... && !std::is_pointer_v<Chars>)
   constexpr explicit basic_fixed_string(Chars... chars) noexcept
@@ -196,30 +212,32 @@ public:
   }
 #endif // __cpp_lib_containers_ranges
 
-  // iterator support
+  // ---------------------------------------------------------------------------
+  // Iterators
+  // ---------------------------------------------------------------------------
+
   constexpr const_iterator begin() const noexcept { return data_; }
-
   constexpr const_iterator end() const noexcept { return data_ + N; }
-
   constexpr const_iterator cbegin() const noexcept { return data_; }
-
   constexpr const_iterator cend() const noexcept { return data_ + N; }
-
   constexpr const_reverse_iterator rbegin() const noexcept { return const_reverse_iterator(end()); }
-
   constexpr const_reverse_iterator rend() const noexcept { return const_reverse_iterator(begin()); }
-
   constexpr const_reverse_iterator crbegin() const noexcept { return const_reverse_iterator(cend()); }
-
   constexpr const_reverse_iterator crend() const noexcept { return const_reverse_iterator(cbegin()); }
 
-  // capacity
+  // ---------------------------------------------------------------------------
+  // Capacity
+  // ---------------------------------------------------------------------------
+
   static constexpr std::integral_constant<size_type, N> size {};
   static constexpr std::integral_constant<size_type, N> length {};
   static constexpr std::integral_constant<size_type, N> max_size {};
   static constexpr std::bool_constant<N == 0> empty {};
 
-  // element access
+  // ---------------------------------------------------------------------------
+  // Element access
+  // ---------------------------------------------------------------------------
+
   constexpr const_reference operator[] (size_type pos) const noexcept { return data_[pos]; }
 
   constexpr const_reference at(size_type pos) const
@@ -231,10 +249,12 @@ public:
   }
 
   constexpr const_reference front() const noexcept { return data_[0]; }
-
   constexpr const_reference back() const noexcept { return data_[N - 1]; }
 
-  // modifiers
+  // ---------------------------------------------------------------------------
+  // Swap
+  // ---------------------------------------------------------------------------
+
   constexpr void swap(basic_fixed_string &s) noexcept
   {
     for (size_type i = 0; i < N; ++i) {
@@ -244,13 +264,13 @@ public:
     }
   }
 
-  // string operations
+  // ---------------------------------------------------------------------------
+  // String operations
+  // ---------------------------------------------------------------------------
+
   constexpr const_pointer c_str() const noexcept { return data_; }
-
   constexpr const_pointer data() const noexcept { return data_; }
-
   constexpr std::basic_string_view<charT> view() const noexcept { return std::basic_string_view<charT>(data_, N); }
-
   constexpr operator std::basic_string_view<charT>() const noexcept { return view(); }
 
   template <std::size_t N2>
@@ -303,7 +323,10 @@ public:
     }(std::make_index_sequence<N1 + N - 1> {});
   }
 
-  // non-member comparison functions
+  // ---------------------------------------------------------------------------
+  // Comparison
+  // ---------------------------------------------------------------------------
+
   template <std::size_t N2>
   friend constexpr bool operator== (basic_fixed_string const &lhs, basic_fixed_string<charT, N2> const &rhs)
   {
@@ -330,14 +353,30 @@ public:
     return lhs.view() <=> std::basic_string_view<charT>(rhs, rhs + N2 - 1);
   }
 
-  // inserters and extractors
+  // ---------------------------------------------------------------------------
+  // Extractors
+  // ---------------------------------------------------------------------------
+
   friend std::basic_ostream<charT> &operator<< (std::basic_ostream<charT> &os, basic_fixed_string const &str)
   {
     return os << str.view();
   }
 };
 
-// deduction guides
+// -----------------------------------------------------------------------------
+// Non-member functions: swap
+// -----------------------------------------------------------------------------
+
+template <class charT, std::size_t N>
+constexpr void swap(basic_fixed_string<charT, N> &x, basic_fixed_string<charT, N> &y) noexcept
+{
+  x.swap(y);
+}
+
+// -----------------------------------------------------------------------------
+// Deduction guides
+// -----------------------------------------------------------------------------
+
 template <typename CharT, std::convertible_to<CharT>... Rest>
 basic_fixed_string(CharT, Rest...) -> basic_fixed_string<CharT, 1 + sizeof...(Rest)>;
 
@@ -349,14 +388,10 @@ template <typename CharT, std::size_t N>
 basic_fixed_string(std::from_range_t, std::array<CharT, N>) -> basic_fixed_string<CharT, N>;
 #endif // __cpp_lib_containers_ranges
 
-// specialized algorithms
-template <class charT, std::size_t N>
-constexpr void swap(basic_fixed_string<charT, N> &x, basic_fixed_string<charT, N> &y) noexcept
-{
-  x.swap(y);
-}
+// -----------------------------------------------------------------------------
+// Typedef-alias-names
+// -----------------------------------------------------------------------------
 
-// basic_fixed_string typedef-names
 template <std::size_t N>
 using fixed_string = basic_fixed_string<char, N>;
 template <std::size_t N>
@@ -367,6 +402,10 @@ template <std::size_t N>
 using fixed_u32string = basic_fixed_string<char32_t, N>;
 template <std::size_t N>
 using fixed_wstring = basic_fixed_string<wchar_t, N>;
+
+// -----------------------------------------------------------------------------
+// Literals
+// -----------------------------------------------------------------------------
 
 // The UDL proposal was rejected [P3094R5]/6.8
 inline namespace literals
@@ -416,7 +455,6 @@ constexpr auto operator""_fu32s () noexcept
 {
   return fu32s;
 }
-
 } // namespace fixed_string_literals
 
 #if defined(__clang__)
@@ -426,14 +464,15 @@ constexpr auto operator""_fu32s () noexcept
 #elif defined(_MSC_VER)
 #  pragma warning(pop)
 #endif
-
 } // namespace literals
-
 } // namespace stdex
+
+// -----------------------------------------------------------------------------
+// std::hash/std::formatter specialization
+// -----------------------------------------------------------------------------
 
 namespace std
 {
-// hash support
 template <std::size_t N>
 struct hash<stdex::fixed_string<N>> : hash<string_view>
 {
@@ -459,7 +498,6 @@ struct hash<stdex::fixed_wstring<N>> : hash<wstring_view>
 {
 };
 
-// formatting support (debug-enabled string type specialization)
 template <class charT, std::size_t N>
 struct formatter<stdex::basic_fixed_string<charT, N>, charT> : formatter<basic_string_view<charT>, charT>
 {

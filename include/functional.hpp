@@ -44,21 +44,39 @@
 
 namespace stdex
 {
-/// Polymorphic wrapper that stores and invokes move-only callables (P0288).
+/** @brief Type-erased owner wrapper for a move-only callable (P0288). */
 template <class... S>
 class move_only_function;
 
-/// Polymorphic wrapper that stores, copies and invokes copyable callables (P2548).
+/** @brief Type-erased owner wrapper for a copyable callable (P2548). */
 template <class... S>
 class copyable_function;
 
-/// Non-owning callable reference (P0792, P3948, P3961).
+/** @brief Non-owning callable reference (P0792, P3948, P3961). */
 template <class... S>
 class function_ref;
 
+/**
+ * @brief Traits of a function or member-function type.
+ *
+ * Exposes the result type, parameter tuple, cv/ref qualifiers, `noexcept`,
+ * arity, and whether the type is variadic or a member-function pointer.
+ */
 template <class Sig>
 struct function_traits;
 
+/**
+ * @brief Emits the `function_traits` specializations for one qualifier set.
+ *
+ * @param CV cv-qualifier applied to the type.
+ * @param CONSTNESS Value of `function_traits::is_const`.
+ * @param VOLATILITY Value of `function_traits::is_volatile`.
+ * @param REF Ref-qualifier (`&`, `&&`, or empty).
+ * @param IS_LV Value of `function_traits::is_lvalue_this`.
+ * @param IS_RV Value of `function_traits::is_rvalue_this`.
+ * @param NOEX `noexcept` specifier or empty.
+ * @param IS_NOEX Value of `function_traits::is_noexcept`.
+ */
 #define STDEX_FUNCTION_TRAITS(CV, CONSTNESS, VOLATILITY, REF, IS_LV, IS_RV, NOEX, IS_NOEX)  \
   template <class R, class... Args>                                                         \
   struct function_traits<R(Args...) CV REF NOEX>                                            \
@@ -123,6 +141,13 @@ struct function_traits;
     static constexpr std::size_t arity       = sizeof...(Args);                             \
   };
 
+/**
+ * @brief Emits the `function_traits` variants for one cv-qualification.
+ *
+ * @param CV cv-qualifier applied to the type.
+ * @param CONSTNESS Value of `function_traits::is_const`.
+ * @param VOLATILITY Value of `function_traits::is_volatile`.
+ */
 #define STDEX_FUNCTION_TRAITS_CV(CV, CONSTNESS, VOLATILITY)                        \
   STDEX_FUNCTION_TRAITS(CV, CONSTNESS, VOLATILITY, , false, false, , false)        \
   STDEX_FUNCTION_TRAITS(CV, CONSTNESS, VOLATILITY, , false, false, noexcept, true) \
@@ -136,9 +161,12 @@ STDEX_FUNCTION_TRAITS_CV(const, true, false)
 STDEX_FUNCTION_TRAITS_CV(volatile, false, true)
 STDEX_FUNCTION_TRAITS_CV(const volatile, true, true)
 
-/// Free function pointers and references have no cv/ref-qualified object; only
-/// noexcept distinguishes their traits.
-/// They intentionally reuse the unqualified function-type traits as their base.
+/**
+ * @brief Traits of pointers and references to free functions.
+ *
+ * They carry no cv/ref-qualified object, so only `noexcept` distinguishes
+ * them; the base is the unqualified function type.
+ */
 template <class R, class... Args>
 struct function_traits<R (*)(Args...)> : function_traits<R(Args...)>
 {
@@ -210,6 +238,11 @@ using qualified_ref_t = std::conditional_t<
     std::add_rvalue_reference_t<std::conditional_t<Constness, T const, T>>,
     std::add_lvalue_reference_t<std::conditional_t<Constness, T const, T>>>;
 
+/// @brief Type-erasure core for the owning function wrappers.
+///
+/// Stores small callables inline (up to three pointers, when nothrow
+/// move-constructible) and larger ones on the heap; a vtable of thunks
+/// dispatches invocation, destruction, move, and (when `Copyable`) copy.
 template <bool Copyable, bool Constness, bool IsRvalue, bool IsNoexcept, class R, class... ArgTypes>
 class function_base
 {
@@ -230,7 +263,7 @@ class function_base
   using move_function_pointer    = void (*)(function_base &, function_base &) noexcept;
   using copy_function_pointer    = void (*)(function_base &, function_base const &);
 
-  struct function_vtable 
+  struct function_vtable
   {
     invoke_function_pointer invoke;
     destroy_function_pointer destroy;
@@ -339,12 +372,16 @@ public:
     vtable_ = &vtable_instance_<T>;
   }
 
+  /// @brief Initializes the wrapper from `f`.
+  ///
+  /// A null function/member pointer or an empty polymorphic wrapper yields the
+  /// empty state.
   template <class F>
   requires std::is_constructible_v<std::decay_t<F>, F>
   void init_from(F &&f)
   {
     using fdecay_t = std::decay_t<F>;
-    using fraw_t   = std::remove_cvref_t<F>; 
+    using fraw_t   = std::remove_cvref_t<F>;
     if constexpr ((std::is_pointer_v<fdecay_t> || std::is_member_pointer_v<fdecay_t>) &&
                   (std::is_pointer_v<fraw_t> || std::is_member_pointer_v<fraw_t>)) {
       if (static_cast<fdecay_t>(f) == nullptr) return;
@@ -362,6 +399,9 @@ public:
   }
 
 private:
+  /// @brief Raw storage pointer for placement construction.
+  ///
+  /// Reads go through `storage_ptr_`, which applies `std::launder`.
   template <class T>
   T *storage_raw_ptr_() noexcept
   {
@@ -455,6 +495,17 @@ private:
 };
 } // namespace functional_detail
 
+/**
+ * @brief Defines the `move_only_function` specialization for a qualifier set.
+ *
+ * @param CV cv-qualifier of the call operator.
+ * @param CONSTNESS Whether the call operator is `const`.
+ * @param REF Ref-qualifier of the call operator (`&`, `&&`, or empty).
+ * @param IS_RV Whether the call operator is rvalue-qualified.
+ * @param NOEX `noexcept` specifier or empty.
+ * @param IS_NOEX Whether the call operator is `noexcept`.
+ * @param INV_REFQUAL Ref-qualifier used to invoke the stored callable.
+ */
 #define STDEX_MOVE_ONLY_FUNCTION_SPECIALIZATION(CV, CONSTNESS, REF, IS_RV, NOEX, IS_NOEX, INV_REFQUAL)  \
                                                                                                         \
 template <class R, class... ArgTypes>                                                                   \
@@ -545,7 +596,17 @@ STDEX_MOVE_ONLY_FUNCTION_SPECIALIZATION(const, true, &, false, noexcept, true, &
 STDEX_MOVE_ONLY_FUNCTION_SPECIALIZATION(const, true, &&, true, , false, &&)
 STDEX_MOVE_ONLY_FUNCTION_SPECIALIZATION(const, true, &&, true, noexcept, true, &&)
 
-
+/**
+ * @brief Defines the `copyable_function` specialization for a qualifier set.
+ *
+ * @param CV cv-qualifier of the call operator.
+ * @param CONSTNESS Whether the call operator is `const`.
+ * @param REF Ref-qualifier of the call operator (`&`, `&&`, or empty).
+ * @param IS_RV Whether the call operator is rvalue-qualified.
+ * @param NOEX `noexcept` specifier or empty.
+ * @param IS_NOEX Whether the call operator is `noexcept`.
+ * @param INV_REFQUAL Ref-qualifier used to invoke the stored callable.
+ */
 #define STDEX_COPYABLE_FUNCTION_SPECIALIZATION(CV, CONSTNESS, REF, IS_RV, NOEX, IS_NOEX, INV_REFQUAL)   \
                                                                                                         \
 template <class R, class... ArgTypes>                                                                   \
@@ -673,6 +734,7 @@ struct is_function_ref<function_ref<S...>> : std::true_type
 template <class T>
 inline constexpr bool is_function_ref_v = is_function_ref<std::remove_cvref_t<T>>::value;
 
+/// @brief Traits of the signature stored by a `function_ref`.
 template <class T>
 struct function_ref_traits
 {
@@ -710,11 +772,13 @@ struct function_ref_member_function_signature
 {
 };
 
-/// function_traits already exposes result/params/is_noexcept, so one specialization
-/// replaces the per-cv/ref/noexcept copies.
-/// 
-/// The exclusions preserve the old accepted set: function_traits also covers &&-qualified
-/// and variadic member pointers, which the CW+object deduction path does not support.
+/// @brief Deduces the plain signature of a member-function pointer.
+///
+/// `function_traits` already exposes the result, params, and `noexcept`, so a
+/// single specialization replaces the per-cv/ref/`noexcept` copies.
+///
+/// `&&`-qualified and variadic member pointers are excluded: the
+/// `constant_wrapper` + object deduction path does not support them.
 template <class F>
 requires (std::is_member_function_pointer_v<F> &&
           !function_traits<F>::is_varargs &&
@@ -742,6 +806,7 @@ struct function_ref_function_pointer_signature<R (*)(G, Args...) noexcept>
   using type = R(Args...) noexcept;
 };
 
+/// @brief Deduces the `function_ref` signature from a callable and target.
 template <class F, class T>
 struct function_ref_deduced_signature
 {
@@ -785,14 +850,21 @@ struct is_convertible_from_specialization_impl
       (traits::is_const || !TargetConst);
 };
 
-/// Shared across every function_ref_base specialization so that cross-constness
-/// conversion (set_from) can copy storage_ and invoker_ between them.
+/// @brief Storage word for a `function_ref`.
+///
+/// Holds either an object pointer or a function pointer. Shared across every
+/// `function_ref_base` specialization so that cross-constness conversion
+/// (`set_from`) can copy `storage_` and `invoker_` between them.
 union function_ref_storage
 {
   void *object_;
   void (*function_)();
 };
 
+/// @brief Type-erasure core for the `function_ref` specializations.
+///
+/// A single storage word and an invoker thunk capture a function pointer or an
+/// object; cross-constness conversion copies both via `set_from`.
 template <bool Constness, bool IsNoexcept, class R, class... ArgTypes>
 class function_ref_base
 {
@@ -925,9 +997,17 @@ private:
 };
 } // namespace functional_detail
 
-/// CWG 1584 (drafting): for a const target, cv T* cannot name a function type.
-/// MSVC ignores the cv and would capture a function pointer by value here,
-/// bypassing the U&& overload; non-const function types remain valid.
+// CWG 1584 (drafting): for a const target, cv T* cannot name a function type.
+// MSVC ignores the cv and would capture a function pointer by value here,
+// bypassing the U&& overload; non-const function types remain valid.
+/**
+ * @brief Defines the `function_ref` specialization for a qualifier set.
+ *
+ * @param CV cv-qualifier of the stored signature.
+ * @param CONSTNESS Whether the target is treated as `const`.
+ * @param NOEX `noexcept` specifier or empty.
+ * @param IS_NOEX Whether invocation is `noexcept`.
+ */
 #define STDEX_FUNCTION_REF_SPECIALIZATION(CV, CONSTNESS, NOEX, IS_NOEX)                                                     \
                                                                                                                             \
 template <class R, class... ArgTypes>                                                                                       \
@@ -1053,6 +1133,9 @@ STDEX_FUNCTION_REF_SPECIALIZATION(, false, noexcept, true)
 STDEX_FUNCTION_REF_SPECIALIZATION(const, true, , false)
 STDEX_FUNCTION_REF_SPECIALIZATION(const, true, noexcept, true)
 
+// -----------------------------------------------------------------------------
+// Deduction guides
+// -----------------------------------------------------------------------------
 
 template <class F>
 requires std::is_function_v<F>

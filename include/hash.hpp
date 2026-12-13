@@ -45,44 +45,99 @@
 
 namespace stdex
 {
-// The hash functor deliberately does not perform avalanche multiplication.
-// If the caller wants to improve avalanche resistance, they can selectively
-// multiply the hash value returned by the functor call by one of the following four numbers.
-inline constexpr std::uint64_t kPhiMixMultConstant   = 0x9E'37'79'B9'7F'4A'7C'15ULL; // [2^64 / 1.618033988749894...(std::numbers::phi) ]
-inline constexpr std::uint64_t kPiMixMultConstant    = 0x51'7C'C1'B7'27'22'0A'95ULL; // [2^64 / 3.141592653589793...(std::numbers::pi) ]
-inline constexpr std::uint32_t kPhiMixMultConstant32 = 0x9E'37'79'B9U;               // [2^32 / 1.618033988749894...(std::numbers::phi) ]
-inline constexpr std::uint32_t kPiMixMultConstant32  = 0x51'7C'C1'B7U;               // [2^32 / 3.141592653589793...(std::numbers::pi) ]
+// -----------------------------------------------------------------------------
+// Mixing constants
+// -----------------------------------------------------------------------------
+
+/**
+ * @brief 64-bit golden-ratio mixing multiplier (2^64 / phi).
+ *
+ * @details
+ * Use as a post-multiplier on the hash result to improve avalanche
+ * resistance. The hash functor itself does not apply this; the caller
+ * chooses whether to apply it.
+ */
+inline constexpr std::uint64_t kPhiMixMultConstant   = 0x9E'37'79'B9'7F'4A'7C'15ULL;
+
+/**
+ * @brief 64-bit pi-derived mixing multiplier (2^64 / pi).
+ *
+ * @details
+ * Use as a post-multiplier on the hash result to improve avalanche resistance.
+ */
+inline constexpr std::uint64_t kPiMixMultConstant    = 0x51'7C'C1'B7'27'22'0A'95ULL;
+
+/**
+ * @brief 32-bit golden-ratio mixing multiplier (2^32 / phi).
+ */
+inline constexpr std::uint32_t kPhiMixMultConstant32 = 0x9E'37'79'B9U;
+
+/**
+ * @brief 32-bit pi-derived mixing multiplier (2^32 / pi).
+ */
+inline constexpr std::uint32_t kPiMixMultConstant32  = 0x51'7C'C1'B7U;
 
 static_assert(CHAR_BIT == 8, "hash requires 8-bit bytes");
 static_assert(sizeof(std::uint32_t) == 4, "hash requires 32-bit std::uint32_t");
 static_assert(sizeof(std::uint64_t) == 8, "hash requires 64-bit std::uint64_t");
 
-// clang-format off
-struct hash_standard_t{};
-struct hash_micro_t{};
-struct hash_nano_t{};
+// -----------------------------------------------------------------------------
+// Hash mode tag types
+// -----------------------------------------------------------------------------
+
+/**
+ * @brief Tag type selecting the standard hash mode (112-byte stripe, 7 lanes).
+ *
+ * @details The highest-quality mode; mixes every lane into the final seed.
+ */
+struct hash_standard_t {};
+
+/**
+ * @brief Tag type selecting the micro hash mode (80-byte stripe, 5 lanes).
+ *
+ * @details Faster than standard, mixes 5 lanes into the final seed.
+ */
+struct hash_micro_t {};
+
+/**
+ * @brief Tag type selecting the nano hash mode (48-byte stripe, 3 lanes).
+ *
+ * @details Fastest mode; mixes only 2 lanes into the final seed.
+ */
+struct hash_nano_t {};
 
 inline constexpr hash_standard_t hash_standard {};
 inline constexpr hash_micro_t hash_micro {};
 inline constexpr hash_nano_t hash_nano {};
-// clang-format on
 
+/**
+ * @brief Tag types accepted as hash quality/speed modes.
+ *
+ * @tparam T Candidate mode tag type.
+ */
 template <class T>
 concept hash_mode =
     std::same_as<std::remove_cvref_t<T>, hash_standard_t> ||
     std::same_as<std::remove_cvref_t<T>, hash_micro_t> ||
     std::same_as<std::remove_cvref_t<T>, hash_nano_t>;
 
+// -----------------------------------------------------------------------------
+// Hash detail
+// -----------------------------------------------------------------------------
+
 namespace hash_detail
 {
+/// @brief Compile-time parameters for each hash mode.
+/// 
+/// @tparam Mode One of `hash_standard_t`, `hash_micro_t`, `hash_nano_t`.
 template <hash_mode Mode>
 struct mode_traits;
 
 template <>
 struct mode_traits<hash_standard_t>
 {
-  static constexpr std::size_t stripe     = 112;
-  static constexpr std::size_t lane_count = 7;
+  static constexpr std::size_t stripe     = 112; ///< Stripe size in bytes for the nano mode.
+  static constexpr std::size_t lane_count = 7;   ///< Number of lanes mixed per stripe for the nano mode.
   static constexpr bool is_standard       = true;
   static constexpr bool is_micro          = false;
   static constexpr bool is_nano           = false;
@@ -101,13 +156,14 @@ struct mode_traits<hash_micro_t>
 template <>
 struct mode_traits<hash_nano_t>
 {
-  static constexpr std::size_t stripe     = 48;
-  static constexpr std::size_t lane_count = 3;
+  static constexpr std::size_t stripe = 48;    
+  static constexpr std::size_t lane_count = 3; 
   static constexpr bool is_standard       = false;
   static constexpr bool is_micro          = false;
   static constexpr bool is_nano           = true;
 };
 
+/// @brief Default secret array used by hash_bytes when no secret is supplied.
 inline constexpr auto kDefaultSecret = std::to_array<std::uint64_t>({
     0x2D'35'8D'CC'AA'6C'78'A5ULL,
     0x8B'B8'4B'93'96'2E'AC'C9ULL,
@@ -121,14 +177,28 @@ inline constexpr auto kDefaultSecret = std::to_array<std::uint64_t>({
 
 static_assert(kDefaultSecret.size() == 8);
 
-/// A scalar is hashable only when it is cv-unqualified: std::hash is disabled for
-/// cv-qualified types, and hashing a reference is meaningless, so reject both
-/// rather than silently stripping the qualifier.
+/// @brief Scalar types that can be hashed directly.
+/// 
+/// @details
+/// Integral, enum, and floating-point types qualify, but cv-qualified
+/// types and references are rejected: `std::hash` is disabled for
+/// cv-qualified types, and hashing a reference is meaningless.
+/// 
+/// @tparam T Candidate scalar type.
 template <typename T>
 concept scalar_hashable = (std::integral<T> || std::is_enum_v<T> || std::floating_point<T>) &&
                           !std::is_const_v<T> && !std::is_volatile_v<T> && !std::is_reference_v<T>;
 
-/// -0.0 == +0.0 but bit_cast differs; NaN != NaN so no normalization needed.
+/// @brief Converts a scalar to its unsigned bit pattern for hashing.
+/// 
+/// @details
+/// Floating-point zero normalizes -0.0 to +0.0 so both hash the same
+/// (bit_cast differs but the numeric value is equal). NaN needs no
+/// normalization since `NaN != NaN` anyway.
+/// 
+/// @tparam T Scalar type; must model `scalar_hashable`.
+/// @param value Scalar value to convert.
+/// @return The unsigned equivalent bit pattern of `value`.
 template <typename T>
 [[nodiscard]] constexpr unsigned_equivalent_t<T> to_hashable_unsigned(T const value) noexcept
 {
@@ -140,9 +210,15 @@ template <typename T>
   return to_unsigned(value);
 }
 
-/// /RTCc (SmallerTypeCheck) traps a narrowing cast when the value does not fit
-/// the destination type; mask before narrowing in that configuration. This is
-/// the same workaround Boost.Unordered uses in its mulx32.
+/// @brief Folds a 64-bit value into 32 bits.
+/// 
+/// @details
+/// Under `/RTCc` (SmallerTypeCheck), MSVC traps a narrowing cast when
+/// the value does not fit the destination type; the mask avoids that trap.
+/// This is the same workaround Boost.Unordered uses in its mulx32.
+/// 
+/// @param value 64-bit value to fold.
+/// @return The low 32 bits XORed with the high 32 bits.
 [[nodiscard]] constexpr std::uint32_t fold_to_u32(std::uint64_t const value) noexcept
 {
 #if defined(__MSVC_RUNTIME_CHECKS)
@@ -152,6 +228,14 @@ template <typename T>
 #endif
 }
 
+/// @brief Converts a 64-bit value to std::size_t.
+/// 
+/// @details
+/// On 64-bit platforms the value is used directly; on 32-bit platforms
+/// it is folded through `fold_to_u32`.
+/// 
+/// @param value 64-bit value to convert.
+/// @return The value as `std::size_t`.
 [[nodiscard]] constexpr std::size_t to_size_t(std::uint64_t const value) noexcept
 {
   if constexpr (sizeof(std::size_t) == 8) {
@@ -161,16 +245,27 @@ template <typename T>
   }
 }
 
-/// One 32x32 -> 64 multiplication folded back to 32 bits.
+/// @brief One 32x32 -> 64 multiplication folded back to 32 bits.
+/// 
+/// @param lhs Left operand.
+/// @param rhs Right operand.
+/// @return The low 32 bits XORed with the high 32 bits of `lhs * rhs`.
 [[nodiscard]] constexpr std::uint32_t mulx32(std::uint32_t const lhs, std::uint32_t const rhs) noexcept
 {
   return fold_to_u32(static_cast<std::uint64_t>(lhs) * rhs);
 }
 
-/// One 64x64->128 multiply for a 128-bit key. XOR-ing both operands back in keeps
-/// structured keys (notably high == 0) from collapsing to zero when either
-/// multiplication operand is zero; rotating high makes the two words
-/// order-sensitive.
+/// @brief One 64x64 -> 128 multiply mixed for a 128-bit key.
+/// 
+/// @details
+/// XOR-ing both operands back in keeps structured keys (notably
+/// `high == 0`) from collapsing to zero when either multiplication operand is
+/// zero; rotating `high` makes the two words order-sensitive.
+/// 
+/// @param low Low 64 bits of the key.
+/// @param high High 64 bits of the key.
+/// @param seed Seed mixed into the low word.
+/// @return The mixed 64-bit hash contribution.
 [[nodiscard]] constexpr std::uint64_t mix_128_words(std::uint64_t const low, std::uint64_t const high, std::uint64_t const seed) noexcept
 {
   std::uint64_t const low_seeded = low ^ seed;
@@ -178,21 +273,43 @@ template <typename T>
   return umul128_xor_fold(low_seeded, high_mixed) ^ low_seeded ^ std::rotl(high_mixed, 32);
 }
 
+/// @brief Ranges of byte-sized scalars with contiguous, sized storage.
+/// 
+/// @tparam R Range type; must be contiguous, sized, and have byte-sized scalar
+///         value type.
 template <typename Range>
 concept contiguous_byte_range = std::ranges::contiguous_range<Range> &&
                                 std::ranges::sized_range<Range> &&
                                 byte_sized_scalar<std::ranges::range_value_t<Range>>;
 
+/// @brief Ranges of trivially copyable objects with contiguous, sized storage.
+/// 
+/// @details
+/// Excludes byte-sized scalars (those use `contiguous_byte_range`).
+/// Requires unique object representations so hashing raw bytes preserves
+/// `a == b => hash(a) == hash(b)`.
+/// 
+/// @tparam R Range type; must be contiguous, sized, and have trivially
+///         copyable, non-byte value type.
 template <typename Range>
 concept contiguous_object_range = std::ranges::contiguous_range<Range> &&
                                   std::ranges::sized_range<Range> &&
                                   std::is_trivially_copyable_v<std::ranges::range_value_t<Range>> &&
                                   (!byte_sized_scalar<std::ranges::range_value_t<Range>>);
 
-/// Inputs up to 16 bytes. Mode-independent, and split out because the long-input
-/// body below is too large for MSVC to inline: forcing the whole body inline
-/// costs more (register pressure and code size) than the call it removes, while
-/// this small path inlines cleanly and carries the common short-key case.
+/// @brief Hashes up to 16 bytes (the short-key path).
+/// 
+/// @details
+/// Mode-independent; split out because the long-input body is too
+/// large for MSVC to inline. Forcing the whole body inline costs more
+/// (register pressure and code size) than the call it removes, while this
+/// small path inlines cleanly and carries the common short-key case.
+/// 
+/// @tparam Byte Byte-sized scalar type.
+/// @param input Span of bytes to hash (up to 16 bytes).
+/// @param seed Hash seed.
+/// @param secret Default secret array.
+/// @return 64-bit hash of the input.
 template <byte_sized_scalar Byte>
 [[nodiscard]]
 #if !defined(DEBUG) && !defined(_DEBUG)
@@ -225,9 +342,20 @@ constexpr std::uint64_t hash_short(std::span<Byte const> const input, std::uint6
   return umul128_xor_fold(product.lo() ^ secret[7], product.hi() ^ secret[1] ^ length);
 }
 
-/// Long path (17 bytes or more). Kept as a separate function so the small
-/// dispatcher below can inline without dragging this body along.
-/// \pre input.size() > 16
+/// @brief Hashes more than 16 bytes (the long-key path).
+/// 
+/// @details
+/// Kept as a separate function so the small dispatcher below can
+/// inline without dragging this body along.
+/// 
+/// @tparam Byte Byte-sized scalar type.
+/// @tparam Mode Hash mode tag type.
+/// @param mode Hash mode tag (unused, selects lane behavior via `mode_traits`).
+/// @param input Span of bytes to hash; must be more than 16 bytes.
+/// @param seed Hash seed.
+/// @param secret Secret array.
+/// @return 64-bit hash of the input.
+/// @pre input.size() > 16
 template <byte_sized_scalar Byte, hash_mode Mode>
 [[nodiscard]] constexpr std::uint64_t hash_bytes_long(Mode, std::span<Byte const> const input, std::uint64_t seed, std::array<std::uint64_t, 8> const &secret) noexcept
 {
@@ -293,8 +421,19 @@ template <byte_sized_scalar Byte, hash_mode Mode>
   return umul128_xor_fold(product.lo() ^ secret[7], product.hi() ^ secret[1] ^ remaining);
 }
 
-/// Small dispatcher, forced inline: short keys stay call-free, long keys take one
-/// out-of-line call into hash_bytes_long.
+/// @brief Dispatches to the short or long hash path.
+/// 
+/// @details
+/// Short keys (<= 16 bytes) stay call-free; long keys take one
+/// out-of-line call into `hash_bytes_long`.
+/// 
+/// @tparam Byte Byte-sized scalar type.
+/// @tparam Mode Hash mode tag type.
+/// @param mode Hash mode tag.
+/// @param input Span of bytes to hash.
+/// @param seed Hash seed.
+/// @param secret Secret array.
+/// @return 64-bit hash of the input.
 template <byte_sized_scalar Byte, hash_mode Mode>
 [[nodiscard]]
 #if !defined(DEBUG) && !defined(_DEBUG)
@@ -309,24 +448,65 @@ constexpr std::uint64_t hash_bytes_impl(Mode mode, std::span<Byte const> const i
 }
 } // namespace hash_detail
 
+// -----------------------------------------------------------------------------
+// Hash functions
+// -----------------------------------------------------------------------------
+
+/**
+ * @brief Hashes a byte span with the default secret.
+ *
+ * @tparam Byte Byte-sized scalar type.
+ * @tparam Mode Hash mode tag type; defaults to `hash_standard_t`.
+ * @param input Span of bytes to hash.
+ * @param seed Hash seed.
+ * @return 64-bit hash of the input.
+ */
 template <byte_sized_scalar Byte, hash_mode Mode = hash_standard_t>
 [[nodiscard]] constexpr std::uint64_t hash_bytes(std::span<Byte const> const input, std::uint64_t const seed = 0) noexcept
 {
   return hash_detail::hash_bytes_impl(Mode {}, input, seed, hash_detail::kDefaultSecret);
 }
 
+/**
+ * @brief Hashes a byte span with a caller-supplied secret.
+ *
+ * @tparam Byte Byte-sized scalar type.
+ * @tparam Mode Hash mode tag type; defaults to `hash_standard_t`.
+ * @param input Span of bytes to hash.
+ * @param seed Hash seed.
+ * @param secret Secret array.
+ * @return 64-bit hash of the input.
+ */
 template <byte_sized_scalar Byte, hash_mode Mode = hash_standard_t>
 [[nodiscard]] constexpr std::uint64_t hash_bytes(std::span<Byte const> const input, std::uint64_t const seed, std::array<std::uint64_t, 8> const &secret) noexcept
 {
   return hash_detail::hash_bytes_impl(Mode {}, input, seed, secret);
 }
 
+/**
+ * @brief Hashes a raw memory region with the default secret.
+ *
+ * @tparam Mode Hash mode tag type; defaults to `hash_standard_t`.
+ * @param data Pointer to the memory region.
+ * @param size Size of the memory region in bytes.
+ * @param seed Hash seed.
+ * @return 64-bit hash of the memory region.
+ */
 template <hash_mode Mode = hash_standard_t>
 [[nodiscard]] constexpr std::uint64_t hash_bytes(void const *const data, std::size_t const size, std::uint64_t const seed = 0) noexcept
 {
   return hash_bytes<std::byte, Mode>(std::span<std::byte const> { static_cast<std::byte const *>(data), size }, seed);
 }
 
+/**
+ * @brief Hashes a range of byte-sized scalars.
+ *
+ * @tparam Range Range type; must model `contiguous_byte_range`.
+ * @tparam Mode Hash mode tag type; defaults to `hash_standard_t`.
+ * @param range Range of bytes to hash.
+ * @param seed Hash seed.
+ * @return 64-bit hash of the range contents.
+ */
 template <hash_detail::contiguous_byte_range Range, hash_mode Mode = hash_standard_t>
 [[nodiscard]] constexpr std::uint64_t hash_range(Range const &range, std::uint64_t seed = 0) noexcept
 {
@@ -334,6 +514,21 @@ template <hash_detail::contiguous_byte_range Range, hash_mode Mode = hash_standa
   return hash_bytes<byte_type, Mode>(std::span<byte_type const> { std::ranges::data(range), std::ranges::size(range) }, seed);
 }
 
+/**
+ * @brief Hashes a range of trivially copyable objects.
+ *
+ * @details
+ * Requires `value_type` to have unique object representations so hashing
+ * raw bytes preserves `a == b => hash(a) == hash(b)`. Types with padding
+ * or aliased representations fail the `static_assert`; provide a custom
+ * hash over members instead.
+ *
+ * @tparam Range Range type; must model `contiguous_object_range`.
+ * @tparam Mode Hash mode tag type; defaults to `hash_standard_t`.
+ * @param range Range of objects to hash.
+ * @param seed Hash seed.
+ * @return 64-bit hash of the range contents.
+ */
 template <hash_detail::contiguous_object_range Range, hash_mode Mode = hash_standard_t>
 [[nodiscard]] constexpr std::uint64_t hash_range(Range const &range, std::uint64_t seed = 0) noexcept
 {
@@ -345,6 +540,10 @@ template <hash_detail::contiguous_object_range Range, hash_mode Mode = hash_stan
   auto const objects = std::span<value_type const> { std::ranges::data(range), std::ranges::size(range) };
   return hash_bytes<std::byte, Mode>(std::as_bytes(objects), seed);
 }
+
+// -----------------------------------------------------------------------------
+// Hash functors
+// -----------------------------------------------------------------------------
 
 template <class T>
 struct hash;
@@ -471,8 +670,6 @@ struct hash<std::nullptr_t>
   }
 };
 
-// reinterpret_cast from a function pointer is conditionally-supported; exclude function
-// types so hash<void(*)()> fails on the constraint instead of inside reinterpret_cast.
 template <class T>
 requires (!std::is_function_v<T>)
 struct hash<T *>
@@ -482,6 +679,8 @@ struct hash<T *>
 
   [[nodiscard]] std::size_t operator() (T *const ptr, std::uint64_t seed = 0) const noexcept
   {
+    // reinterpret_cast from a function pointer is conditionally-supported; exclude function
+    // types so hash<void(*)()> fails on the constraint instead of inside reinterpret_cast.
     auto const address = reinterpret_cast<std::uintptr_t>(ptr);
     return hash<std::uintptr_t> {}(address, seed);
   }
@@ -510,6 +709,10 @@ struct hash<std::unique_ptr<T, Deleter>>
     return hash<T *> {}(ptr.get(), seed);
   }
 };
+
+// -----------------------------------------------------------------------------
+// Seeded hash functors
+// -----------------------------------------------------------------------------
 
 template <class T>
 struct seeded_hash;
@@ -661,9 +864,13 @@ struct seeded_hash<std::unique_ptr<T, Deleter>>
   friend constexpr bool operator== (seeded_hash const &, seeded_hash const &) noexcept = default;
 };
 
-/// True iff stdex::hash<T> is default constructible and invocable with a T, i.e.
-/// a usable hash exists for the cv-unqualified T. Probing through `hash<T>{}(value)`
-/// keeps the check SFINAE-safe when hash<T> is only declared (unhashable T).
+/**
+ * @brief True iff `stdex::hash<T>` is default constructible and invocable with
+ *        a `T`, i.e. a usable hash exists for the cv-unqualified `T`.
+ *
+ * Probing through `hash<T>{}(value)` keeps the check SFINAE-safe when
+ * `hash<T>` is only declared (unhashable `T`).
+ */
 template <class T>
 concept hash_invocable = requires (T const &value) {
   { ::stdex::hash<T> {}(value) } -> std::convertible_to<std::size_t>;

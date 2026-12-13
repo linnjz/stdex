@@ -24,26 +24,58 @@
 
 namespace stdex
 {
+/**
+ * @brief Types that support pre-increment.
+ *
+ * @tparam P Pointer-like type to test.
+ */
 template <class P>
 concept pointer_incrementable = requires (P &p) { ++p; };
 
+/**
+ * @brief Types that support pre-increment and pre-decrement.
+ *
+ * @tparam P Pointer-like type to test.
+ */
 template <class P>
 concept pointer_decrementable = pointer_incrementable<P> && requires (P &p) { --p; };
 
+/**
+ * @brief Types that are incrementable, movable, and dereferenceable.
+ *
+ * @details
+ * Dereference must be valid on a const lvalue, matching the input iterator
+ * requirement that `*p` is a usable expression without mutating `p`.
+ *
+ * @tparam P Pointer-like type to test.
+ */
 template <class P>
 concept pointer_input =
     pointer_incrementable<P> &&
     std::movable<P> &&
     requires (P const &p) { *p; };
 
+/**
+ * @brief Types whose values are equality comparable.
+ *
+ * @tparam P Pointer-like type to test.
+ */
 template <class P>
 concept pointer_equality_comparable = requires (P const &a, P const &b) {
   { a == b } -> std::convertible_to<bool>;
 };
 
-// Only the operations the adapter actually uses: >, <=, >=, and n + p are
-// synthesized by the iterator's own operators, and P's compound-assignment
-// return type is irrelevant.
+/**
+ * @brief Pointer types usable for the iterator's arithmetic surface.
+ *
+ * @details
+ * Requires decrement plus both `a + n` / `a - n` and compound `+=` / `-=`,
+ * distance via `a - b`, ordering via `a < b`. The derived comparisons `>`,
+ * `<=`, `>=`, and `n + p` are synthesized by the iterator itself, so `P`
+ * need not provide them and its compound-assignment return type is irrelevant.
+ *
+ * @tparam P Pointer-like type to test.
+ */
 template <class P>
 concept pointer_arithmetic =
     pointer_decrementable<P> &&
@@ -57,6 +89,11 @@ concept pointer_arithmetic =
       { a < b } -> std::convertible_to<bool>;
     };
 
+/**
+ * @brief Types that are readable, equality comparable, copyable, and default constructible.
+ *
+ * @tparam P Pointer-like type to test.
+ */
 template <class P>
 concept pointer_forward =
     pointer_input<P> &&
@@ -64,15 +101,34 @@ concept pointer_forward =
     std::copyable<P> &&
     std::default_initializable<P>;
 
+/**
+ * @brief Forward pointer types that also support pre-decrement.
+ *
+ * @tparam P Pointer-like type to test.
+ */
 template <class P>
 concept pointer_bidirectional = pointer_forward<P> && pointer_decrementable<P>;
 
+/**
+ * @brief Bidirectional pointer types that also support pointer arithmetic.
+ *
+ * @tparam P Pointer-like type to test.
+ */
 template <class P>
 concept pointer_random_access = pointer_bidirectional<P> && pointer_arithmetic<P>;
 
-// std::to_address is not SFINAE-friendly for pointers that support neither
-// operator-> nor a pointer_traits::to_address specialization, so probe those
-// first and only then require the to_address result type.
+/**
+ * @brief Pointer types whose pointee address can be obtained.
+ *
+ * @details
+ * Raw pointers qualify directly. Class types qualify through `operator->`
+ * or a `pointer_traits<P>::to_address` specialization whose result is
+ * `element_type *`. `std::to_address` itself is not SFINAE friendly, so
+ * `operator->` and `pointer_traits::to_address` are probed * first and
+ * only then is the `to_address` result type required.
+ *
+ * @tparam P Pointer-like type to test.
+ */
 template <class P>
 concept pointer_addressable =
     std::is_pointer_v<P> ||
@@ -82,8 +138,16 @@ concept pointer_addressable =
           -> std::same_as<typename std::pointer_traits<P>::element_type *>;
     };
 
-// Contiguity is a semantic promise that the underlying pointer's arithmetic
-// is linear; the concept can only verify addressability and reference shape.
+/**
+ * @brief Pointer types whose arithmetic is linearly contiguous.
+ *
+ * @details
+ * Contiguity is a semantic promise that cannot be verified by a concept;
+ * this only checks random access, lvalue-reference dereference,
+ * addressability, and that `std::to_address(p)` yields `element_type *`.
+ *
+ * @tparam P Pointer-like type to test.
+ */
 template <class P>
 concept pointer_contiguous =
     pointer_random_access<P> &&
@@ -94,6 +158,19 @@ concept pointer_contiguous =
           -> std::same_as<typename std::pointer_traits<P>::element_type *>;
     };
 
+/**
+ * @brief Standard iterator facade over a fancy pointer.
+ *
+ * @details
+ * Wraps a `Pointer` and exposes the strongest iterator category it
+ * supports, from contiguous down to input. `ValueType` must be non-const;
+ * constness comes from `Pointer`. The optional `Container` template
+ * parameter is carried for compatibility with container-aware adapters.
+ *
+ * @tparam ValueType Element type; must be non-const and an object type.
+ * @tparam Pointer Fancy pointer type to adapt; must model `pointer_input`.
+ * @tparam Container Optional container type carried for compatibility.
+ */
 template <class ValueType, class Pointer, class Container = void>
 struct fancy_pointer_iterator
 {
@@ -112,6 +189,10 @@ struct fancy_pointer_iterator
                 "Dereferencing Pointer must produce a value convertible to ValueType");
 
 private:
+  // ---------------------------------------------------------------------------
+  // Pointer construction helpers
+  // ---------------------------------------------------------------------------
+
   template <class U>
   static constexpr bool nothrow_make_pointer_() noexcept
   {
@@ -133,6 +214,10 @@ private:
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Iterator category deduction
+  // ---------------------------------------------------------------------------
+
   static constexpr auto deduce_concept() noexcept
   {
     if constexpr (pointer_contiguous<Pointer>)
@@ -147,10 +232,10 @@ private:
       return std::input_iterator_tag {};
   }
 
-  // iterator_category predates contiguous_iterator_tag; reporting random
-  // access there keeps pre-C++20 algorithms from seeing a foreign tag.
   static constexpr auto deduce_category() noexcept
   {
+    // iterator_category predates contiguous_iterator_tag; reporting random
+    // access there keeps pre-C++20 algorithms from seeing a foreign tag.
     if constexpr (pointer_contiguous<Pointer> || pointer_random_access<Pointer>)
       return std::random_access_iterator_tag {};
     else if constexpr (pointer_bidirectional<Pointer>)
@@ -165,8 +250,21 @@ public:
   using iterator_concept  = decltype(deduce_concept());
   using iterator_category = decltype(deduce_category());
 
+  // ---------------------------------------------------------------------------
+  // Special member functions
+  // ---------------------------------------------------------------------------
+
   constexpr fancy_pointer_iterator() = default;
 
+  // ---------------------------------------------------------------------------
+  // Construction
+  // ---------------------------------------------------------------------------
+
+  /**
+   * @brief Constructs an iterator from a stored pointer.
+   *
+   * @param ptr Pointer to wrap.
+   */
   explicit constexpr fancy_pointer_iterator(pointer ptr)
       noexcept(std::is_nothrow_move_constructible_v<pointer>)
       : base_ { std::move(ptr) }
@@ -178,6 +276,16 @@ public:
            (!std::same_as<U *, pointer>) &&
            (std::constructible_from<pointer, U *> ||
             requires (U *p) { std::pointer_traits<pointer>::pointer_to(*p); })
+  /**
+   * @brief Constructs an iterator from a raw pointer of compatible element type.
+   *
+   * @details
+   * When `Pointer` is directly constructible from `U *`, uses that;
+   * otherwise falls back to `pointer_traits<Pointer>::pointer_to`, or a
+   * default-constructed null pointer when `ptr` is null.
+   *
+   * @param ptr Raw pointer to wrap.
+   */
   explicit constexpr fancy_pointer_iterator(U *ptr)
       noexcept(nothrow_make_pointer_<U>())
       : base_ { make_pointer_(ptr) }
@@ -186,6 +294,15 @@ public:
 
   template <class OtherPointer>
   requires (!std::is_same_v<OtherPointer, pointer> && std::convertible_to<OtherPointer const &, pointer>)
+  /**
+   * @brief Converting constructor from another fancy_pointer_iterator.
+   *
+   * @details
+   * Requires `OtherPointer` to be convertible to `Pointer`; different
+   * `Container` template arguments are allowed.
+   *
+   * @param other Source iterator to copy the wrapped pointer from.
+   */
   constexpr fancy_pointer_iterator(
       fancy_pointer_iterator<value_type, OtherPointer, Container> const &other)
       noexcept(std::is_nothrow_constructible_v<pointer, OtherPointer const &>)
@@ -193,7 +310,15 @@ public:
   {
   }
 
+  // ---------------------------------------------------------------------------
+  // Observers
+  // ---------------------------------------------------------------------------
+
   [[nodiscard]] constexpr pointer const &base() const noexcept { return base_; }
+
+  // ---------------------------------------------------------------------------
+  // Element access
+  // ---------------------------------------------------------------------------
 
   [[nodiscard]] constexpr reference operator* () const
       noexcept(noexcept(*std::declval<pointer const &>()))
@@ -201,13 +326,22 @@ public:
     return *base_;
   }
 
-  // Like standard containers, operator-> returns the stored fancy pointer;
-  // use std::to_address(it) when the raw element address is required.
+  /**
+   * @brief Returns the wrapped fancy pointer.
+   *
+   * @details
+   * Like standard containers, `operator->` returns the stored fancy pointer;
+   * use `std::to_address(it)` when the raw element address is required.
+   */
   [[nodiscard]] constexpr pointer operator->() const
       noexcept(std::is_nothrow_copy_constructible_v<pointer>)
   {
     return base_;
   }
+
+  // ---------------------------------------------------------------------------
+  // Modifiers
+  // ---------------------------------------------------------------------------
 
   constexpr fancy_pointer_iterator &operator++ ()
       noexcept(noexcept(++std::declval<pointer &>()))
@@ -290,6 +424,10 @@ public:
     return *(base_ + n);
   }
 
+  // ---------------------------------------------------------------------------
+  // Comparison
+  // ---------------------------------------------------------------------------
+
   template <class OtherPointer>
   requires requires (pointer const &a, OtherPointer const &b) {
     { a - b } -> std::convertible_to<difference_type>;
@@ -311,8 +449,12 @@ public:
   }
 
 private:
-  pointer base_ {};
+  pointer base_ {}; ///< Wrapped fancy pointer.
 };
+
+// ---------------------------------------------------------------------------
+// Non-member functions: operations
+// ---------------------------------------------------------------------------
 
 template <class V, class P, class C>
 [[nodiscard]] constexpr fancy_pointer_iterator<V, P, C> operator+ (

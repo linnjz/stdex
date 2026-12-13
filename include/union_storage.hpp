@@ -24,15 +24,21 @@
 #include <memory>      // std::construct_at, std::destroy_at, std::addressof
 #include <tuple>       // std::tuple, std::tuple_element_t
 #include <type_traits> // std::is_*, std::conditional_t, std::remove_cv_t
-#include <utility>     // std::in_place_index_t, std::forward, std::move, std::swap
+#include <utility>     // std::in_place_index_t, std::forward, std::move
 
-#include "variant_detail/variant_dispatch.hpp" // variant_detail::at_index, forward_like
+#include "variant_detail/variant_dispatch.hpp" // variant_detail::at_index
 
 namespace stdex
 {
-/// Compile-time facts about a set of alternatives, shared by every sum-type
-/// facade to drive its P0848 conditional special members. The C++20-or-later
-/// three-way comparison block lets the facades synthesize operator<=>.
+/**
+ * @brief Compile-time facts about a set of alternatives.
+ *
+ * @details
+ * Shared by every sum-type facade to drive its P0848 conditional special
+ * member functions.
+ *
+ * @tparam Ts Alternative types.
+ */
 template <class... Ts>
 struct storage_traits
 {
@@ -45,8 +51,8 @@ struct storage_traits
   static constexpr bool all_move_constructible           = (std::is_move_constructible_v<Ts> && ...);
   static constexpr bool all_trivially_move_constructible = (std::is_trivially_move_constructible_v<Ts> && ...);
   static constexpr bool all_nothrow_move_constructible   = (std::is_nothrow_move_constructible_v<Ts> && ...);
-  /// Assignment triviality additionally requires (trivial) construction, since
-  /// switching alternatives must be able to build the new value.
+  // Assignment traits additionally require (trivial) construction, since
+  // switching alternatives must be able to build the new value.
   static constexpr bool all_copy_assignable           = ((std::is_copy_constructible_v<Ts> && std::is_copy_assignable_v<Ts>) && ...);
   static constexpr bool all_trivially_copy_assignable = ((std::is_trivially_copy_constructible_v<Ts> && std::is_trivially_copy_assignable_v<Ts>) && ...);
   static constexpr bool all_nothrow_copy_assignable   = ((std::is_nothrow_copy_constructible_v<Ts> && std::is_nothrow_copy_assignable_v<Ts>) && ...);
@@ -57,46 +63,53 @@ struct storage_traits
 
 namespace union_storage_detail
 {
-/// Smallest unsigned tag able to represent 0..N (N == the valueless sentinel).
+/// @brief Smallest unsigned tag able to represent `0..N`.
+///
+/// `N` is the valueless sentinel, so the tag needs `N + 1` values.
 template <std::size_t N>
 using tag_type = std::conditional_t<
     (N < 256),
     std::uint8_t,
     std::conditional_t<(N < 65536), std::uint16_t, std::conditional_t<(N < 4294967296ULL), std::uint32_t, std::uint64_t>>>;
 
-/// Tag selecting construction of the alternative by invoking a callable, so the
-/// contained value is direct-initialized from the result of std::invoke (no
-/// intervening temporary, hence no move/copy requirement on the value type).
-/// This is what optional::transform needs: the standard mandates the stored
-/// value be direct-non-list-initialized from invoke(...) and imposes no
-/// movability requirement on the mapped type (LWG-4509). The optional index
-/// parameter lets a facade (e.g. expected) select which alternative to build;
-/// the storage engine itself always requests the no-index `from_invoke_t<>`.
+/// @brief Tag that selects construction from an invocation result.
+///
+/// The alternative is direct-initialized from `std::invoke(f, args...)`, with
+/// no intervening temporary, so the value type does not need a move or copy
+/// constructor. `optional::transform` requires this (LWG-4509). The index
+/// parameter lets a facade such as `expected` choose the alternative; the
+/// storage engine always requests `from_invoke_t<>`.
+///
+/// @tparam I Alternative index; defaults to `0`.
 template <std::size_t I = 0>
 struct from_invoke_t
 {
   explicit from_invoke_t() = default;
 };
 
-/// Recursive union holding one of Ts..., laid out exactly like std's
-/// variant storage: a `char dummy_` first (so a valueless storage still has a
-/// live trivial member), the head alternative stored as remove_cv_t<T> (so
-/// std::construct_at can build into it), and a tail union for the rest.
+/// @brief Recursive union that holds one of `Ts...`.
 ///
-/// Construction goes through the chained in_place_index constructors; a
-/// constexpr evaluator rejects placement-new into a nested union member, so
-/// switching alternatives must reconstruct the whole union object (see
-/// union_storage::emplace). The non-trivial destructor is deliberately empty:
-/// only union_storage knows which alternative is active, and it dispatches
-/// destruction itself.
+/// Laid out like `std::variant` storage: a `char dummy_` first, so a valueless
+/// storage still has a live trivial member; the head alternative is stored as
+/// `std::remove_cv_t<T>` so `std::construct_at` can build into it; and a tail
+/// union holds the remaining alternatives.
+///
+/// Construction goes through the chained `std::in_place_index_t`
+/// constructors. A constant evaluator rejects placement-new into a nested
+/// union member, so switching alternatives reconstructs the whole union object
+/// (see `union_storage::emplace`). The non-trivial destructor is deliberately
+/// empty: only `union_storage` knows which alternative is active and
+/// dispatches destruction itself.
+///
+/// @tparam Ts Alternative types.
 template <class... Ts>
 union union_holder;
 
 template <class T>
 union union_holder<T>
 {
-  char dummy_;
-  std::remove_cv_t<T> head_;
+  char dummy_;               ///< Live member when no alternative is engaged.
+  std::remove_cv_t<T> head_; ///< Storage of the alternative.
 
   static constexpr bool triv_dtor = std::is_trivially_destructible_v<T>;
   static constexpr bool triv_cc   = std::is_trivially_copy_constructible_v<T>;
@@ -174,9 +187,9 @@ union union_holder<T>
 template <class T, class... Rest>
 union union_holder<T, Rest...>
 {
-  char dummy_;
-  std::remove_cv_t<T> head_;
-  union_holder<Rest...> tail_;
+  char dummy_;                 ///< Live member when no alternative is engaged.
+  std::remove_cv_t<T> head_;   ///< Head alternative.
+  union_holder<Rest...> tail_; ///< Remaining alternatives.
 
   static constexpr bool triv_dtor = std::is_trivially_destructible_v<T> && (std::is_trivially_destructible_v<Rest> && ...);
   static constexpr bool triv_cc   = std::is_trivially_copy_constructible_v<T> && (std::is_trivially_copy_constructible_v<Rest> && ...);
@@ -263,7 +276,9 @@ union union_holder<T, Rest...>
   }
 };
 
-/// Address of the I-th alternative inside the nested union (0-based, absolute).
+/// @brief Returns the address of alternative `I` in `u`.
+///
+/// `I` is absolute and 0-based, counted from the outermost holder.
 template <std::size_t I, class... Ts>
 constexpr auto *head_ptr(union_holder<Ts...> &u) noexcept
 {
@@ -286,39 +301,51 @@ constexpr auto const *head_ptr(union_holder<Ts...> const &u) noexcept
 } // namespace union_storage_detail
 
 /**
- * @brief Tagged inline storage for at most one object drawn from Ts.
+ * @brief Tagged inline storage for at most one object from `Ts...`.
  *
- * This is the common kernel of optional, variant and expected.
- * index() == size() denotes "no alternative alive" (optional's disengaged /
- * variant's valueless state); expected simply never lets that state arise.
+ * @details
+ * This is the common kernel of `optional`, `variant`, and `expected`.
+ * `index() == size()` denotes that no alternative is alive: `optional`'s
+ * disengaged state or `variant`'s valueless state. `expected` never allows that
+ * state to arise.
  *
  * The default engine keeps the discriminator in a separate minimal-width tag.
- * Niche layouts (pointer-niche, empty-tag compression) are opt-in and live in
- * sibling engines selected through storage_for, so this one stays predictable.
+ * Niche layouts (pointer niche, sentinel niche) are strictly opt-in and live in
+ * sibling engines, so this engine stays predictable.
+ *
+ * @tparam Ts Alternative types; at least one is required.
  */
 template <class... Ts>
 class union_storage
 {
   static_assert(sizeof...(Ts) >= 1, "union_storage requires at least one alternative");
 
-  static constexpr std::size_t N = sizeof...(Ts);
+  static constexpr std::size_t N = sizeof...(Ts); ///< Number of alternatives.
   using data_t                   = union_storage_detail::union_holder<Ts...>;
   using tag_t                    = union_storage_detail::tag_type<N>;
 
 public:
-  using traits = storage_traits<Ts...>;
+  using traits = storage_traits<Ts...>; ///< Trait bundle of the alternatives.
 
-  static constexpr std::size_t npos = N;
+  static constexpr std::size_t npos = N; ///< Index of the valueless state.
+
+  // ---------------------------------------------------------------------------
+  // Observers
+  // ---------------------------------------------------------------------------
 
   static constexpr std::size_t size() noexcept { return N; }
-
   constexpr std::size_t index() const noexcept { return static_cast<std::size_t>(which_); }
-
   constexpr bool has_value() const noexcept { return static_cast<std::size_t>(which_) != N; }
-
   constexpr bool valueless() const noexcept { return static_cast<std::size_t>(which_) == N; }
 
-  /// ---- special members: P0848 conditional triviality ----
+  // ---------------------------------------------------------------------------
+  // Special member functions
+  // ---------------------------------------------------------------------------
+
+  // P0848 conditional triviality: each special member has a trivial, a
+  // non-trivial, and a deleted overload, and constraints enable exactly one.
+
+  /** @brief Creates storage with no alternative alive. */
   constexpr union_storage() noexcept = default;
 
   constexpr ~union_storage()
@@ -397,9 +424,10 @@ public:
   requires (!traits::all_move_assignable)
   = delete;
 
-  /// ---- element access ----
-  /// Four ref-qualified overloads,
-  /// so the engine keeps C++20 compatibility without a deducing-this parameter.
+  // ---------------------------------------------------------------------------
+  // Element access
+  // ---------------------------------------------------------------------------
+
   template <std::size_t I>
   using alternative_type = std::remove_cv_t<std::tuple_element_t<I, std::tuple<Ts...>>>;
 
@@ -435,23 +463,32 @@ public:
     return static_cast<alternative_type<I> const &&>(*union_storage_detail::head_ptr<I>(data_));
   }
 
+  // ---------------------------------------------------------------------------
+  // Modifiers
+  // ---------------------------------------------------------------------------
+
   template <std::size_t I, class... Args>
   requires (I < N)
   constexpr decltype(auto) emplace(Args &&...args)
       noexcept(std::is_nothrow_constructible_v<std::remove_cv_t<std::tuple_element_t<I, std::tuple<Ts...>>>, Args...>)
   {
     if (has_value()) destroy_active();
-    /// Reconstruct the union as a whole object (chained constructor); building a
-    /// nested union member in place is not a constant expression.
+    // Reconstruct the union as a whole object (chained constructor); building
+    // a nested union member in place is not a constant expression.
     std::construct_at(std::addressof(data_), std::in_place_index<I>, std::forward<Args>(args)...);
     which_ = static_cast<tag_t>(I);
     return this->template get<I>();
   }
 
-  /// Like emplace<I>, but the alternative is built from `std::invoke(f, args...)`
-  /// inside the union member initializer, so a returned prvalue initializes the
-  /// member directly (guaranteed copy elision) instead of being materialized and
-  /// then moved/copied into place.
+  /**
+   * @brief Emplaces alternative `I` from `std::invoke(f, args...)`.
+   *
+   * @details
+   * The invoke result initializes the union member directly (guaranteed copy
+   * elision), so it is not materialized and then moved or copied into place.
+   *
+   * @return A reference to the new alternative.
+   */
   template <std::size_t I, class F, class... Args>
   requires (I < N && std::invocable<F, Args...>)
   constexpr decltype(auto) emplace_with_invoke(F &&f, Args &&...args) noexcept(std::is_nothrow_invocable_v<F, Args...>)
@@ -489,7 +526,6 @@ public:
     }
   }
 
-  /// ---- whole-object copy / move / swap (reused by the facades) ----
   constexpr void copy_construct_from(union_storage const &other) noexcept(traits::all_nothrow_copy_constructible)
   {
     if (!other.has_value()) {
@@ -562,40 +598,54 @@ public:
   }
 
 private:
-  data_t data_ {};
-  tag_t which_ { static_cast<tag_t>(N) };
+  data_t data_ {}; ///< Union storage for the alternatives.
+  tag_t which_ { static_cast<tag_t>(N) }; ///< Index of the active alternative, or `N` when none is alive.
 };
 
 /**
- * @brief Pointer-based niche storage for a single reference alternative.
+ * @brief Pointer-based niche storage for reference alternatives.
  *
- * The value is a pointer whose null state encodes "disengaged".
- * This is the representation the standard mandates for optional<T&> (P2988: sizeof == sizeof(T*)),
- * and it must not be expressed as a union of objects because a reference is not an object with its own lifetime.
+ * @details
+ * Only the single-reference specialization is defined. The value is a pointer
+ * whose null state encodes "disengaged"; this is the representation the
+ * standard requires for `optional<T&>` (P2988: `sizeof == sizeof(T*)`). It is
+ * not a union of objects because a reference has no lifetime of its own.
+ *
+ * Multi-reference packing is planned (P4).
+ *
+ * @tparam Refs Reference alternatives.
  */
 template <class... Refs>
-class pointer_niche_storage; // multi-reference packing is planned (P4)
+class pointer_niche_storage;
 
+/**
+ * @brief Pointer-niche storage for a single reference alternative.
+ *
+ * @details
+ * `ptr_` is null exactly when the storage is disengaged.
+ *
+ * @tparam Ref Reference alternative.
+ */
 template <class Ref>
 class pointer_niche_storage<Ref>
 {
   static_assert(std::is_reference_v<Ref>, "pointer_niche_storage stores a reference alternative");
 
-  using element_t = std::remove_reference_t<Ref>;
-  element_t *ptr_ = nullptr;
+  using element_t = std::remove_reference_t<Ref>; ///< Referent type.
+  element_t *ptr_ = nullptr;                      ///< Null when disengaged.
 
 public:
-  static constexpr std::size_t npos = 1;
+  static constexpr std::size_t npos = 1; ///< Index of the disengaged state.
 
   static constexpr std::size_t size() noexcept { return 1; }
-
   constexpr pointer_niche_storage() noexcept = default;
-
   constexpr std::size_t index() const noexcept { return ptr_ ? 0 : 1; }
-
   constexpr bool has_value() const noexcept { return ptr_ != nullptr; }
-
   constexpr bool valueless() const noexcept { return ptr_ == nullptr; }
+
+  // ---------------------------------------------------------------------------
+  // Element access
+  // ---------------------------------------------------------------------------
 
   template <std::size_t I>
   requires (I == 0)
@@ -629,6 +679,10 @@ public:
     return std::move(*ptr_);
   }
 
+  // ---------------------------------------------------------------------------
+  // Modifiers
+  // ---------------------------------------------------------------------------
+
   template <std::size_t I, class U>
   requires (I == 0)
   constexpr decltype(auto) emplace(U &&u) noexcept
@@ -649,27 +703,44 @@ public:
   constexpr void destroy_active() noexcept { ptr_ = nullptr; }
 };
 
-/// ---- Opt-in sentinel niche for optional<T> ----
-/// The primary template is a "disabled" marker: it does not (and cannot) name a
-/// sentinel. To opt in, fully specialize it for a trivially copyable T and
-/// supply BOTH `enabled` and a `disengaged` value that T can hold:
-///
-///   enum class Handle : int { Invalid = -1, A = 0, B = 1 };
-///   template <> struct stdex::optional_niche<Handle> {
-///     static constexpr bool   enabled    = true;
-///     static constexpr Handle disengaged = Handle::Invalid;
-///   };
-///
-/// optional<T> then stores T directly (sizeof == sizeof(T), no discriminator);
-/// the trade-off is that `disengaged` can never be held as an engaged value.
+/**
+ * @brief Opt-in sentinel niche for `optional<T>`.
+ *
+ * @details
+ * The primary template is a disabled marker: it does not (and cannot) name a
+ * sentinel. To opt in, fully specialize it for a trivially copyable `T` and
+ * provide both `enabled` and a `disengaged` value that `T` can hold:
+ *
+ * @code
+ * enum class Handle : int { Invalid = -1, A = 0, B = 1 };
+ * template <> struct stdex::optional_niche<Handle> {
+ *   static constexpr bool   enabled    = true;
+ *   static constexpr Handle disengaged = Handle::Invalid;
+ * };
+ * @endcode
+ *
+ * `optional<T>` then stores `T` directly (`sizeof == sizeof(T)`, no
+ * discriminator); the trade-off is that `disengaged` can never be held as an
+ * engaged value.
+ *
+ * @tparam T Value type.
+ */
 template <class T>
 struct optional_niche
 {
-  static constexpr bool enabled = false;
+  static constexpr bool enabled = false; ///< Whether the niche is enabled.
 };
 
-/// The opt-in contract: enabled, a `disengaged` value convertible to T, and T
-/// trivially copyable (so "always constructed" has no observable lifetime cost).
+/**
+ * @brief Contract for an enabled `optional_niche<T>` specialization.
+ *
+ * @details
+ * Requires `enabled`, a `disengaged` value convertible to `T`, and a
+ * trivially copyable `T`, so "always constructed" has no observable lifetime
+ * cost.
+ *
+ * @tparam T Value type.
+ */
 template <class T>
 concept optional_niche_contract = optional_niche<T>::enabled &&
                                   requires { { optional_niche<T>::disengaged } -> std::convertible_to<T>; } &&
@@ -677,9 +748,13 @@ concept optional_niche_contract = optional_niche<T>::enabled &&
 
 namespace union_storage_detail
 {
-/// Sentinel-backed single-value storage: T is always alive; `sentinel` denotes
-/// disengaged. Restricted to trivially copyable T so "always constructed" has no
-/// observable lifetime cost.
+/// @brief Sentinel-backed storage for a single value.
+///
+/// `T` is always alive and `sentinel` denotes disengaged. Restricted to
+/// trivially copyable `T`, so "always constructed" has no observable lifetime
+/// cost.
+///
+/// @tparam T Value type.
 template <class T>
 class sentinel_storage
 {
@@ -687,21 +762,22 @@ class sentinel_storage
                 "sentinel_storage<T>: specialize stdex::optional_niche<T> with `enabled = true`and "
                 "a `static constexpr T disengaged` (convertible to T); T must be trivially copyable");
 
-  static constexpr T sentinel = optional_niche<T>::disengaged;
-  T value_ { sentinel };
+  static constexpr T sentinel = optional_niche<T>::disengaged; ///< Value that denotes disengaged.
+  T value_ { sentinel }; ///< Always-constructed value.
 
 public:
-  static constexpr std::size_t npos = 1;
-
-  static constexpr std::size_t size() noexcept { return 1; }
+  static constexpr std::size_t npos = 1; ///< Index of the disengaged state.
 
   constexpr sentinel_storage() noexcept = default;
 
+  static constexpr std::size_t size() noexcept { return 1; }
   constexpr bool has_value() const noexcept { return !(value_ == sentinel); }
-
   constexpr bool valueless() const noexcept { return value_ == sentinel; }
-
   constexpr std::size_t index() const noexcept { return static_cast<std::size_t>(has_value() ? 0 : 1); }
+
+  // ---------------------------------------------------------------------------
+  // Element access
+  // ---------------------------------------------------------------------------
 
   template <std::size_t I>
   requires (I == 0)
@@ -735,6 +811,10 @@ public:
     return std::move(value_);
   }
 
+  // ---------------------------------------------------------------------------
+  // Modifiers
+  // ---------------------------------------------------------------------------
+
   template <std::size_t I, class... Args>
   requires (I == 0)
   constexpr T &emplace(Args &&...args) noexcept(std::is_nothrow_constructible_v<T, Args...> && std::is_nothrow_assignable_v<T &, T>)
@@ -743,9 +823,11 @@ public:
     return value_;
   }
 
-  /// Sentinel-backed storage keeps T permanently alive, so it always assigns;
-  /// a sentinel-niche T is trivially copyable, hence there is never an extra-
-  /// move concern here (non-movable types never use this engine).
+  /// @brief Assigns the result of `std::invoke(f, args...)`.
+  ///
+  /// The storage keeps `T` permanently alive, so this always assigns. A
+  /// sentinel-niche `T` is trivially copyable, so there is no extra-move
+  /// concern here; non-movable types never use this engine.
   template <std::size_t I, class F, class... Args>
   requires (I == 0 && std::invocable<F, Args...>)
   constexpr T &emplace_with_invoke(F &&f, Args &&...args)
@@ -772,15 +854,22 @@ public:
 };
 } // namespace union_storage_detail
 
-/// Storage selection for optional<T>. A type that opted into the sentinel niche
-/// (optional_niche<T>::enabled) but violates the contract produces a clear
-/// diagnostic instead of a cryptic "no member 'disengaged'" inside sentinel_storage.
+/// @brief Storage selection for `optional<T>`.
+/// 
+/// @details
+/// A type that opted into the sentinel niche (`optional_niche<T>::enabled`) but
+/// violates the contract produces a clear diagnostic instead of a cryptic
+/// "no member 'disengaged'" inside `sentinel_storage`.
+/// 
+/// @tparam T Value type.
+/// @tparam Enabled Whether `optional_niche<T>::enabled` is true.
 template <class T, bool = optional_niche<T>::enabled>
 struct optional_storage_impl
 {
   using type = union_storage<T>;
 };
 
+/// @brief Enables the sentinel engine for a valid niche specialization.
 template <class T>
 struct optional_storage_impl<T, true>
 {
@@ -793,18 +882,32 @@ struct optional_storage_impl<T, true>
 template <class T>
 using optional_storage_t = typename optional_storage_impl<T>::type;
 
-/// Storage-selection policies. Niche layouts are strictly opt-in so the default
-/// engine's size and semantics never change behind a caller's back.
+// Niche layouts are strictly opt-in, so the default engine's size and semantics
+// never change behind a caller's back.
+
+/** @brief Baseline policy: no niche layout. */
 struct default_storage_policy
 {
-  static constexpr bool pointer_niche = false;
+  static constexpr bool pointer_niche = false; ///< Disables the pointer niche.
 };
 
+/** @brief Policy that enables the pointer niche for reference alternatives. */
 struct pointer_niche_policy
 {
-  static constexpr bool pointer_niche = true;
+  static constexpr bool pointer_niche = true; ///< Enables the pointer niche.
 };
 
+/**
+ * @brief Storage engine selected by `Policy` for `Ts...`.
+ *
+ * @details
+ * Selects `pointer_niche_storage<Ts...>` when the policy enables the pointer
+ * niche and `Ts...` is a single reference alternative; otherwise selects
+ * `union_storage<Ts...>`.
+ *
+ * @tparam Policy Storage-selection policy.
+ * @tparam Ts Alternative types.
+ */
 template <class Policy, class... Ts>
 using storage_for = std::conditional_t<
     (Policy::pointer_niche && sizeof...(Ts) == 1 && (std::is_reference_v<Ts> && ...)),

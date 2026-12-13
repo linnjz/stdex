@@ -34,6 +34,7 @@
 
 namespace stdex
 {
+/** @brief Exception thrown when an accessor names an inactive alternative. */
 class bad_variant_access : public std::exception
 {
 public:
@@ -42,9 +43,20 @@ public:
   char const *what() const noexcept override { return "bad variant access"; }
 };
 
+/** @brief Index reported by `variant::index()` when no alternative is alive. */
 inline constexpr std::size_t variant_npos = static_cast<std::size_t>(-1);
 
-/// Unit type for variants that need a default-constructible first alternative.
+// -----------------------------------------------------------------------------
+// Monostate
+// -----------------------------------------------------------------------------
+
+/**
+ * @brief Unit alternative for variants that need a default-constructible first
+ *        type.
+ *
+ * All `monostate` values compare equal and hash alike; the type carries no
+ * state.
+ */
 struct monostate
 {
 };
@@ -103,7 +115,16 @@ struct is_variant<variant<Ts...>> : std::true_type
 };
 } // namespace variant_detail
 
-/// ---- variant_size / variant_alternative ----
+// -----------------------------------------------------------------------------
+// Type traits
+// -----------------------------------------------------------------------------
+
+/**
+ * @brief Number of alternatives in a `variant`; undefined for other types.
+ *
+ * The cv-qualified specializations forward to the unqualified one, so
+ * `variant_size_v<variant<Ts...> const>` equals `sizeof...(Ts)`.
+ */
 template <class T>
 struct variant_size; // undefined primary: only variants have a size
 
@@ -127,9 +148,16 @@ struct variant_size<T const volatile> : variant_size<T>
 {
 };
 
+/** @brief `variant_size<T>::value`. */
 template <class T>
 inline constexpr std::size_t variant_size_v = variant_size<T>::value;
 
+/**
+ * @brief Type of the `I`th alternative of a `variant`.
+ *
+ * The cv-qualified specializations copy the qualifier onto the alternative
+ * type; an out-of-range index is a compile-time error.
+ */
 template <std::size_t I, class T>
 struct variant_alternative; // undefined primary
 
@@ -158,18 +186,24 @@ struct variant_alternative<I, T const volatile>
   using type = std::add_cv_t<typename variant_alternative<I, T>::type>;
 };
 
+/** @brief `variant_alternative<I, T>::type`. */
 template <std::size_t I, class T>
 using variant_alternative_t = typename variant_alternative<I, T>::type;
 
 namespace variant_detail
 {
+/// @brief Type of the `I`th alternative.
 template <std::size_t I, class... Ts>
 using nth_type = std::tuple_element_t<I, std::tuple<Ts...>>;
 
+/// @brief Number of alternatives exactly equal to `T`.
 template <class T, class... Ts>
 inline constexpr std::size_t count_of_v = (std::size_t { 0 } + ... + (std::is_same_v<T, Ts> ? std::size_t { 1 } : std::size_t { 0 }));
 
-/// Index of the unique alternative exactly equal to T, else sizeof...(Ts).
+/// @brief Index of the unique alternative exactly equal to `T`.
+///
+/// Returns `sizeof...(Ts)` when `T` is absent or occurs more than once, so
+/// callers that require uniqueness can compare against the alternative count.
 template <class T, class... Ts>
 constexpr std::size_t index_of_fn() noexcept
 {
@@ -185,9 +219,15 @@ constexpr std::size_t index_of_fn() noexcept
   return count == 1 ? idx : sizeof...(Ts);
 }
 
+/// @brief `index_of_fn<T, Ts...>()`.
 template <class T, class... Ts>
 inline constexpr std::size_t index_of_v = index_of_fn<T, Ts...>();
 
+/// @brief Detects `std::in_place_t`, `std::in_place_type_t`, and
+/// `std::in_place_index_t` arguments.
+///
+/// The converting constructor and assignment must not hijack the in-place
+/// overloads, so they exclude every in-place tag.
 template <class T>
 struct is_in_place_tag : std::false_type
 {
@@ -208,22 +248,26 @@ struct is_in_place_tag<std::in_place_index_t<I>> : std::true_type
 {
 };
 
-/// Copy-list-initialization validity test: `Ti x[] = {arg};` (one element) is
-/// well-formed. Passing a braced list to a `Ti` parameter reproduces the
-/// standard list-initialization rules (narrowing rejected, explicit ctors
+/// @brief Copy-list-initialization validity test: `Ti x[] = {arg};` (one
+/// element) is well-formed.
+///
+/// Passing a braced list to a `Ti` parameter reproduces the standard
+/// list-initialization rules (narrowing rejected, explicit constructors
 /// excluded), which P0608R3 requires to decide candidate FUN overloads.
 template <class Ti>
 void list_init_probe(Ti);
 
+/// @brief Whether `Ti x[] = {u}` is well-formed.
 template <class Ti, class U>
 concept brace_list_initializable = requires (U &&u) { list_init_probe<Ti>({ std::forward<U>(u) }); };
 
-/// Implements [variant.ctor]'s accepted index (P0608R3): one imaginary
-/// FUN(Ti) per alternative, considered only when `Ti x[] = {t}` is well-formed
-/// and, for cv bool Ti, only when the source is itself bool. Overload
-/// resolution over the surviving FUN picks the unique best match; an ambiguous
-/// or absent match makes select_result_t ill-formed (SFINAE), disabling the
-/// converting constructor / assignment.
+/// @brief One imaginary `FUN(Ti)` overload of [variant.ctor].
+///
+/// `operator()` is considered only when `Ti x[] = {t}` is well-formed and,
+/// for cv bool `Ti`, only when the source is itself bool. Overload resolution
+/// over the surviving `FUN` picks the unique best match; an ambiguous or
+/// absent match makes `select_result_t` ill-formed (SFINAE), which disables
+/// the converting constructor and assignment.
 template <class T, std::size_t I, class Ti>
 struct select_overload
 {
@@ -233,6 +277,7 @@ struct select_overload
   constexpr std::integral_constant<std::size_t, I> operator() (Ti) const noexcept;
 };
 
+/// @brief Overload set holding every `select_overload` of the variant.
 template <class T, class Seq, class... Ts>
 struct select_set;
 
@@ -242,20 +287,26 @@ struct select_set<T, std::index_sequence<Is...>, Ts...> : select_overload<T, Is,
   using select_overload<T, Is, Ts>::operator()...;
 };
 
+/// @brief Result of overload resolution over the accepted imaginary FUN set.
 template <class T, class... Ts>
 using select_result_t = decltype(select_set<T, std::index_sequence_for<Ts...>, Ts...> {}(std::declval<T>()));
 
+/// @brief Whether the converting constructor has a unique best alternative.
 template <class T, class... Ts>
 concept has_single_best_match = requires { typename select_result_t<T, Ts...>; };
 
+/// @brief Index selected by the accepted imaginary FUN set.
 template <class T, class... Ts>
 inline constexpr std::size_t select_index_v = select_result_t<T, Ts...>::value;
 
+/// @brief Alternative type selected by the accepted imaginary FUN set.
 template <class T, class... Ts>
 using select_alternative_t = nth_type<select_index_v<T, Ts...>, Ts...>;
 
-/// Per-alternative comparison category; an empty alternative compares as
-/// strong_ordering::equal (it carries no state), avoiding a required <=>.
+/// @brief Per-alternative comparison category.
+///
+/// An empty alternative compares as `std::strong_ordering::equal` because it
+/// carries no state, which avoids requiring `<=>` on it.
 template <class M, bool = std::is_empty_v<std::remove_cvref_t<M>>>
 struct member_cmp_impl
 {
@@ -268,9 +319,11 @@ struct member_cmp_impl<M, false>
   using type = decltype(std::declval<M const &>() <=> std::declval<M const &>());
 };
 
+/// @brief `member_cmp_impl<M>::type`.
 template <class M>
 using member_cmp_t = typename member_cmp_impl<M>::type;
 
+/// @brief Common comparison category over every alternative.
 template <class Tuple>
 struct compare_cat_of;
 
@@ -280,6 +333,7 @@ struct compare_cat_of<std::tuple<Ms...>>
   using type = std::common_comparison_category_t<member_cmp_t<Ms>..., std::strong_ordering>;
 };
 
+/// @brief Throws `bad_variant_access`, or aborts when exceptions are off.
 [[noreturn]] inline void throw_bad_variant_access()
 {
 #if defined(_CPPUNWIND) || defined(__EXCEPTIONS)
@@ -291,11 +345,23 @@ struct compare_cat_of<std::tuple<Ms...>>
 } // namespace variant_detail
 
 /**
- * @brief Tagged union of alternatives Ts... (C++17 API + C++20 <=> + C++26 member visit).
+ * @brief Tagged union that holds at most one alternative of `Ts...`.
  *
- * Storage, lifetime and P0848 conditional special members are delegated to union_storage<Ts...>.
- * A throwing alternative construction makes the variant valueless_by_exception,
- * exactly as the standard specifies.
+ * @details
+ * Storage, lifetime management, and the P0848 conditional special member
+ * functions are delegated to `union_storage<Ts...>`. Constructing an
+ * alternative that throws leaves the variant valueless, as
+ * `[variant.assign]` specifies: `index()` then reports `variant_npos` and
+ * `valueless_by_exception()` returns `true`.
+ *
+ * The interface follows `std::variant`, including the C++20 three-way
+ * comparison and the C++26 member `visit` (P2637). Free `visit`, `get`,
+ * `get_if`, and `holds_alternative` are provided below. `stdex::hash`,
+ * `stdex::seeded_hash`, and `std::hash` specializations are available when
+ * every alternative is hashable.
+ *
+ * @tparam Ts Alternative types; each must be a destructible, non-array object
+ *         type, and at least one alternative is required.
  */
 template <class... Ts>
 class variant
@@ -314,7 +380,10 @@ class variant
   using nth_t = variant_detail::nth_type<I, Ts...>;
 
 public:
-  /// ---- constructors ----
+  // ---------------------------------------------------------------------------
+  // Construction
+  // ---------------------------------------------------------------------------
+
   constexpr variant() noexcept(std::is_nothrow_default_constructible_v<first_type>)
   requires (std::is_default_constructible_v<first_type>)
       : s_()
@@ -325,6 +394,8 @@ public:
   constexpr variant(variant const &) = default;
   constexpr variant(variant &&)      = default;
 
+  // Converting construction follows the P0608R3 overload-resolution rules
+  // encoded in `variant_detail::select_overload` above.
   template <class T>
   requires (!std::is_same_v<std::remove_cvref_t<T>, variant> &&
             !variant_detail::is_in_place_tag<std::remove_cvref_t<T>>::value &&
@@ -370,7 +441,10 @@ public:
 
   constexpr ~variant() = default;
 
-  /// ---- assignment: P0848 trivial, else std [variant.assign] exception semantics ----
+  // ---------------------------------------------------------------------------
+  // Assignment
+  // ---------------------------------------------------------------------------
+
   constexpr variant &operator= (variant const &)
   requires ((std::is_trivially_copy_constructible_v<Ts> &&
             std::is_trivially_copy_assignable_v<Ts> &&
@@ -434,7 +508,8 @@ public:
     } else {
       variant_detail::at_index<N>(rhs, [&]<std::size_t J>(std::integral_constant<std::size_t, J>) {
         // Move across alternatives: destroy then move-construct directly (the
-        // standard allows a valueless variant if the move throws); avoids an extra move.
+        // standard allows a valueless variant if the move throws); this avoids
+        // an extra move.
         s_.destroy_active();
         s_.template emplace<J>(std::move(rhs.template get<J>()));
       });
@@ -465,14 +540,20 @@ public:
     return *this;
   }
 
-  /// ---- observers ----
+  // ---------------------------------------------------------------------------
+  // Observers
+  // ---------------------------------------------------------------------------
+
   constexpr std::size_t index() const noexcept { return s_.valueless() ? variant_npos : s_.index(); }
 
   constexpr bool valueless_by_exception() const noexcept { return s_.valueless(); }
 
   static constexpr std::size_t size() noexcept { return N; }
 
-  /// ---- element access ----
+  // ---------------------------------------------------------------------------
+  // Element access
+  // ---------------------------------------------------------------------------
+
   template <std::size_t I>
   [[nodiscard]] constexpr nth_t<I> &get() &
   {
@@ -541,7 +622,10 @@ public:
     return std::move(this->template get<variant_detail::index_of_v<T, Ts...>>());
   }
 
-  /// ---- modifiers ----
+  // ---------------------------------------------------------------------------
+  // Modifiers
+  // ---------------------------------------------------------------------------
+
   template <std::size_t I, class... Args>
   requires (I < N && std::is_constructible_v<nth_t<I>, Args...>)
   constexpr nth_t<I> &emplace(Args &&...args) noexcept(std::is_nothrow_constructible_v<nth_t<I>, Args...>)
@@ -590,7 +674,13 @@ public:
     }
   }
 
-  /// ---- visitation (C++26 member visit, P2637) ----
+  // ---------------------------------------------------------------------------
+  // Visitation
+  // ---------------------------------------------------------------------------
+
+  // C++26 member `visit` (P2637): travels through the Cartesian product of the
+  // active alternatives and propagates the value category of `*this`. A
+  // valueless variant throws `bad_variant_access`.
   template <class Visitor>
   constexpr decltype(auto) visit(Visitor &&vis) &
   {
@@ -671,7 +761,10 @@ private:
   storage_type s_;
 };
 
-/// ---- free get ----
+// -----------------------------------------------------------------------------
+// Non-member functions: get, get_if, and holds_alternative
+// -----------------------------------------------------------------------------
+
 template <std::size_t I, class... Ts>
 constexpr variant_alternative_t<I, variant<Ts...>> &get(variant<Ts...> &v)
 {
@@ -720,7 +813,6 @@ constexpr T const &&get(variant<Ts...> const &&v)
   return std::move(v).template get<T>();
 }
 
-/// ---- get_if ----
 template <std::size_t I, class... Ts>
 constexpr variant_alternative_t<I, variant<Ts...>> *get_if(variant<Ts...> *p) noexcept
 {
@@ -762,7 +854,10 @@ constexpr bool holds_alternative(variant<Ts...> const &v) noexcept
   return v.index() == variant_detail::index_of_v<T, Ts...>;
 }
 
-/// ---- free visit ----
+// -----------------------------------------------------------------------------
+// Non-member functions: visit
+// -----------------------------------------------------------------------------
+
 template <class Visitor, class... Variants>
 requires (sizeof...(Variants) > 0)
 constexpr decltype(auto) visit(Visitor &&vis, Variants &&...vars)
@@ -787,7 +882,10 @@ constexpr R visit(Visitor &&vis, Variants &&...vars)
   }
 }
 
-/// ---- comparison ----
+// -----------------------------------------------------------------------------
+// Non-member functions: comparison
+// -----------------------------------------------------------------------------
+
 template <class... Ts>
 requires ((requires (Ts const &t) { { t == t } -> std::convertible_to<bool>; }) && ...)
 constexpr bool operator== (variant<Ts...> const &lhs, variant<Ts...> const &rhs)
@@ -829,7 +927,10 @@ constexpr auto operator<=> (variant<Ts...> const &lhs, variant<Ts...> const &rhs
   });
 }
 
-/// ---- free swap ----
+// -----------------------------------------------------------------------------
+// Non-member functions: swap
+// -----------------------------------------------------------------------------
+
 template <class... Ts>
 constexpr void swap(variant<Ts...> &lhs, variant<Ts...> &rhs) noexcept(noexcept(lhs.swap(rhs)))
 requires ((std::is_move_constructible_v<Ts> && std::is_swappable_v<Ts>) && ...)
@@ -837,6 +938,12 @@ requires ((std::is_move_constructible_v<Ts> && std::is_swappable_v<Ts>) && ...)
   lhs.swap(rhs);
 }
 
+// -----------------------------------------------------------------------------
+// Non-member functions: hash
+// -----------------------------------------------------------------------------
+
+// The active index is folded into the hash, so two alternatives with equal
+// hashes stay distinguishable before mixing.
 template <class... Ts>
 requires ((::stdex::hash_invocable<std::remove_const_t<Ts>> && ...))
 struct hash<variant<Ts...>>
@@ -877,6 +984,10 @@ struct seeded_hash<variant<Ts...>>
   friend constexpr bool operator== (seeded_hash const &, seeded_hash const &) noexcept = default;
 };
 } // namespace stdex
+
+// -----------------------------------------------------------------------------
+// std::hash specialization
+// -----------------------------------------------------------------------------
 
 namespace std
 {

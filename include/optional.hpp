@@ -53,19 +53,22 @@ struct is_optional<optional<T>> : std::true_type
 template <class T>
 inline constexpr bool is_optional_v = is_optional<std::remove_cvref_t<T>>::value;
 
+/// @brief Marker type that keeps `nullopt_t`'s constructor explicit.
 struct nullopt_init
 {
 };
 } // namespace optional_detail
 
-/// Disengaged tag for optional.
+/** @brief Disengaged tag for `optional`. */
 struct nullopt_t
 {
   constexpr explicit nullopt_t(optional_detail::nullopt_init) noexcept { }
 };
 
+/** @brief Disengaged value passed to the `nullopt_t` constructor. */
 inline constexpr nullopt_t nullopt { optional_detail::nullopt_init {} };
 
+/** @brief Exception thrown by `value()` when the optional is disengaged. */
 class bad_optional_access : public std::exception
 {
 public:
@@ -76,6 +79,7 @@ public:
 
 namespace optional_detail
 {
+/// @brief Throws `bad_optional_access`, or aborts when exceptions are off.
 [[noreturn]] inline void throw_bad_optional_access()
 {
 #if defined(_CPPUNWIND) || defined(__EXCEPTIONS)
@@ -87,14 +91,24 @@ namespace optional_detail
 } // namespace optional_detail
 
 /**
- * @brief Optional value wrapper.
+ * @brief Holds a value of `T` or nothing.
  *
- * Lifetime, engagement bookkeeping and P0848 conditional special members
- * are delegated to union_storage<T>. Hence optional<T> shares the same triviality as T.
- * The following `optional<T&>` is a standalone partial specialization.
- * A reference is not an object with its own lifetime, so it is implemented via pointer representation.
+ * @details
+ * Storage, lifetime bookkeeping, and the P0848 conditional special member
+ * functions are delegated to `optional_storage_t<T>`: `union_storage<T>` by
+ * default, or `sentinel_storage<T>` when `T` opts into `optional_niche<T>`.
+ * `optional<T>` therefore shares the triviality of `T`, and the sentinel
+ * representation needs no discriminator.
  *
- * @note optional<T&> uses pointer representation internally.
+ * The type requires a non-array object type. Reference semantics live in the
+ * `optional<T&>` partial specialization below; a pointer representation is
+ * used there because a reference has no lifetime of its own.
+ *
+ * `stdex::hash`, `stdex::seeded_hash`, and `std::hash` specializations are
+ * provided when `T` is hashable, and `std::ranges::enable_view` is `true`.
+ *
+ * @tparam T Stored value type; a non-array object type that is not
+ *         `std::in_place_t` or `nullopt_t`.
  */
 template <class T>
 class optional
@@ -110,9 +124,13 @@ class optional
   template <class>
   friend class optional;
 
-  /// Builds the stored value directly from std::invoke(f, args...): the invoke
-  /// result initializes the alternative in place, so no move/copy of the result
-  /// type is required (transform() with a non-movable mapped type; LWG-4509).
+  /**
+   * @brief Builds the stored value directly from `std::invoke(f, args...)`.
+   * 
+   * The invoke result initializes the value in place, so no move or copy of
+   * the result type is required (`transform()` with a non-movable mapped
+   * type; LWG-4509).
+   */
   template <class F, class... Args>
   constexpr explicit optional(union_storage_detail::from_invoke_t<>, F &&f, Args &&...args)
   {
@@ -120,11 +138,18 @@ class optional
   }
 
 public:
+  // ---------------------------------------------------------------------------
+  // Types
+  // ---------------------------------------------------------------------------
+
   using value_type     = T;
   using iterator       = T *;
   using const_iterator = T const *;
 
-  /// ---- constructors ----
+  // ---------------------------------------------------------------------------
+  // Construction
+  // ---------------------------------------------------------------------------
+
   constexpr optional() noexcept = default;
 
   constexpr optional(nullopt_t) noexcept { }
@@ -175,7 +200,10 @@ public:
     s_.template emplace<0>(il, std::forward<Args>(args)...);
   }
 
-  /// ---- assignment ----
+  // ---------------------------------------------------------------------------
+  // Assignment
+  // ---------------------------------------------------------------------------
+
   constexpr optional &operator= (nullopt_t) noexcept
   {
     reset();
@@ -232,7 +260,10 @@ public:
     return *this;
   }
 
-  /// ---- observers ----
+  // ---------------------------------------------------------------------------
+  // Observers
+  // ---------------------------------------------------------------------------
+
   [[nodiscard]] constexpr T const *operator->() const noexcept
   {
     assert(has_value());
@@ -305,6 +336,13 @@ public:
     return std::move(s_.template get<0>());
   }
 
+  // ---------------------------------------------------------------------------
+  // Fallback access
+  // ---------------------------------------------------------------------------
+
+  // The fallback is evaluated only when disengaged; `value_or` and
+  // `value_or_construct` return `remove_cv_t<T>`, as LWG-3424/4406 and
+  // P3413R0 require.
   template <class U = std::remove_cv_t<T>>
   [[nodiscard]] constexpr std::remove_cv_t<T> value_or(U &&default_value) const &
   {
@@ -335,10 +373,8 @@ public:
     return std::forward<U>(default_value);
   }
 
-  /// ---- value_or_construct (P3413R0): construct the fallback in place from
-  /// constructor arguments, only on the disengaged path (companion to
-  /// value_or_else). Building directly from args constructs the fallback in
-  /// place, avoiding an intermediate temporary T that would then be moved. ----
+  // `value_or_construct` (P3413R0) builds the fallback in place from
+  // constructor arguments instead of accepting an already-built temporary.
   template <class... Args>
   [[nodiscard]] constexpr T value_or_construct(Args &&...args) const &
   {
@@ -387,7 +423,7 @@ public:
     return T(il, std::forward<Args>(args)...);
   }
 
-  /// ---- value_or_else (P3413R0): lazy fallback, invoked only when disengaged ----
+  // `value_or_else` (P3413R0) invokes the fallback only when disengaged.
   template <class F>
   requires std::invocable<F>
   [[nodiscard]] constexpr T value_or_else(F &&f) const &
@@ -414,7 +450,10 @@ public:
     return std::invoke(std::forward<F>(f));
   }
 
-  /// ---- monadic operations (C++23) ----
+  // ---------------------------------------------------------------------------
+  // Monadic operations
+  // ---------------------------------------------------------------------------
+
   template <class F>
   [[nodiscard]] constexpr auto and_then(F &&f) &
   {
@@ -527,7 +566,10 @@ public:
     return std::forward<F>(f)();
   }
 
-  /// ---- modifiers ----
+  // ---------------------------------------------------------------------------
+  // Modifiers
+  // ---------------------------------------------------------------------------
+
   template <class... Args>
   constexpr T &emplace(Args &&...args) noexcept(std::is_nothrow_constructible_v<T, Args...>)
   {
@@ -563,7 +605,10 @@ public:
     }
   }
 
-  /// ---- iterator / range support (P3168, C++26) ----
+  // ---------------------------------------------------------------------------
+  // Iterators
+  // ---------------------------------------------------------------------------
+
   [[nodiscard]] constexpr iterator begin() noexcept { return has_value() ? std::addressof(s_.template get<0>()) : nullptr; }
   [[nodiscard]] constexpr const_iterator begin() const noexcept { return has_value() ? std::addressof(s_.template get<0>()) : nullptr; }
 
@@ -584,12 +629,18 @@ private:
 };
 
 /**
- * @brief Optional reference (P2988R12, C++26).
+ * @brief Holds a reference to `T` or nothing (P2988R12, C++26).
  *
- * Holds a pointer; the null state is "disengaged". Assignment and emplace
- * *rebind* rather than assign through, and constness of the optional does
- * not propagate to the referent (so operator* is const but yields T&).
- * sizeof == sizeof(T*); trivially copyable.
+ * @details
+ * The representation is a single pointer; `nullptr` is the disengaged state,
+ * so `sizeof(optional<T&>) == sizeof(T *)` and the type is trivially
+ * copyable. Assignment and `emplace` rebind the pointer instead of assigning
+ * through it, and the constness of the `optional` does not propagate to the
+ * referent, so `operator*` is `const` but returns `T&`.
+ *
+ * `std::ranges::enable_borrowed_range` is `true` for this specialization.
+ *
+ * @tparam T Referent type; an object type.
  */
 template <class T>
 class optional<T &>
@@ -602,11 +653,18 @@ class optional<T &>
   friend class optional;
 
 public:
+  // ---------------------------------------------------------------------------
+  // Types
+  // ---------------------------------------------------------------------------
+
   using value_type     = T;
   using iterator       = T *;
   using const_iterator = T *;
 
-  /// ---- constructors ----
+  // ---------------------------------------------------------------------------
+  // Construction
+  // ---------------------------------------------------------------------------
+
   constexpr optional() noexcept = default;
 
   constexpr optional(nullopt_t) noexcept { }
@@ -676,7 +734,10 @@ public:
 
   constexpr ~optional() = default;
 
-  /// ---- assignment ----
+  // ---------------------------------------------------------------------------
+  // Assignment
+  // ---------------------------------------------------------------------------
+
   constexpr optional &operator= (nullopt_t) noexcept
   {
     reset();
@@ -694,7 +755,10 @@ public:
     return *this;
   }
 
-  /// ---- observers (constness does not propagate to the referent) ----
+  // ---------------------------------------------------------------------------
+  // Observers
+  // ---------------------------------------------------------------------------
+
   [[nodiscard]] constexpr T *operator->() const noexcept
   {
     assert(ptr_ != nullptr);
@@ -718,6 +782,10 @@ public:
     }
     return *ptr_;
   }
+
+  // ---------------------------------------------------------------------------
+  // Fallback access
+  // ---------------------------------------------------------------------------
 
   template <class U = std::remove_cv_t<T>>
   requires (!std::is_array_v<T>)
@@ -749,7 +817,10 @@ public:
     return std::invoke(std::forward<F>(f));
   }
 
-  /// ---- monadic operations ----
+  // ---------------------------------------------------------------------------
+  // Monadic operations
+  // ---------------------------------------------------------------------------
+
   template <class F>
   [[nodiscard]] constexpr auto and_then(F &&f) const
   {
@@ -779,7 +850,7 @@ public:
         return optional<result_t>(std::in_place, std::invoke(std::forward<F>(f), *ptr_));
       } else {
         // Object result: build it in place from invoke(...) so a non-movable
-        // result type needs no extra move (mirrors primary optional::transform).
+        // result type needs no extra move, as in the value specialization.
         return optional<result_t>(union_storage_detail::from_invoke_t<> {}, std::forward<F>(f), *ptr_);
       }
     }
@@ -797,7 +868,10 @@ public:
     return std::forward<F>(f)();
   }
 
-  /// ---- modifiers ----
+  // ---------------------------------------------------------------------------
+  // Modifiers
+  // ---------------------------------------------------------------------------
+
   template <class U>
   requires (std::is_lvalue_reference_v<U &&> && std::is_convertible_v<std::remove_reference_t<U> *, T *>)
   constexpr T &emplace(U &&u) noexcept
@@ -814,16 +888,25 @@ public:
     swap(ptr_, other.ptr_);
   }
 
-  /// ---- iterator / range support (P3168, C++26) ----
+  // ---------------------------------------------------------------------------
+  // Iterators
+  // ---------------------------------------------------------------------------
+
   [[nodiscard]] constexpr iterator begin() const noexcept { return ptr_; }
   [[nodiscard]] constexpr iterator end() const noexcept { return ptr_ != nullptr ? ptr_ + 1 : ptr_; }
 };
 
-/// ---- CTAD ----
+// -----------------------------------------------------------------------------
+// Deduction guides
+// -----------------------------------------------------------------------------
+
 template <class T>
 optional(T) -> optional<T>;
 
-/// ---- make_optional ----
+// -----------------------------------------------------------------------------
+// Non-member functions: make_optional
+// -----------------------------------------------------------------------------
+
 template <class T>
 constexpr optional<std::decay_t<T>> make_optional(T &&value)
 {
@@ -842,7 +925,10 @@ constexpr optional<T> make_optional(std::initializer_list<U> il, Args &&...args)
   return optional<T>(std::in_place, il, std::forward<Args>(args)...);
 }
 
-/// ---- comparison ----
+// -----------------------------------------------------------------------------
+// Non-member functions: comparison
+// -----------------------------------------------------------------------------
+
 template <class T, class U>
 requires requires (T const &t, U const &u) { { t == u } -> std::convertible_to<bool>; }
 constexpr bool operator== (optional<T> const &lhs, optional<U> const &rhs)
@@ -932,12 +1018,19 @@ constexpr std::strong_ordering operator<=> (nullopt_t, optional<T> const &rhs) n
   return false <=> static_cast<bool>(rhs);
 }
 
-/// ---- free swap ----
+// -----------------------------------------------------------------------------
+// Non-member functions: swap
+// -----------------------------------------------------------------------------
+
 template <class T>
 constexpr void swap(optional<T> &lhs, optional<T> &rhs) noexcept(noexcept(lhs.swap(rhs)))
 {
   lhs.swap(rhs);
 }
+
+// -----------------------------------------------------------------------------
+// Non-member functions: hash
+// -----------------------------------------------------------------------------
 
 template <class T>
 requires (!std::is_reference_v<T> && ::stdex::hash_invocable<std::remove_const_t<T>>)
@@ -974,6 +1067,10 @@ struct seeded_hash<optional<T>>
 };
 } // namespace stdex
 
+// -----------------------------------------------------------------------------
+// std::hash specialization
+// -----------------------------------------------------------------------------
+
 namespace std
 {
 template <class T>
@@ -985,6 +1082,10 @@ struct hash<stdex::optional<T>>
     return stdex::hash<stdex::optional<T>> {}(opt);
   }
 };
+
+// -----------------------------------------------------------------------------
+// std::ranges opt-in
+// -----------------------------------------------------------------------------
 
 namespace ranges
 {

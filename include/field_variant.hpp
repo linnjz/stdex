@@ -38,12 +38,15 @@ namespace stdex
 {
 namespace field_variant_detail
 {
-// Dispatch/visitation is shared with std::variant via variant_detail;
-// keep a single implementation instead of maintaining a private copy.
+/// @note Dispatch/visitation is shared with std::variant via variant_detail;
+///       keep a single implementation instead of maintaining a private copy.
 using ::stdex::variant_detail::at_index;
 using ::stdex::variant_detail::visit_impl;
 
-/// Reflection-driven metadata for T's non-static data members (P2996).
+/// @brief Reflection-driven metadata for `T`'s non-static data members.
+///
+/// Computed once per `T` from P2996 reflection: member types, the storage
+/// mapping, a tag width, and the trait summaries that select special members.
 template <class T>
 struct storage_meta
 {
@@ -91,22 +94,24 @@ struct storage_meta
                                       ? get_index(std::make_index_sequence<sizeof...(Ts)> {})
                                       : member_count;
   };
-  /// Index of the unique member of type U; member_count serves as the
-  /// sentinel when U is absent or matches more than one member.
+  /// @brief Index of the unique member of type `U`, or `member_count` when `U`
+  ///        is absent or matches more than one member.
   template <class U>
   static constexpr std::size_t index_of = index_of_impl<U, member_types>::value;
+  /// @brief Whether at least one member has type `U`.
   template <class U>
   static constexpr bool has_member_type = index_of_impl<U, member_types>::count >= 1;
 
-  /// Index of the member whose name equals Fs; member_count serves as the
-  /// sentinel when no member matches. A length prefilter restricts the
-  /// per-iteration comparison to an O(1) size check in the common case.
+  /// @brief Index of the member whose name equals `Fs`, or `member_count` when
+  ///        no member matches.
   ///
-  /// P1306R5 permits `break` in expansion statements (jumping past the last
-  /// expansion), but GCC's constant evaluator currently rejects it with a
-  /// bogus "flows off the end of the function" error; see PR c++/124924.
-  /// Once fixed, the scan may terminate early via `break` instead of
-  /// carrying the sentinel to the end.
+  /// A length prefilter reduces the common case to an O(1) size check before
+  /// the per-iteration name comparison.
+  ///
+  /// @note P1306R5 permits `break` in expansion statements (jumping past the
+  ///       last expansion), but GCC's constant evaluator rejects it with a bogus
+  ///       "flows off the end of the function" error; see PR c++/124924. Once fixed,
+  ///       the scan may terminate early instead of carrying the sentinel to the end.
   template <fixed_string Fs>
   static consteval std::size_t index_of_name() noexcept
   {
@@ -122,17 +127,19 @@ struct storage_meta
     return found;
   }
 
-  /// Storage type mapping for each member type:
-  /// - Reference members are stored as a pointer to the referenced object,
-  ///   since a reference member cannot be stored in a byte array.
-  /// - Value members are stored without cv-qualifiers, because
-  ///   std::construct_at does not accept const T*; const semantics are
-  ///   preserved at the member_type API layer.
+  /// @brief Storage type for a member type.
+  ///
+  /// Reference members become a pointer to the referenced object, since a
+  /// reference cannot live in a byte buffer. Value members drop cv-qualifiers,
+  /// because `std::construct_at` does not accept `const T *`; const semantics
+  /// are restored at the `member_type` layer.
   template <class M> struct storage_of       { using type = std::remove_cv_t<M>; };
   template <class M> struct storage_of<M &>  { using type = std::remove_reference_t<M> *; };
   template <class M> struct storage_of<M &&> { using type = std::remove_reference_t<M> *; };
+  /// @brief Storage type of the `I`th member.
   template <std::size_t I> using storage_type = typename storage_of<member_type<I>>::type;
 
+  /// @brief Per-`T` trait summary, computed in one consteval pass.
   static constexpr auto metadata = [] consteval noexcept
   {
     struct metadata
@@ -167,9 +174,9 @@ struct storage_meta
       std::size_t bool_type_index                    = 0;
       std::size_t bool_type_cnt                      = 0;
       std::size_t empty_type_cnt                     = 0;
-      /// Code table: 0/1 denote bool (false/true), 2..N denote empty members
-      /// in declaration order, and N+1 denotes the disengaged state;
-      /// the valid codes are exactly 0..N+1, N+2 in total.
+      // Code table: 0/1 denote bool (false/true), 2..N denote empty members
+      // in declaration order, and N+1 denotes the disengaged state; the valid
+      // codes are exactly 0..N+1, N+2 in total.
       std::array<std::size_t, member_count + 2> index_of_code;
     } m;
     template for (constexpr auto I : std::views::iota(0zu, member_count))
@@ -200,10 +207,10 @@ struct storage_meta
       m.are_all_mems_trivially_move_assignable &= std::is_trivially_move_constructible_v<member_type<I>> && std::is_trivially_move_assignable_v<member_type<I>>;
       m.are_all_mems_ref_qualified &= std::is_reference_v<member_type<I>>;
 
-      /// std::hash availability: reference members hash the referred object,
-      /// value members hash the stored value, and empty members hash by index
-      /// alone. The requires-expression models the exact call the hash
-      /// operator performs, so cv-qualified and array members are handled.
+      // std::hash availability: reference members hash the referred object,
+      // value members hash the stored value, and empty members hash by index
+      // alone. The requires-expression models the exact call the hash operator
+      // performs, so cv-qualified and array members are handled.
       if constexpr (std::is_reference_v<member_type<I>>) {
         m.are_all_mems_hashable &= requires { std::hash<std::remove_cvref_t<member_type<I>>> {}(std::declval<member_type<I> const &>()); };
       } else if constexpr (!std::is_empty_v<member_plain_t>) {
@@ -211,11 +218,11 @@ struct storage_meta
       }
 
       if constexpr (std::is_reference_v<member_type<I>> && requires { sizeof(storage_plain_t); }) {
-        /// An aligned address is a multiple of alignof (a power of two),
-        /// so its low log2(alignof) bits are always zero.
+        // An aligned address is a multiple of alignof (a power of two), so its
+        // low log2(alignof) bits are always zero.
         m.ref_tag_bits = std::min<std::size_t>(m.ref_tag_bits, std::countr_zero(alignof(storage_plain_t)));
       } else if constexpr (std::is_reference_v<member_type<I>>) {
-        m.are_all_mems_ref_qualified = false; ///< Points to an incomplete type; the niche is abandoned.
+        m.are_all_mems_ref_qualified = false; // Points to an incomplete type; the niche is abandoned.
       }
 
       if constexpr (std::is_reference_v<member_type<I>> && !requires { sizeof(member_plain_t); }) {
@@ -242,17 +249,17 @@ struct storage_meta
       } else if constexpr (std::is_empty_v<storage_t>) {
         m.are_all_empty_type_aggregated &= std::is_aggregate_v<storage_t> && std::is_trivially_destructible_v<storage_t>;
         ++m.empty_type_cnt;
-        /// Empty members are coded 2..N in declaration order; each bool
-        /// member scanned before I shifts the code by one.
+        // Empty members are coded 2..N in declaration order; each bool member
+        // scanned before I shifts the code by one.
         m.index_of_code[2 + I - m.bool_type_cnt] = I;
       }
     }
-    /// Code 0/1 = bool (false/true); N+1 = disengaged.
+    // Code 0/1 = bool (false/true); N+1 = disengaged.
     m.index_of_code[0] = m.index_of_code[1] = m.bool_type_index;
     m.index_of_code[member_count + 1]       = member_count;
 
-    /// Empty members contribute zero size; clamp to 1 byte, since a
-    /// zero-length storage array is not permitted.
+    // Empty members contribute zero size; clamp to 1 byte, since a zero-length
+    // storage array is not permitted.
     m.max_size     = m.max_size ? m.max_size : 1;
     m.ref_tag_mask = m.ref_tag_bits >= std::numeric_limits<std::size_t>::digits
                        ? 0
@@ -261,25 +268,27 @@ struct storage_meta
   }();
 
 
+  ///< Whether `T` opts into niche storage via a nested `is_niche` type.
   static constexpr bool niche_opt_in = requires { typename T::is_niche; };
-  /// Reference niche: every member is a reference.
+  ///< Reference niche: every member is a reference.
   static constexpr bool niche_ref_capable =
       niche_opt_in && metadata.are_all_mems_ref_qualified &&
       (metadata.ref_tag_bits >= std::numeric_limits<std::size_t>::digits ||
        member_count <= (1uz << metadata.ref_tag_bits));
-  /// Bool niche: exactly one bool member; all others are empty classes.
-  /// The bool's two states, one state per empty member, and the disengaged
-  /// state must fit into a single byte (N+2 <= 256).
+  ///< Bool niche: exactly one bool member; all others are empty classes.
+  ///< The bool's two states, one state per empty member, and the disengaged
+  ///< state must fit into a single byte (N+2 <= 256).
   static constexpr bool niche_bool_capable =
       niche_opt_in && metadata.are_all_empty_type_aggregated && metadata.bool_type_cnt == 1 &&
       (2 + metadata.empty_type_cnt + 1 <= 256) &&
       (metadata.bool_type_cnt + metadata.empty_type_cnt) == member_count;
 };
 
+/// @brief Storage layout for `T`, selected by its niche capabilities.
 template <class T>
 struct storage_base;
 
-/// Default storage: a byte array holding the active member, tagged by tag.
+/// @brief Default storage: a byte buffer holding the active member, tagged by `tag`.
 template <class T>
 requires (!storage_meta<T>::niche_ref_capable && !storage_meta<T>::niche_bool_capable)
 struct storage_base<T> : storage_meta<T>
@@ -295,16 +304,16 @@ struct storage_base<T> : storage_meta<T>
   using base::nonstatic_data_members;
 
 
-/// GCC has not yet implemented the P2996R13 feature of injecting empty
-/// destructors, so a std::byte array with reinterpret_cast is used for now.
-/// Non-POD types are supported, though constant evaluation is limited.
+  /// @note GCC has not yet implemented the P2996R13 feature of injecting empty
+  ///       destructors, so a std::byte array with reinterpret_cast is used for now.
+  ///       Non-POD types are supported, though constant evaluation is limited.
 #ifndef P2996R13_meta_reflection_define_aggregate
   alignas(metadata.max_align) std::byte storage[metadata.max_size] {};
 #else
-  /// The reflection-defined union path supports POD types only.
   union field_union_type;
   consteval
   {
+    // The reflection-defined union path supports POD types only.
     std::meta::define_aggregate(^^field_union_type, [] consteval noexcept /* std::span */ {
       std::array<std::meta::info, member_count> members;
       template for (constexpr auto I : std::views::iota(0zu, member_count))
@@ -381,9 +390,9 @@ struct storage_base<T> : storage_meta<T>
       std::construct_at(reinterpret_cast<storage_t *>(storage), std::addressof(std::forward<Args>(args)...));
 #endif
     } else if constexpr (std::is_array_v<storage_t>) {
-      /// [specialized.construct]/2 (N5032) forbids construct_at with arguments
-      /// for array types, so arrays are initialized via braced placement new:
-      /// each argument value-initializes one element in place.
+      // [specialized.construct]/2 (N5032) forbids construct_at with arguments
+      // for array types, so arrays are initialized via braced placement new:
+      // each argument value-initializes one element in place.
       static_assert(sizeof...(Args) == 0 || sizeof...(Args) == std::extent_v<storage_t>,
                     "array member: pass exactly one initializer per element, or none for value-initialization");
 #ifdef P2996R13_meta_reflection_define_aggregate
@@ -420,9 +429,9 @@ struct storage_base<T> : storage_meta<T>
 #pragma endregion
 };
 
-/// Reference-niche specialization: every member is a reference, and the
-/// member count fits within the alignment-guaranteed zero bits of an
-/// address (member_cnt <= 2^ref_tag_bits).
+/// @brief Reference-niche specialization: every member is a reference and the
+///        member count fits within the alignment-guaranteed zero bits of an address
+///        (`member_count <= 2^ref_tag_bits`).
 template <class T>
 requires (storage_meta<T>::niche_ref_capable)
 struct storage_base<T> : storage_meta<T>
@@ -435,17 +444,17 @@ struct storage_base<T> : storage_meta<T>
   using base::member_count;
   using base::metadata;
 
-  /// The pointer and tag are stored in a single uintptr_t slot, read and
-  /// written as a real object; this avoids the strict-aliasing UB that a
-  /// reinterpret_cast from std::byte* to uintptr_t* would entail.
+  ///< The pointer and tag share one `std::uintptr_t` slot, read and written as
+  ///< a real object; this avoids the strict-aliasing UB of a `reinterpret_cast`
+  ///< from `std::byte *` to `std::uintptr_t *`.
   std::uintptr_t slot = 0;
 
 #pragma region
 
   constexpr std::size_t index() const noexcept
   {
-    /// With a single member, ref_tag_mask == 0: an engaged slot always
-    /// yields index 0, while a disengaged slot yields member_count.
+    // With a single member, ref_tag_mask == 0: an engaged slot always yields
+    // index 0, while a disengaged slot yields member_count.
     return slot == 0 ? member_count
                      : static_cast<std::size_t>(slot & metadata.ref_tag_mask);
   }
@@ -460,7 +469,7 @@ struct storage_base<T> : storage_meta<T>
   {
     static_assert(I < member_count, "Index out of range");
     assert(self.index() == I && "get: member is not the active one");
-    /// Clears the tag bits and dereferences the stored pointer.
+    // Clear the tag bits, then dereference the stored pointer.
     return *reinterpret_cast<storage_type<I>>(self.slot & ~metadata.ref_tag_mask);
   }
 
@@ -476,7 +485,7 @@ struct storage_base<T> : storage_meta<T>
     static_assert(!(std::reference_constructs_from_temporary_v<member_type<I>, Args> && ...),
                   "construct for a reference member would bind to a temporary");
     auto addr = reinterpret_cast<std::uintptr_t>(std::addressof(std::forward<Args>(args)...));
-    assert((addr & metadata.ref_tag_mask) == 0); ///< Alignment guarantee (defensive check).
+    assert((addr & metadata.ref_tag_mask) == 0); // Alignment guarantee (defensive check).
     slot = addr | I;
     return (*this).template get<I>();
   }
@@ -486,13 +495,14 @@ struct storage_base<T> : storage_meta<T>
   {
     static_assert(I < member_count, "Index out of range");
     assert(index() == I && "destroy: member is not the active one");
-    slot = 0; ///< Disengaged.
+    slot = 0; // Disengaged.
   }
 
 #pragma endregion
 };
 
-/// Bool-niche specialization: exactly one bool member; all others are empty classes.
+/// @brief Bool-niche specialization: exactly one bool member, and all other
+/// members are empty classes.
 template <class T>
 requires (storage_meta<T>::niche_bool_capable)
 struct storage_base<T> : storage_meta<T>
@@ -500,15 +510,15 @@ struct storage_base<T> : storage_meta<T>
   using base = storage_meta<T>;
   template <std::size_t I>
   using member_type = typename base::template member_type<I>;
-  using base::member_count; ///< Fits one byte (codes 0..255): at most 254
-                            ///< members, leaving codes for the bool states
-                            ///< and the disengaged state.
+  ///< Fits one byte (codes 0..255): at most 254 members, leaving codes for the
+  ///< bool states and the disengaged state.
+  using base::member_count;
   using base::metadata;
 
+  ///< State code reserved for the disengaged case.
   static constexpr unsigned char disengaged = static_cast<unsigned char>(member_count + 1);
 
-  /// Code 0/1 are reserved for bool; empty members start at 2, skipping
-  /// the bool slot.
+  /// @brief State code for empty member `I`; 0/1 stay reserved for bool.
   static constexpr unsigned char code_of_member(std::size_t I) noexcept
   {
     return static_cast<unsigned char>(2 + I - (I > metadata.bool_type_index));
@@ -522,7 +532,6 @@ struct storage_base<T> : storage_meta<T>
 
 #pragma region
 
-  /// O(1) lookup of the member index via the state-code table.
   std::size_t index() const noexcept
   {
     return metadata.index_of_code[std::bit_cast<unsigned char>(u_)];
@@ -572,11 +581,12 @@ struct storage_base<T> : storage_meta<T>
 #pragma endregion
 };
 
-/// Per-member <=> result type: an empty member (value or referenced) compares
-/// as strong_ordering::equal by definition, since empty types carry no state;
-/// all other members contribute their own comparison category. The decltype is
-/// confined to the non-empty partial specialization so that an empty member is
-/// never required to provide operator<=>.
+/// @brief Comparison result type of a member.
+///
+/// An empty member (value or referenced) always compares as
+/// `std::strong_ordering::equal`, since empty types carry no state; other
+/// members contribute their own category. The `decltype` lives in the non-empty
+/// specialization so an empty member need not provide `<=>`.
 template <class M, bool = std::is_empty_v<std::remove_cvref_t<M>>>
 struct member_cmp_impl
 {
@@ -592,8 +602,8 @@ struct member_cmp_impl<M, false>
 template <class M>
 using member_cmp_t = typename member_cmp_impl<M>::type;
 
-/// Common comparison category of all members plus strong_ordering (which the
-/// index/disengaged ordering returns).
+/// @brief Common comparison category of all members plus `std::strong_ordering`
+///        (which the index/disengaged ordering returns).
 template <class Tuple>
 struct compare_cat_of;
 
@@ -604,8 +614,19 @@ struct compare_cat_of<std::tuple<Ms...>>
 };
 } // namespace field_variant_detail
 
-/// Variant-like wrapper holding exactly one non-static data member of T;
-/// special members follow std::variant's P0848 conditional-trivial rules.
+/**
+ * @brief Variant-like wrapper holding exactly one non-static data member of `T`.
+ *
+ * @details
+ * Reflection enumerates `T`'s non-static data members; each becomes one
+ * alternative, identified by index, type, or name. Storage packs the active
+ * member into a byte buffer, or into an address-tagged slot or byte-coded niche
+ * when `T` opts in with a nested `is_niche` type. The special member functions
+ * follow `std::variant`'s P0848 conditional-triviality rules.
+ *
+ * @tparam T Reflected class type whose non-static data members are the
+ * alternatives.
+ */
 template <class T>
 class field_variant
 {
@@ -628,9 +649,12 @@ public:
   template <std::size_t I> using member_type = typename meta::template member_type<I>;
   template <std::size_t I> using storage_type = typename meta::template storage_type<I>;
 
+  // ---------------------------------------------------------------------------
+  // Special member functions
+  // ---------------------------------------------------------------------------
+
   constexpr field_variant() = default;
 
-  /// ---- destructor ----
   constexpr ~field_variant()
   requires (meta::metadata.are_all_mems_trivially_destructible)
   = default;
@@ -650,7 +674,6 @@ public:
   requires (!meta::metadata.are_all_mems_destructible)
   = delete;
 
-  /// ---- copy constructor ----
   constexpr field_variant(field_variant const &)
   requires (meta::metadata.are_all_mems_trivially_copy_constructible)
   = default;
@@ -671,7 +694,6 @@ public:
   requires (!meta::metadata.are_all_mems_copy_constructible)
   = delete;
 
-  /// ---- move constructor ----
   constexpr field_variant(field_variant &&)
   requires (meta::metadata.are_all_mems_trivially_move_constructible)
   = default;
@@ -684,7 +706,7 @@ public:
       field_variant_detail::at_index<size()>(other.s_, [&]<std::size_t I>(std::integral_constant<std::size_t, I>) noexcept(std::is_reference_v<member_type<I>> || std::is_nothrow_move_constructible_v<storage_type<I>>) -> void
       {
         if constexpr (std::is_reference_v<member_type<I>>) {
-          s_.template construct<I>(other.s_.template get<I>()); ///< Reference members are always copied.
+          s_.template construct<I>(other.s_.template get<I>()); // Reference members are always copied.
         } else {
           s_.template construct<I>(std::move(other.s_.template get<I>()));
         }
@@ -696,7 +718,6 @@ public:
   requires (!meta::metadata.are_all_mems_move_constructible)
   = delete;
 
-  /// ---- copy assignment ----
   constexpr field_variant &operator= (field_variant const &)
   requires (meta::metadata.are_all_mems_trivially_copy_assignable)
   = default;
@@ -732,7 +753,6 @@ public:
   requires (!meta::metadata.are_all_mems_copy_assignable)
   = delete;
 
-  /// ---- move assignment ----
   constexpr field_variant &operator= (field_variant &&)
   requires (meta::metadata.are_all_mems_trivially_move_assignable)
   = default;
@@ -772,7 +792,9 @@ public:
   requires (!meta::metadata.are_all_mems_move_assignable)
   = delete;
 
-  static constexpr std::size_t size() noexcept { return meta::member_count; }
+  // ---------------------------------------------------------------------------
+  // Observers
+  // ---------------------------------------------------------------------------
 
   constexpr std::size_t index() const noexcept { return s_.index(); }
 
@@ -789,6 +811,16 @@ public:
   {
     return meta::template index_of_name<Fs>() != meta::member_count;
   }
+
+  // ---------------------------------------------------------------------------
+  // Capacity
+  // ---------------------------------------------------------------------------
+
+  static constexpr std::size_t size() noexcept { return meta::member_count; }
+
+  // ---------------------------------------------------------------------------
+  // Element access
+  // ---------------------------------------------------------------------------
 
   template <std::size_t I>
   constexpr decltype(auto) get(this auto &&self) noexcept
@@ -812,7 +844,28 @@ public:
     return self.template get<I>();
   }
 
-  /// Destroys the active member, then constructs index I in place.
+  template <class F>
+  constexpr decltype(auto) visit(this auto &&self, F &&f)
+  {
+    assert(self.has_value() && "visit: field_variant is disengaged");
+    return field_variant_detail::visit_impl(std::forward<F>(f), std::forward<decltype(self)>(self));
+  }
+
+  template <class R, class F>
+  constexpr R visit(this auto &&self, F &&f)
+  {
+    assert(self.has_value() && "visit: field_variant is disengaged");
+    if constexpr (std::is_void_v<R>) {
+      field_variant_detail::visit_impl(std::forward<F>(f), std::forward<decltype(self)>(self));
+    } else {
+      return static_cast<R>(field_variant_detail::visit_impl(std::forward<F>(f), std::forward<decltype(self)>(self)));
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Modifiers
+  // ---------------------------------------------------------------------------
+
   template <std::size_t I, class... Args>
   constexpr decltype(auto) emplace(Args &&...args) noexcept(
       std::is_reference_v<member_type<I>> ||
@@ -828,10 +881,35 @@ public:
     return s_.template construct<I>(std::forward<Args>(args)...);
   }
 
-  /// ---- operator<=> ----
-  /// std::variant comparison semantics: engaged members compare by value when
-  /// the index matches, otherwise indices compare first; the disengaged state
-  /// behaves like the disengaged state (less than any engaged value).
+  // -----------------------------------------------------------------------------
+  // Swap
+  // -----------------------------------------------------------------------------
+
+  constexpr void swap(field_variant &other)
+      noexcept(meta::metadata.are_all_mems_move_constructor_nothrow && meta::metadata.are_all_mems_nothrow_swappable)
+  requires (meta::metadata.are_all_mems_move_constructible && meta::metadata.are_all_mems_swappable)
+  {
+    if (s_.index() == other.s_.index()) {
+      if (s_.has_value()) {
+        field_variant_detail::at_index<size()>(s_, [&]<std::size_t I>(std::integral_constant<std::size_t, I>) -> void
+        {
+          if constexpr (std::is_reference_v<member_type<I>> || !std::is_empty_v<std::remove_cvref_t<member_type<I>>>) {
+            using std::swap;
+            swap(s_.template get<I>(), other.s_.template get<I>());
+          } // Empty member: no state to exchange.
+        });
+      }
+    } else {
+      field_variant tmp(std::move(*this));
+      *this = std::move(other);
+      other = std::move(tmp);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Comparison
+  // ---------------------------------------------------------------------------
+
   constexpr auto operator<=> (field_variant const &other) const noexcept(meta::metadata.are_all_mems_compare_nothrow)
   requires (meta::metadata.are_all_mems_three_way_comparable)
   {
@@ -840,7 +918,7 @@ public:
       return field_variant_detail::at_index<size()>(s_, [&]<std::size_t I>(std::integral_constant<std::size_t, I>) -> cmp_t
       {
         if constexpr (std::is_empty_v<std::remove_cvref_t<member_type<I>>>) {
-          return cmp_t(std::strong_ordering::equal); ///< Empty member (value or reference): trivially equal.
+          return cmp_t(std::strong_ordering::equal); // Empty member: trivially equal.
         } else {
           return static_cast<cmp_t>(s_.template get<I>() <=> other.s_.template get<I>());
         }
@@ -855,9 +933,6 @@ public:
     return static_cast<cmp_t>(s_.index() <=> other.s_.index());
   }
 
-  /// ---- operator== ----
-  /// Per P1185R2, == is not rewritten from <=>: it is defined independently in
-  /// terms of each member's own operator== (empty members are always equal).
   constexpr bool operator== (field_variant const &other) const
   requires (meta::metadata.are_all_mems_equality_comparable)
   {
@@ -880,48 +955,13 @@ public:
     });
   }
 
-  template <class F>
-  constexpr decltype(auto) visit(this auto &&self, F &&f)
-  {
-    assert(self.has_value() && "visit: field_variant is disengaged");
-    return field_variant_detail::visit_impl(std::forward<F>(f), std::forward<decltype(self)>(self));
-  }
-
-  template <class R, class F>
-  constexpr R visit(this auto &&self, F &&f)
-  {
-    assert(self.has_value() && "visit: field_variant is disengaged");
-    if constexpr (std::is_void_v<R>) {
-      field_variant_detail::visit_impl(std::forward<F>(f), std::forward<decltype(self)>(self));
-    } else {
-      return static_cast<R>(field_variant_detail::visit_impl(std::forward<F>(f), std::forward<decltype(self)>(self)));
-    }
-  }
-
-  constexpr void swap(field_variant &other)
-      noexcept(meta::metadata.are_all_mems_move_constructor_nothrow && meta::metadata.are_all_mems_nothrow_swappable)
-  requires (meta::metadata.are_all_mems_move_constructible && meta::metadata.are_all_mems_swappable)
-  {
-    if (s_.index() == other.s_.index()) {
-      if (s_.has_value()) {
-        field_variant_detail::at_index<size()>(s_, [&]<std::size_t I>(std::integral_constant<std::size_t, I>) -> void
-        {
-          if constexpr (std::is_reference_v<member_type<I>> || !std::is_empty_v<std::remove_cvref_t<member_type<I>>>) {
-            using std::swap;
-            swap(s_.template get<I>(), other.s_.template get<I>());
-          } ///< Empty member: no state to exchange.
-        });
-      }
-    } else {
-      field_variant tmp(std::move(*this));
-      *this = std::move(other);
-      other = std::move(tmp);
-    }
-  }
-
 private:
-  storage_base<T> s_;
+  storage_base<T> s_; ///< Holds the active member, or nothing when disengaged.
 };
+
+// -----------------------------------------------------------------------------
+// Non-member functions: swap
+// -----------------------------------------------------------------------------
 
 template <class T>
 constexpr void swap(field_variant<T> &a, field_variant<T> &b)
@@ -932,6 +972,10 @@ requires (field_variant_detail::storage_meta<T>::metadata.are_all_mems_move_cons
 {
   a.swap(b);
 }
+
+// -----------------------------------------------------------------------------
+// Non-member functions: hash
+// -----------------------------------------------------------------------------
 
 template <class T>
 requires (field_variant_detail::storage_meta<T>::metadata.are_all_mems_hashable)
@@ -987,13 +1031,21 @@ template <class T>
 struct is_field_variant<field_variant<T>> : std::true_type
 {
 };
-
 } // namespace field_variant_detail
 
-/// Dispatches the visitor over the active members of every variant
-/// (Cartesian product). Constrained to field_variant so that a user who also
-/// includes <variant> still gets an unambiguous overload; our constrained
-/// candidate is preferred over std::variant's unconstrained one.
+// -----------------------------------------------------------------------------
+// Non-member functions: visit
+// -----------------------------------------------------------------------------
+
+/**
+ * @brief Visits the active members of one or more `field_variant` objects.
+ *
+ * @details
+ * Dispatches over the Cartesian product of the active members. Constrained to
+ * `field_variant` so that a user who also includes `<variant>` still gets an
+ * unambiguous overload: this constrained candidate is preferred over
+ * `std::variant`'s unconstrained one.
+ */
 template <class Visitor, class... Variants>
 requires (sizeof...(Variants) > 0 && (field_variant_detail::is_field_variant<std::remove_cvref_t<Variants>>::value && ...))
 constexpr decltype(auto) visit(Visitor &&vis, Variants &&...values)
@@ -1014,6 +1066,10 @@ constexpr R visit(Visitor &&vis, Variants &&...values)
   }
 }
 } // namespace stdex
+
+// -----------------------------------------------------------------------------
+// std::hash specialization
+// -----------------------------------------------------------------------------
 
 namespace std
 {

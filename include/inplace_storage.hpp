@@ -34,13 +34,15 @@
 
 namespace stdex
 {
-/// Tag requesting that the elements' storage is left uninitialized.
-///
-/// It is a deliberately explicit, high-risk opt-in: the caller takes
-/// over lifetime management (construction of every element before
-/// the container is destroyed). Any exception or early return that
-/// leaves fewer than N elements constructed makes the container's
-/// destruction undefined behavior.
+/**
+ * @brief Tag requesting that the elements' storage be left uninitialized.
+ *
+ * @details
+ * It is a deliberately explicit, high-risk opt-in: the caller takes over
+ * lifetime management (construction of every element before the container is
+ * destroyed). Any exception or early return that leaves fewer than `N`
+ * elements constructed makes the container's destruction undefined behavior.
+ */
 struct uninitialized_t
 {
   explicit constexpr uninitialized_t() = default;
@@ -98,21 +100,26 @@ inline constexpr synth_three_way_fn synth_three_way {};
 #endif
 }
 
-/// Size policy: carriers the logical element count used by dynamically-sized
-/// inplace_storage consumers (inplace_vector).
+/// @brief Size policy that stores the logical element count.
+///
+/// Used by dynamically sized consumers such as `inplace_vector`.
 struct storage_size_base
 {
-  std::size_t size_ = 0;
+  std::size_t size_ = 0; ///< Number of live elements.
 };
 
-/// Size policy: nothing. Used by fixed-size consumers (inplace_array) where the
-/// element count is always exactly `N` and must not cost an extra word.
+/// @brief Size policy with no member.
+///
+/// Used by fixed-size consumers such as `inplace_array`, where the element
+/// count is always exactly `N` and must not cost an extra word.
 struct storage_no_size_base
 {
 };
 #if defined(__cpp_lib_start_lifetime) && __cpp_lib_start_lifetime >= 202603L
-/// C++26: std::start_lifetime() brings the array member into lifetime, so a
-/// union (which never constructs elements on its own) serves every element type.
+/// @brief Element holder backed by a union of `std::array<T, N>`.
+///
+/// `std::start_lifetime()` brings the array member into lifetime, so a union
+/// (which never constructs elements on its own) serves every element type.
 template <class T, std::size_t N>
 struct inplace_storage_holder
 {
@@ -126,15 +133,17 @@ struct inplace_storage_holder
   constexpr ~inplace_storage_holder() noexcept requires (!std::is_trivially_destructible_v<T>) {}
 };
 #else
-/// Pre-C++26 has no std::start_lifetime(); a strict compiler rejects constant
-/// evaluation of a union member whose lifetime was never started. Trivial
-/// elements therefore use a plain array member (byte-identical to the union of a
-/// single array, and constexpr-usable), while non-trivial elements keep the union
-/// so nothing is constructed before uninitialized_* runs.
-/// 
-// std::is_trivial() is deprecated in C++26 (P3247R2, "Deprecating the notion of
-// trivial types"); spell out its exact definition (trivially default constructible
-// && trivially copyable) so this branch stays warning-free if ever compiled as C++26.
+/// @brief Union-backed element holder used before C++26.
+///
+/// Without `std::start_lifetime()`, a strict compiler rejects constant
+/// evaluation of a union member whose lifetime was never started. The
+/// plain-array specialization below covers trivial `T`; this primary keeps the
+/// union for every other type, so nothing is constructed before
+/// `uninitialized_*` runs.
+///
+/// `std::is_trivial()` is deprecated in C++26 (P3247R2); the default argument
+/// spells out its definition as trivially default constructible and trivially
+/// copyable, so this branch stays warning-free if compiled as C++26.
 template <class T, std::size_t N,
           bool = std::is_trivially_default_constructible_v<T> && std::is_trivially_copyable_v<T>>
 struct inplace_storage_holder
@@ -148,6 +157,8 @@ struct inplace_storage_holder
   constexpr ~inplace_storage_holder() requires std::is_trivially_destructible_v<T> = default;
   constexpr ~inplace_storage_holder() noexcept requires (!std::is_trivially_destructible_v<T>) {}
 };
+
+/// @brief Plain-array element holder for trivial `T` before C++26.
 template <class T, std::size_t N>
 struct inplace_storage_holder<T, N, true>
 {
@@ -156,21 +167,51 @@ struct inplace_storage_holder<T, N, true>
 #endif
 } // namespace inplace_storage_detail
 
-/// Element buffer for union-backed storages. The bound is exactly N (N == 0 stays zero-capacity).
+/**
+ * @brief Element buffer for the in-place contiguous containers.
+ *
+ * @details
+ * The bound is exactly `N`; `N == 0` is a valid specialization that retains no
+ * storage. The size policy decides whether a logical element count is stored,
+ * and the holder leaves element construction and destruction to the derived
+ * container.
+ *
+ * @tparam SizePolicy Size policy: one that stores the logical count, or one
+ *         that omits it for fixed-size consumers.
+ * @tparam T Element type.
+ * @tparam N Maximum number of elements.
+ */
 template <class SizePolicy, class T, std::size_t N>
 struct inplace_storage;
 
+/**
+ * @brief Element buffer with room for exactly `N` elements.
+ *
+ * @details
+ * The derived container builds and destroys elements through `uninitialized_*`
+ * algorithms; the holder never runs an element constructor of its own.
+ * `begin()` and `end()` expose `std::array` iterators so debug builds get the
+ * standard library's iterator checking, while `data()` returns a raw `T *`.
+ *
+ * @tparam SizePolicy Size policy: one that stores the logical count, or one
+ *         that omits it for fixed-size consumers.
+ * @tparam T Element type.
+ * @tparam N Number of elements; must not be zero.
+ */
 template <class SizePolicy, class T, std::size_t N>
 requires (N != 0)
 struct inplace_storage<SizePolicy, T, N> : SizePolicy, inplace_storage_detail::inplace_storage_holder<T, N>
 {
 private:
-  /// Borrow std::array's iterators so debug builds get the standard library's
-  /// iterator checking on begin()/end(), which raw T* cannot provide.
-  /// data() still yields a raw T*, as std::array does.
+  // Borrows `std::array`'s iterators for checked debug iteration.
+  // `data()` still yields a raw `T *`, as `std::array` does.
   using array_type = std::array<T, N>;
 
 public:
+  // ---------------------------------------------------------------------------
+  // Types
+  // ---------------------------------------------------------------------------
+
   using value_type             = typename array_type::value_type;
   using pointer                = typename array_type::pointer;
   using const_pointer          = typename array_type::const_pointer;
@@ -182,6 +223,10 @@ public:
   using const_iterator         = typename array_type::const_iterator;
   using reverse_iterator       = typename array_type::reverse_iterator;
   using const_reverse_iterator = typename array_type::const_reverse_iterator;
+
+  // ---------------------------------------------------------------------------
+  // Special member functions
+  // ---------------------------------------------------------------------------
 
   constexpr inplace_storage() noexcept
   {
@@ -195,17 +240,24 @@ public:
   constexpr inplace_storage &operator=(inplace_storage const &) = default;
   constexpr inplace_storage &operator=(inplace_storage &&)      = default;
 
-  /// Lifetime is owned by the container, not by this storage.
-  ///
-  /// A storage subobject is destroyed while a derived constructor unwinds, at which point
-  /// only the prefix built so far is alive (and any backout has already destroyed it),
-  /// so destroying `size()` elements here would over-destroy.
-  /// Non-trivially destructible T therefore only needs a destructor that exists (the union's
-  /// implicit one is deleted) and does nothing; the container destroys elements.
+  /**
+   * @brief Destroys the storage without destroying any element.
+   *
+   * @note
+   * A storage subobject is destroyed while a derived constructor unwinds, at
+   * which point only the prefix built so far is alive (and any backout has
+   * already destroyed it), so destroying `size()` elements here would
+   * over-destroy. A non-trivially destructible `T` therefore only needs a
+   * destructor that exists (the union's implicit one is deleted) and does
+   * nothing; the container destroys its elements.
+  */
   constexpr ~inplace_storage() requires std::is_trivially_destructible_v<T> = default;
-  constexpr ~inplace_storage() noexcept requires (!std::is_trivially_destructible_v<T>) {} // don't call std::destory_n
+  constexpr ~inplace_storage() noexcept requires (!std::is_trivially_destructible_v<T>) {} // deliberately no std::destroy_n
 
-  // ---------- element access ----------
+  // ---------------------------------------------------------------------------
+  // Element access
+  // ---------------------------------------------------------------------------
+
   [[nodiscard]] constexpr reference operator[] (size_type const index) noexcept
   {
     assert(index < size());
@@ -258,7 +310,10 @@ public:
   [[nodiscard]] constexpr value_type const *data() const noexcept { return this->elements_.data(); }
 
 
-  // ---------- capacity ----------
+  // ---------------------------------------------------------------------------
+  // Capacity
+  // ---------------------------------------------------------------------------
+
   constexpr bool empty() const noexcept { return size() == 0; }
   [[nodiscard]] static constexpr size_type max_size() noexcept { return N; }
   [[nodiscard]] constexpr size_type size() const noexcept
@@ -270,9 +325,13 @@ public:
     }
   }
 
-  // ---------- iterators ----------
-  // The live range is [0, size()): inplace_array has size() == N, inplace_vector
-  // size() <= N, so both consumers reuse these (end() stops at size(), never N).
+  // ---------------------------------------------------------------------------
+  // Iterators
+  // ---------------------------------------------------------------------------
+
+  // The live range is `[0, size())`: `inplace_array` has `size() == N` and
+  // `inplace_vector` has `size() <= N`, so both consumers reuse these
+  // iterators (`end()` stops at `size()`, never `N`).
   [[nodiscard]] constexpr iterator begin() noexcept { return this->elements_.begin(); }
   [[nodiscard]] constexpr const_iterator begin() const noexcept { return this->elements_.begin(); }
   [[nodiscard]] constexpr iterator end() noexcept { return this->elements_.begin() + static_cast<difference_type>(size()); }
@@ -286,7 +345,10 @@ public:
   [[nodiscard]] constexpr const_reverse_iterator crbegin() const noexcept { return rbegin(); }
   [[nodiscard]] constexpr const_reverse_iterator crend() const noexcept { return rend(); }
 
-  // ---------- comparison ----------
+  // ---------------------------------------------------------------------------
+  // Comparison
+  // ---------------------------------------------------------------------------
+
   friend constexpr bool operator== (inplace_storage const &lhs, inplace_storage const &rhs)
   requires std::equality_comparable<value_type>
   {
@@ -302,13 +364,28 @@ public:
 
 };
 
+/**
+ * @brief Element buffer specialization with no storage.
+ *
+ * @details
+ * This specialization is used when `N == 0`, so no element can be returned:
+ * `at()` throws `std::out_of_range`, the unchecked accessors assert in debug
+ * builds (undefined behavior otherwise), and the iterators are null pointers.
+ *
+ * @tparam SizePolicy Size policy: one that stores the logical count, or one
+ *         that omits it for fixed-size consumers.
+ * @tparam T Element type.
+ */
 template <class SizePolicy, class T>
 struct inplace_storage<SizePolicy, T, 0> : SizePolicy
 {
 public:
-  /// No storage is retained, so iterators degrade to raw pointers over nothing.
-  /// std::array<T, 0>'s iterator is a class type on some standard libraries and
-  /// cannot be built from nullptr, hence these aliases are spelled directly.
+  // ---------------------------------------------------------------------------
+  // Types
+  // ---------------------------------------------------------------------------
+
+  // Spell the aliases directly: `std::array<T, 0>`'s iterator is a class type
+  // on some standard libraries and cannot be built from `nullptr`.
   using value_type             = T;
   using pointer                = T *;
   using const_pointer          = T const *;
@@ -321,10 +398,17 @@ public:
   using reverse_iterator       = std::reverse_iterator<T *>;
   using const_reverse_iterator = std::reverse_iterator<T const *>;
 
+  // ---------------------------------------------------------------------------
+  // Special member functions
+  // ---------------------------------------------------------------------------
+
   constexpr inplace_storage() noexcept  = default;
   constexpr ~inplace_storage() noexcept = default;
 
-  // ---------- element access ----------
+  // ---------------------------------------------------------------------------
+  // Element access
+  // ---------------------------------------------------------------------------
+
   [[nodiscard]] constexpr reference operator[] (size_type) noexcept
   {
     assert(false && "operator[] on zero-capacity storage");
@@ -374,7 +458,10 @@ public:
   [[nodiscard]] constexpr value_type *data() noexcept { return nullptr; }
   [[nodiscard]] constexpr value_type const *data() const noexcept { return nullptr; }
 
-  // ---------- capacity ----------
+  // ---------------------------------------------------------------------------
+  // Capacity
+  // ---------------------------------------------------------------------------
+
   constexpr bool empty() const noexcept { return true; }
   [[nodiscard]] static constexpr size_type max_size() noexcept { return 0; }
   [[nodiscard]] constexpr size_type size() const noexcept
@@ -386,7 +473,10 @@ public:
     }
   }
 
-  // ---------- iterators ----------
+  // ---------------------------------------------------------------------------
+  // Iterators
+  // ---------------------------------------------------------------------------
+
   [[nodiscard]] constexpr iterator begin() noexcept { return nullptr; }
   [[nodiscard]] constexpr const_iterator begin() const noexcept { return nullptr; }
   [[nodiscard]] constexpr iterator end() noexcept { return nullptr; }
@@ -400,7 +490,10 @@ public:
   [[nodiscard]] constexpr const_reverse_iterator crbegin() const noexcept { return rbegin(); }
   [[nodiscard]] constexpr const_reverse_iterator crend() const noexcept { return rend(); }
 
-  // ---------- comparison ----------
+  // ---------------------------------------------------------------------------
+  // Comparison
+  // ---------------------------------------------------------------------------
+
   friend constexpr bool operator== (inplace_storage const &lhs, inplace_storage const &rhs)
   requires std::equality_comparable<value_type>
   {

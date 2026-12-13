@@ -47,11 +47,13 @@ namespace stdex
 {
 namespace inline_storage_detail
 {
-/// `synth-three-way`: use `<=>` when available, otherwise synthesize a
-/// `weak_ordering` from `<` (the standard algorithms' rule, also used by
-/// std::vector and std::inplace_vector). It lives beside inline_storage so any
-/// inline_storage-based container shares one definition instead of rolling its
-/// own; derived types reach it through `base::synth_three_way`.
+/// @brief `synth-three-way`: `<=>` when available, otherwise a synthesized
+/// `weak_ordering` from `<`.
+///
+/// This is the rule the standard algorithms use, and the one `std::vector` and
+/// `std::inplace_vector` follow. It lives here so every `inline_storage`-based
+/// container shares one definition; derived types reach it through
+/// `base::synth_three_way`.
 struct synth_three_way_fn
 {
   template <class L, class R>
@@ -68,6 +70,7 @@ struct synth_three_way_fn
 };
 } // namespace inline_storage_detail
 
+/** @brief Tag type selecting the heap-only `shrink_to_fit` overload. */
 struct stay_on_heap_t
 {
   explicit constexpr stay_on_heap_t() = default;
@@ -75,6 +78,28 @@ struct stay_on_heap_t
 
 inline constexpr stay_on_heap_t stay_on_heap {};
 
+/**
+ * @brief Allocator-aware storage for `N` inline elements with a heap fallback.
+ *
+ * @details
+ * The active block is either the inline buffer or one heap allocation;
+ * `size_` stores the element count in its upper bits and the heap/stack flag in
+ * the least significant bit. `promote_to_heap_` and `demote_to_stack_` switch
+ * between the two, and every operation that touches elements takes the
+ * allocator-aware path for heap storage and the plain path for the inline
+ * buffer.
+ *
+ * The public surface exposes raw `T *` observers even when `pointer` is a
+ * fancy pointer, so derived containers keep a contiguous-iterator interface.
+ * Copy and move construction and assignment are deleted: derived containers
+ * sequence the protected helpers themselves.
+ *
+ * @tparam T Element type; must be an object type with a non-throwing
+ *         destructor.
+ * @tparam N Number of elements held in the inline buffer; `0` sends every
+ *         element to the heap.
+ * @tparam Allocator Allocator type whose `value_type` is `T`.
+ */
 template <class T, std::size_t N, class Allocator = std::allocator<T>>
 struct inline_storage
 {
@@ -119,10 +144,13 @@ protected:
   static constexpr bool is_pocs_v         = allocator_traits::propagate_on_container_swap::value;
   static constexpr bool is_always_equal_v = allocator_traits::is_always_equal::value;
 
-  /// Shared synth-three-way comparator (see inline_storage_detail above).
-  /// Derived containers call `base::synth_three_way(a, b)` or pass it as the
-  /// comparator to get std::vector-style ordering for element types that only
-  /// provide `<`.
+  /**
+   * @brief Shared comparator that applies the synth-three-way rule.
+   * 
+   * Derived containers call `base::synth_three_way(a, b)` or pass it as the
+   * comparator to get `std::vector`-style ordering for element types that
+   * only provide `<`.
+   */
   static constexpr inline_storage_detail::synth_three_way_fn synth_three_way {};
 
   static constexpr bool allocators_equal_(allocator_type const &left, allocator_type const &right) noexcept
@@ -190,10 +218,13 @@ protected:
     constexpr void dismiss() noexcept { data_ = pointer {}; }
   };
 
-  /// Owns an already-constructed range inside current storage (nothing to
-  /// deallocate, unlike reallocation_guard): destroys it on unwind unless
-  /// dismissed. Covers discontiguous liveness that size_ cannot express, e.g.
-  /// the relocated tail in insert_counted_range_ before the gap is filled.
+  /**
+   * @brief Destroys a constructed range in current storage unless dismissed.
+   * 
+   * Unlike `reallocation_guard` there is nothing to deallocate. The guard
+   * covers discontiguous liveness that `size_` cannot express, such as the
+   * relocated tail in `insert_counted_range_` before the gap is filled.
+   */
   struct destruction_guard
   {
     value_type *constructed_first_;
@@ -1145,9 +1176,14 @@ public:
   [[nodiscard]] constexpr const_reverse_iterator crend() const noexcept { return rend(); }
 
 protected:
-  /// Stack and heap share the union: writing the first stack element
-  /// already clobbers heap_. Keep flag heap until commit so destroy
-  /// still uses the allocator path and the guard below can recover.
+  /**
+   * @brief Restores heap state if the transfer into the inline buffer throws.
+   * 
+   * The inline buffer and the heap block share a union, so writing the first
+   * element already clobbers `heap_`. The flag stays on heap until the
+   * transfer commits, which keeps destruction on the allocator path, and this
+   * guard rebuilds the heap block on unwind.
+   */
   struct heap_restore_guard
   {
     inline_storage *self_;
@@ -1247,7 +1283,7 @@ public:
     }
   }
 
-  /// inline_capacity == 0 keeps storage: reset == clear
+  /** @brief inline_capacity == 0 keeps storage: reset == clear */
   constexpr void reset() noexcept
   {
     destroy_elements_unchecked_(data(), size());
@@ -1369,9 +1405,13 @@ public:
   }
 
 protected:
-  /// Postcondition: heap_ is active and the object is a valid empty heap
-  /// container (size() == 0, capacity() == 0). Callers that still need the old
-  /// count must save it first; stack elements must already be destroyed/moved.
+  /**
+   * @brief Activates `heap_` and leaves a valid empty heap container.
+   * 
+   * The postcondition is `size() == 0` and `capacity() == 0`. A caller that
+   * still needs the old count must save it first, and every element in the
+   * inline buffer must already be destroyed or moved out.
+   */
   constexpr void promote_to_heap_() noexcept
   requires (inline_capacity != 0)
   {
@@ -1381,9 +1421,12 @@ protected:
     set_size_(size_type {}, heap_flag);
   }
 
-  /// Postcondition: stack_ is active and the object is a valid empty stack
-  /// container (size() == 0). The caller publishes the count after constructing
-  /// the elements in stack storage.
+  /**
+   * @brief Activates `stack_` and leaves a valid empty inline container.
+   * 
+   * The postcondition is `size() == 0`; the caller publishes the count after
+   * constructing the elements in the inline buffer.
+   */
   constexpr void demote_to_stack_() noexcept
   requires (inline_capacity != 0)
   {
