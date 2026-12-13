@@ -26,7 +26,7 @@
 #include <span>        // std::span
 #include <type_traits> // std::remove_cvref_t, std::is_enum_v, std::make_unsigned_t, std::underlying_type_t
 #include <utility>     // std::make_index_sequence
-#include <version>
+#include <version>     // __cpp_lib_byteswap
 
 #if defined(_MSC_VER)
 #  include <intrin.h> // _byteswap_ushort, _byteswap_ulong, _byteswap_uint64
@@ -113,6 +113,11 @@ namespace stdex
 struct uint128_t;
 struct int128_t;
 
+// -----------------------------------------------------------------------------
+// Type traits
+// -----------------------------------------------------------------------------
+
+/** @brief Types that occupy exactly one byte. */
 template <class T>
 concept byte_like  =
     std::same_as<std::remove_cvref_t<T>, std::byte> ||
@@ -121,6 +126,7 @@ concept byte_like  =
     std::same_as<std::remove_cvref_t<T>, unsigned char> ||
     std::same_as<std::remove_cvref_t<T>, char8_t>;
 
+/** @brief One-byte scalars accepted by the byte-wise readers below. */
 template <class T>
 concept byte_sized_scalar =
     byte_like<T> ||
@@ -129,6 +135,11 @@ concept byte_sized_scalar =
     (std::is_enum_v<std::remove_cvref_t<T>> &&
      sizeof(std::remove_cvref_t<T>) == 1);
 
+/**
+ * @brief Maps a bit width to the unsigned integer type that carries it.
+ *
+ * Only 8, 16, 32, 64, and 128 are defined.
+ */
 template <std::size_t>
 struct unsigned_of_bits;
 
@@ -138,9 +149,15 @@ template <> struct unsigned_of_bits<32> { using type = std::uint32_t; };
 template <> struct unsigned_of_bits<64> { using type = std::uint64_t; };
 template <> struct unsigned_of_bits<128> { using type = uint128_t; };
 
+/** @brief Type `unsigned_of_bits` maps to, for a bit width given directly. */
 template <std::size_t Bits>
 using unsigned_of_bits_t = typename unsigned_of_bits<Bits>::type;
 
+/**
+ * @brief Maps a bit width to the signed integer type that carries it.
+ *
+ * Only 8, 16, 32, 64, and 128 are defined.
+ */
 template <std::size_t>
 struct signed_of_bits;
 
@@ -150,9 +167,21 @@ template <> struct signed_of_bits<32> { using type = std::int32_t; };
 template <> struct signed_of_bits<64> { using type = std::int64_t; };
 template <> struct signed_of_bits<128> { using type = int128_t; };
 
+/** @brief Type `signed_of_bits` maps to, for a bit width given directly. */
 template <std::size_t Bits>
 using signed_of_bits_t = typename signed_of_bits<Bits>::type;
 
+/**
+ * @brief Unsigned integer of the same width as `T`.
+ *
+ * `bool` maps to `std::uint8_t`, enums to the unsigned form of their
+ * underlying type, floating-point types to an integer of the same width, and
+ * `int128_t` to `uint128_t`. Every operation in this header converts through
+ * this trait.
+ *
+ * A floating-point type maps through `unsigned_of_bits`, so its width must be
+ * 8, 16, 32, 64, or 128 bits.
+ */
 template <class T>
 struct unsigned_equivalent;
 
@@ -168,6 +197,12 @@ struct unsigned_equivalent<T>
   using type = std::make_unsigned_t<T>;
 };
 
+/**
+ * @brief `std::make_unsigned_t` with `bool` widened to `std::uint8_t`.
+ *
+ * `std::make_unsigned_t<bool>` is ill-formed, but a one-byte enum can have
+ * `bool` as its underlying type.
+ */
 template <class T, bool = std::same_as<T, bool>>
 struct unsigned_of_underlying
 {
@@ -207,6 +242,7 @@ struct unsigned_equivalent<int128_t>
   using type = uint128_t;
 };
 
+/** @brief `unsigned_equivalent` with references and cv-qualifiers removed. */
 template <class T>
 using unsigned_equivalent_t = typename unsigned_equivalent<std::remove_cvref_t<T>>::type;
 
@@ -220,6 +256,7 @@ constexpr UInt byteswap_impl(UInt value, std::index_sequence<I...>)
   return result;
 }
 
+/// @brief Swaps adjacent groups of `2^I` bits; one stage of the bit-reversal network.
 template <std::unsigned_integral UInt, std::size_t I>
 constexpr UInt swap_adjacent_bit_groups(UInt value) noexcept
 {
@@ -317,6 +354,7 @@ template <class T>
   }
 }
 
+/// @brief Whether a shift count is negative.
 template <class S>
 [[nodiscard]] constexpr bool is_negative_count(S const count) noexcept
 {
@@ -327,6 +365,10 @@ template <class S>
   }
 }
 
+/// @brief Magnitude of a shift count as `std::uint64_t`.
+///
+/// The arithmetic is done in the unsigned type so that the most negative
+/// count does not overflow.
 template <class S>
 [[nodiscard]] constexpr std::uint64_t count_magnitude(S const count) noexcept
 {
@@ -340,6 +382,10 @@ template <class S>
   }
 }
 
+/// @brief Count types accepted by `shl`, `shr`, `rotl`, and `rotr`.
+///
+/// Capped at 64 bits so the magnitude fits in `std::uint64_t`; `bool` and the
+/// 128-bit types are excluded.
 template <class T>
 concept bit_shift_count = std::integral<std::remove_cvref_t<T>> &&
                           !std::same_as<std::remove_cvref_t<T>, bool> &&
@@ -347,9 +393,20 @@ concept bit_shift_count = std::integral<std::remove_cvref_t<T>> &&
                           !(std::same_as<std::remove_cvref_t<T>, uint128_t> || std::same_as<std::remove_cvref_t<T>, int128_t>);
 } // namespace bit_detail
 
+/** @brief Width of `T` in bits, i.e. `sizeof(T) * CHAR_BIT`. */
 template <class T>
 inline constexpr int bit_size = static_cast<int>(sizeof(T) * CHAR_BIT);
 
+// -----------------------------------------------------------------------------
+// Bit queries
+// -----------------------------------------------------------------------------
+
+/**
+ * @brief Operand types accepted by the bit queries and manipulations.
+ *
+ * Integral, enum, `uint128_t`, and `int128_t`, excluding `bool`. Operands are
+ * read as their two's-complement bit pattern.
+ */
 template <class T>
 concept bit_operand = (std::integral<T> || std::is_enum_v<T> ||
                        std::same_as<T, uint128_t> || std::same_as<T, int128_t>) &&
@@ -433,6 +490,10 @@ template <bit_operand T>
 {
   return bit_size<T> - countl_zero(value);
 }
+
+// -----------------------------------------------------------------------------
+// Bit manipulation
+// -----------------------------------------------------------------------------
 
 template <bit_operand T>
 [[nodiscard]] constexpr T bit_floor(T const value) noexcept
@@ -633,6 +694,13 @@ template <bit_operand T>
   return n == bit_size<T> ? 0u : static_cast<std::size_t>(n);
 }
 
+/**
+ * @brief Whether every bit of the object representation is zero.
+ *
+ * @note Compares the representation rather than the value, so `-0.0` is not
+ *       all bits zero, and padding bits make the result unspecified for types that
+ *       have them.
+ */
 template <class T>
 requires (std::is_trivially_copyable_v<T> && !std::is_member_pointer_v<T> && !std::is_array_v<T>)
 [[nodiscard]] constexpr bool is_all_bits_zero(T const &val) noexcept
@@ -743,6 +811,10 @@ requires ((std::integral<T> || std::is_enum_v<T> || std::same_as<T, uint128_t> |
   }
 }
 
+// -----------------------------------------------------------------------------
+// Byte and endian helpers
+// -----------------------------------------------------------------------------
+
 template <byte_sized_scalar T>
 [[nodiscard]] constexpr std::uint8_t byte_value(T const value) noexcept
 {
@@ -766,10 +838,11 @@ constexpr std::uint64_t read64_le_unchecked(std::span<Byte const> const input, s
                 std::endian::native == std::endian::big,
                 "Unsupported native endianness: expected big or little.");
 
-  // memcpy is the only form MSVC lowers to a single unaligned load once this is
-  // inlined into the large hash path: both a braced-init-list and an element-wise
-  // loop get re-expanded to byte loads plus shifts there. memcpy is unusable
-  // during constant evaluation, which keeps the byte-wise loop for that path.
+  // memcpy is the only form MSVC lowers to a single unaligned load once this
+  // is inlined into the large hash path: both a braced-init-list and an
+  // element-wise loop get re-expanded to byte loads plus shifts there. memcpy
+  // is unusable during constant evaluation, which keeps the byte-wise loop for
+  // that path.
   if (std::is_constant_evaluated()) {
     std::array<std::uint8_t, sizeof(std::uint64_t)> buf {};
     for (std::size_t index = 0; index < buf.size(); ++index) {
@@ -803,6 +876,8 @@ constexpr std::uint32_t read32_le_unchecked(std::span<Byte const> const input, s
                 std::endian::native == std::endian::big,
                 "Unsupported native endianness: expected big or little.");
 
+  // Same trade-off as `read64_le_unchecked`: `memcpy` for codegen, a byte-wise
+  // loop for constant evaluation.
   if (std::is_constant_evaluated()) {
     std::array<std::uint8_t, sizeof(std::uint32_t)> buf {};
     for (std::size_t index = 0; index < buf.size(); ++index) {
