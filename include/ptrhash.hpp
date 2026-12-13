@@ -49,6 +49,21 @@
 #include "radix_sort.hpp"
 #include "uninitialized_buffer.hpp"
 
+/**
+ * @brief Bucket placement strategy.
+ *
+ * @details
+ * Define `STDEX_PTRHASH_USE_FIXED_SIZE_BUCKET_PLACEMENT` before including this
+ * header to use the fixed-size template specialization (`BucketSize = 1..8`).
+ * The fixed-size form emits one full copy of the pilot search per bucket size,
+ * which can read slightly better but costs more compile time and code size.
+ *
+ * The default (macro undefined) uses single-pass runtime-size placement: one
+   pass serves every bucket size, compiles one copy of the pilot search per
+   table, and is cheaper on compile time and instantiation budget.
+ */
+// #define STDEX_PTRHASH_USE_FIXED_SIZE_BUCKET_PLACEMENT
+
 namespace stdex
 {
 // -----------------------------------------------------------------------------
@@ -118,26 +133,6 @@ namespace ptr_hash_detail
 template <class hasher, class KeyType>
 concept key_hasher = std::regular_invocable<hasher const &, KeyType const &> &&
                      std::convertible_to<std::invoke_result_t<hasher const &, KeyType const &>, std::uint64_t>;
-
-template <class Alloc>
-concept standard_allocator =
-    requires { typename Alloc::value_type; } &&
-    requires (Alloc a, typename std::allocator_traits<Alloc>::size_type n, typename std::allocator_traits<Alloc>::pointer p) {
-      requires std::copy_constructible<Alloc>;
-      requires std::default_initializable<typename std::allocator_traits<Alloc>::pointer>;
-      {
-        p == typename std::allocator_traits<Alloc>::pointer {}
-      } -> std::convertible_to<bool>;
-      {
-        std::to_address(p)
-      } -> std::same_as<typename std::allocator_traits<Alloc>::value_type *>;
-      {
-        a.allocate(n)
-      } -> std::same_as<typename std::allocator_traits<Alloc>::pointer>;
-      {
-        a.deallocate(std::declval<typename std::allocator_traits<Alloc>::pointer>(), n)
-      } -> std::same_as<void>;
-    };
 
 template <std::size_t BitCount>
 class fixed_bitset
@@ -640,7 +635,7 @@ private:
 /// @brief Type bundle describing an allocator-backed layout.
 ///
 /// Every table is sized at runtime and allocated through `Allocator`.
-template <standard_allocator Allocator>
+template <class Allocator>
 struct heap_storage
 {
   using allocator_type = Allocator;
@@ -830,7 +825,7 @@ struct ptr_hash_options
   using storage_traits = ptr_hash_detail::ptr_hash_storage_traits<Policy, Args...>;
 };
 
-template <ptr_hash_detail::standard_allocator Allocator>
+template <class Allocator>
 using ptr_hash_heap_options = ptr_hash_options<ptr_hash_storage_policy::heap, Allocator>;
 
 template <std::size_t N> requires (N > 0)
@@ -1321,6 +1316,7 @@ private:
     }
   }
 
+#if defined(STDEX_PTRHASH_USE_FIXED_SIZE_BUCKET_PLACEMENT)
   /**
    * @brief Places a bucket at the first pilot whose slots are all free.
    *
@@ -1362,10 +1358,27 @@ private:
     }
     return false;
   }
+#endif // STDEX_PTRHASH_USE_FIXED_SIZE_BUCKET_PLACEMENT
 
+  /**
+   * @brief Places a bucket at the first pilot whose slots are all free.
+   *
+   * @details
+   * One pass serves every bucket size: the size is read from
+   * `bucket_hashes.size()` at run time. A fixed-size form (`BucketSize` as a
+   * template parameter) reads slightly better but emits one full copy of this
+   * pilot search per size, and every translation unit that instantiates
+   * `ptr_hash` pays for all eight. The build runs once per table, so the
+   * runtime bound costs nothing measurable while the instantiations do.
+   *
+   * The slots must also be pairwise distinct; marking them as they are claimed
+   * makes that check fall out of the same pass. Returns `false` when no pilot
+   * fits.
+   */
   [[nodiscard]] constexpr bool try_place_bucket_(bucket_index_type const bucket, bucket_placement_context &context)
   {
     std::span<std::uint64_t const> const bucket_hashes = context.bucket_hashes(bucket);
+#if defined(STDEX_PTRHASH_USE_FIXED_SIZE_BUCKET_PLACEMENT)
     switch (bucket_hashes.size()) {
     case 0  : return true;
     case 1  : return try_place_fixed_size_bucket_<1>(bucket, bucket_hashes.data(), context);
@@ -1378,6 +1391,9 @@ private:
     case 8  : return try_place_fixed_size_bucket_<8>(bucket, bucket_hashes.data(), context);
     default : break;
     }
+#else
+    if (bucket_hashes.empty()) return true;
+#endif 
 
     std::uint32_t const bucket_size = static_cast<std::uint32_t>(bucket_hashes.size());
     assert(context.slot_scratch.size() >= bucket_size);
