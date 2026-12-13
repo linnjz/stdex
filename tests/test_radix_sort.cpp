@@ -582,8 +582,8 @@ struct test_throwing_value
 };
 
 static_assert(std::same_as<test_fancy_alloc<uint32_t>::pointer, test_fancy_ptr<uint32_t>>);
-static_assert(stdex::radix_sort_detail::standard_allocator<test_fancy_alloc<uint32_t>>);
-static_assert(stdex::radix_sort_detail::standard_allocator<test_counting_alloc<uint32_t>>);
+static_assert(stdex::radix_sort_detail::radix_sort_allocator<test_fancy_alloc<uint32_t>>);
+static_assert(stdex::radix_sort_detail::radix_sort_allocator<test_counting_alloc<uint32_t>>);
 
 template <class It>
 concept accepts_default_radix_sort = requires (It first, It last) {

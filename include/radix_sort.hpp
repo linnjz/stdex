@@ -350,8 +350,8 @@ concept radix_sort_iterator =
 // Fancy pointers must be nullable, default-constructible, and support
 // std::to_address; `pointer{}` is the empty value tested by allocator_holder.
 template <typename Alloc>
-concept standard_allocator =
-    requires { typename Alloc::value_type; } &&
+concept radix_sort_allocator =
+    requires { typename std::allocator_traits<Alloc>::value_type; } &&
     requires (Alloc a, typename std::allocator_traits<Alloc>::size_type n, typename std::allocator_traits<Alloc>::pointer p) {
       requires std::copy_constructible<Alloc>;
       requires std::default_initializable<typename std::allocator_traits<Alloc>::pointer>;
@@ -362,17 +362,18 @@ concept standard_allocator =
         std::to_address(p)
       } -> std::same_as<typename std::allocator_traits<Alloc>::value_type *>;
       {
-        a.allocate(n)
+        std::allocator_traits<Alloc>::allocate(a, n)
       } -> std::same_as<typename std::allocator_traits<Alloc>::pointer>;
       {
-        a.deallocate(std::declval<typename std::allocator_traits<Alloc>::pointer>(), n)
+        std::allocator_traits<Alloc>::deallocate(a, p, n)
       } -> std::same_as<void>;
     };
 
 template <typename Alloc, typename T>
-concept standard_allocator_for = standard_allocator<Alloc> && std::same_as<typename Alloc::value_type, T>;
+concept radix_sort_allocator_for = radix_sort_allocator<Alloc> &&
+                                   std::same_as<typename std::allocator_traits<Alloc>::value_type, T>;
 
-template <standard_allocator Alloc>
+template <radix_sort_allocator Alloc>
 class allocator_holder
 {
   using allocator_traits = std::allocator_traits<Alloc>;
@@ -1055,7 +1056,7 @@ struct radix_sort_impl_dispatcher<RadixTraits, RandIter, Projection>
 
   /// Entry point: builds histogram, computes prefix sums, scatters all passes.
   /// Always leaves the sorted result in the original array.
-  template <standard_allocator_for<std::iter_value_t<RandIter>> Allocator>
+  template <radix_sort_allocator_for<std::iter_value_t<RandIter>> Allocator>
   static constexpr void sort(value_t *RADIX_SORT_RESTRICT data, std::size_t const n, Projection proj, Allocator const &allocator)
   {
     auto *const original = data;
@@ -1277,7 +1278,7 @@ struct radix_sort_impl_dispatcher<RadixTraits, RandIter, Projection>
 
   /// Entry point: first-pass scan, then recursive MSD partitioning.
   /// Always leaves the sorted result in the original array.
-  template <standard_allocator_for<std::iter_value_t<RandIter>> Allocator>
+  template <radix_sort_allocator_for<std::iter_value_t<RandIter>> Allocator>
   requires (RadixTraits::sort_stability == radix_sort_stability::stable)
   static constexpr void sort(value_t *RADIX_SORT_RESTRICT data, std::size_t const n, Projection proj, Allocator const &allocator)
   {
@@ -1649,7 +1650,7 @@ struct radix_sort_impl_dispatcher<RadixTraits, RandIter, Projection>
 
   /// Entry point (parallel LSD). Same algorithm as LSD+seq; uses per-thread
   /// histograms and prefix_sum merging for parallel passes.
-  template <standard_allocator_for<std::iter_value_t<RandIter>> Allocator>
+  template <radix_sort_allocator_for<std::iter_value_t<RandIter>> Allocator>
   static void sort(value_t *RADIX_SORT_RESTRICT data, std::size_t const n, Projection proj, Allocator const &allocator)
   {
     auto *const original = data;
@@ -1824,7 +1825,7 @@ struct radix_sort_impl_dispatcher<RadixTraits, RandIter, Projection>
 
   /// Entry point (parallel MSD). Same as MSD+seq with parallel first-pass
   /// scan; recursion falls back to sequential once inside a parallel region.
-  template <standard_allocator_for<std::iter_value_t<RandIter>> Allocator>
+  template <radix_sort_allocator_for<std::iter_value_t<RandIter>> Allocator>
   static void sort(value_t *RADIX_SORT_RESTRICT data, std::size_t const n, Projection proj, Allocator const &allocator)
   {
     std::size_t const threads    = ::omp_in_parallel() ? std::size_t { 1 } : static_cast<std::size_t>(::omp_get_max_threads());
@@ -2003,8 +2004,8 @@ template <
     unsigned_integral_projection<std::iter_value_t<RandIter>> Projection,
     typename... Args>
 requires (sizeof...(Args) <= 1) &&
-         (sizeof...(Args) == 0 ||                      // unstable no allocator
-          radix_sort_detail::standard_allocator_for<   // stable with allocator
+         (sizeof...(Args) == 0 ||                        // unstable no allocator
+          radix_sort_detail::radix_sort_allocator_for<   // stable with allocator
               std::remove_cvref_t<std::tuple_element_t<0, std::tuple<Args...>>>,
               std::iter_value_t<RandIter>>)
 constexpr void radix_sort_impl(RandIter first, RandIter last, Projection proj, Args &&...args)
@@ -2084,7 +2085,7 @@ constexpr void radix_sort_impl(RandIter first, RandIter last, Projection proj, A
  *                      (e.g. `std::vector<bool>` / `std::deque<bool>`) are also
  *                      supported.
  * @tparam KeyMap        A callable `value_t -> arithmetic` (default: identity).
- * @tparam Allocator     Allocator type (must satisfy `standard_allocator`;
+ * @tparam Allocator     Allocator type (must satisfy `radix_sort_allocator`;
  *                      its `pointer` may be a fancy pointer). Fancy pointers
  *                      must be default-constructible, comparable to `{}`, and
  *                      support `std::to_address`.
@@ -2108,7 +2109,7 @@ template <
     radix_sort_options RadixOptions,
     radix_sort_detail::radix_sort_iterator RandIter,
     radix_sort_detail::arithmetic_key_map<std::iter_value_t<RandIter>> KeyMap = radix_key_identity_fn,
-    radix_sort_detail::standard_allocator_for<std::iter_value_t<RandIter>> Allocator = std::allocator<std::iter_value_t<RandIter>>>
+    radix_sort_detail::radix_sort_allocator_for<std::iter_value_t<RandIter>> Allocator = std::allocator<std::iter_value_t<RandIter>>>
 constexpr void stable_radix_sort(RandIter first, RandIter last, KeyMap key_map = {}, Allocator const &allocator = {})
 {
   using value_t = std::iter_value_t<RandIter>;
@@ -2190,7 +2191,7 @@ constexpr void stable_radix_sort(RandIter first, RandIter last, KeyMap key_map, 
 template <
     radix_sort_detail::radix_sort_iterator RandIter,
     radix_sort_detail::arithmetic_key_map<std::iter_value_t<RandIter>> KeyMap        = radix_key_identity_fn,
-    radix_sort_detail::standard_allocator_for<std::iter_value_t<RandIter>> Allocator = std::allocator<std::iter_value_t<RandIter>>>
+    radix_sort_detail::radix_sort_allocator_for<std::iter_value_t<RandIter>> Allocator = std::allocator<std::iter_value_t<RandIter>>>
 constexpr void stable_radix_sort(RandIter first, RandIter last, KeyMap key_map = {}, Allocator const &allocator = {})
 {
   constexpr radix_sort_options options {};
