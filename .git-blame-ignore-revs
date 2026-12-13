@@ -1,0 +1,22 @@
+# Commits listed here are skipped by `git blame` and by GitHub's blame view.
+#
+# Add a commit only when it makes no behavioral change: comment-only edits,
+# pure formatting, whitespace, or file moves. Never add a commit that changes
+# compiled output or test results.
+#
+# Enable locally for this repository:
+#     git config blame.ignoreRevsFile .git-blame-ignore-revs
+#
+# Append a hash after the commit lands on the default branch:
+#     git log -1 --format=%H -- include >> .git-blame-ignore-revs
+#
+# GitHub reads this file from the default branch automatically; the web blame
+# view needs no configuration.
+#
+# Format: one full 40-character commit hash per line. Comments must occupy
+# their own line; a trailing comment after a hash is not supported.
+#
+# --- comment normalization ----------------------
+
+# refactor(all): apply doxygen comment style to all headers
+53007a030310a6e203da07ad5138983c340c8d87

@@ -144,11 +144,8 @@ constexpr void fixed_string_copy(charT (&out)[Size], It first, S last) noexcept
  * @tparam N Capacity; the buffer is `charT[N + 1]` with `data()[N] == charT{}`.
  */
 template <std::integral charT, std::size_t N>
-class basic_fixed_string
+struct basic_fixed_string
 {
-public:
-  /** @brief Underlying character buffer, size N + 1; data()[N] == charT{}. */
-  charT data_[N + 1];
 
   // ---------------------------------------------------------------------------
   // Types
@@ -165,6 +162,9 @@ public:
   using reverse_iterator       = const_reverse_iterator;
   using size_type              = std::size_t;
   using difference_type        = std::ptrdiff_t;
+
+  /** @brief Underlying character buffer, size N + 1; data()[N] == charT{}. */
+  charT data_[N + 1];
 
   // ---------------------------------------------------------------------------
   // Special member functions
