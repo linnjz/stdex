@@ -71,12 +71,16 @@
 // compile time ("requires target feature 'avx2'"); they are excluded here and
 // keep the __AVX2__/__SSSE3__ compile-time paths (their runtime-dispatch
 // spelling would be __attribute__((target(...))), deliberately not used here).
+
+#pragma push_macro("STDEX_MSVC_RT_INSTRUCTION_SET_ARCHITECTURE_DISPATCH")
+#undef STDEX_MSVC_RT_INSTRUCTION_SET_ARCHITECTURE_DISPATCH
+
 #if defined(_MSC_VER) && !defined(__clang__) \
     && (defined(_M_X64) || defined(_M_AMD64) || (defined(_M_IX86) && _M_IX86_FP >= 2))
 /**
  * @brief Whether the x86/x64 MSVC build selects SSSE3/AVX2 at run time.
  */
-#  define STDEX_MSVC_RT_INSTRUCTION_SET_ARCHITECTURE_DISPATCH_ 1
+#  define STDEX_MSVC_RT_INSTRUCTION_SET_ARCHITECTURE_DISPATCH 1
 #endif
 
 #include "inline_storage.hpp"
@@ -912,7 +916,7 @@ private:
     return true;
   }
 
-#if defined(STDEX_MSVC_RT_INSTRUCTION_SET_ARCHITECTURE_DISPATCH_)
+#if defined(STDEX_MSVC_RT_INSTRUCTION_SET_ARCHITECTURE_DISPATCH)
   // MSVC exposes no SSSE3/AVX2 step through __isa_available (its enum is
   // X86/SSE2/SSE42/AVX/ENFSTRG/AVX2/AVX512 only), so probe CPUID directly.
   // Cached process-wide; both helpers run before any vector instruction.
@@ -943,13 +947,13 @@ private:
   }
 #endif
 
-#if defined(__AVX2__) || defined(__SSSE3__) || defined(STDEX_MSVC_RT_INSTRUCTION_SET_ARCHITECTURE_DISPATCH_) || \
+#if defined(__AVX2__) || defined(__SSSE3__) || defined(STDEX_MSVC_RT_INSTRUCTION_SET_ARCHITECTURE_DISPATCH) || \
     ((defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(__ARM_BIG_ENDIAN) && defined(__ARM_ARCH_ISA_A64))
   // Nibble-shuffle popcount over whole-block bytes; the caller keeps the masked
   // tail scalar. AVX2 implies SSSE3 on GCC/Clang (signalled via __AVX2__); on
   // MSVC neither macro ever appears (default /O2), so the widest available
   // width is picked at run time (see ssse3/avx2_available_ above).
-#  if defined(__AVX2__) || defined(STDEX_MSVC_RT_INSTRUCTION_SET_ARCHITECTURE_DISPATCH_)
+#  if defined(__AVX2__) || defined(STDEX_MSVC_RT_INSTRUCTION_SET_ARCHITECTURE_DISPATCH)
   // Drains 32B chunks, advancing (b, n); the horizontal sum is the caller's.
   static void count_shuffle32_(unsigned char const *&b, size_type &n, __m256i &acc) noexcept
   {
@@ -978,7 +982,7 @@ private:
     return static_cast<size_type>(lanes[0] + lanes[1] + lanes[2] + lanes[3]);
   }
 #  endif
-#  if defined(__AVX2__) || defined(__SSSE3__) || defined(STDEX_MSVC_RT_INSTRUCTION_SET_ARCHITECTURE_DISPATCH_)
+#  if defined(__AVX2__) || defined(__SSSE3__) || defined(STDEX_MSVC_RT_INSTRUCTION_SET_ARCHITECTURE_DISPATCH)
   // Drains 16B chunks, advancing (b, n); the horizontal sum is the caller's.
   static void count_shuffle16_(unsigned char const *&b, size_type &n, __m128i &acc) noexcept
   {
@@ -1019,7 +1023,7 @@ private:
       count_shuffle16_(b, n, acc);
       total += horiz_sum128_(acc);
     }
-#  elif defined(STDEX_MSVC_RT_INSTRUCTION_SET_ARCHITECTURE_DISPATCH_)
+#  elif defined(STDEX_MSVC_RT_INSTRUCTION_SET_ARCHITECTURE_DISPATCH)
     if (avx2_available_()) {
       __m256i acc;
       count_shuffle32_(b, n, acc);
@@ -1056,7 +1060,7 @@ private:
     size_type const full = bit_size / bits_per_block;
     size_type total      = size_type { 0 };
     if (!std::is_constant_evaluated()) {
-#if defined(__AVX2__) || defined(__SSSE3__) || defined(STDEX_MSVC_RT_INSTRUCTION_SET_ARCHITECTURE_DISPATCH_) || \
+#if defined(__AVX2__) || defined(__SSSE3__) || defined(STDEX_MSVC_RT_INSTRUCTION_SET_ARCHITECTURE_DISPATCH) || \
     ((defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(__ARM_BIG_ENDIAN) && defined(__ARM_ARCH_ISA_A64))
       // Same sub-vector gate idea as any_blocks_, but count's shuffle setup
       // plus the horizontal lane sum break even later (~150-200B measured);
@@ -3010,6 +3014,4 @@ private:
 
 #endif // defined(__cpp_lib_format) && __cpp_lib_format >= 202110L && defined(__cpp_lib_format_ranges) && __cpp_lib_format_ranges >= 202207L
 
-#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_AMD64) || (defined(_M_IX86) && _M_IX86_FP >= 2))
-#undef STDEX_MSVC_RT_INSTRUCTION_SET_ARCHITECTURE_DISPATCH_
-#endif
+#pragma pop_macro("STDEX_MSVC_RT_INSTRUCTION_SET_ARCHITECTURE_DISPATCH")

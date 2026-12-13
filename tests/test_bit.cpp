@@ -343,7 +343,16 @@ struct wide_no_default
 };
 
 constexpr auto wide_no_default_zero_bytes = std::array<unsigned char, sizeof(wide_no_default)> {};
-constexpr auto wide_no_default_zeroed     = std::bit_cast<wide_no_default>(wide_no_default_zero_bytes);
+
+#if defined(_MSC_VER) && !defined(__clang__) && (!defined(_MSVC_LANG) || _MSVC_LANG <= 202002L)
+// MSVC's constexpr interpreter rejects a function whose return type has no
+// default constructor before C++23, so `std::bit_cast` cannot be wrapped in a
+// constant expression there. The intrinsic is usable when it initialises the
+// variable directly.
+constexpr auto wide_no_default_zeroed = __builtin_bit_cast(wide_no_default, wide_no_default_zero_bytes);
+#else
+constexpr auto wide_no_default_zeroed = std::bit_cast<wide_no_default>(wide_no_default_zero_bytes);
+#endif
 
 static_assert(stdex::to_unsigned(stdex::int128_t::from_i64(-1)) == ~stdex::uint128_t {});
 static_assert(stdex::to_unsigned(std::int8_t { -1 }) == std::uint8_t { 0xFF });

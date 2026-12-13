@@ -516,11 +516,11 @@ struct traits
 
 private:
   /// Reflected enumerators in declaration order.
-  static constexpr auto enumerators = std::define_static_array(std::meta::enumerators_of(^^E));
+  static constexpr auto enumerators_ = std::define_static_array(std::meta::enumerators_of(^^E));
 
 public:
   /// Number of reflected enumerators.
-  static constexpr std::size_t count = enumerators.size();
+  static constexpr std::size_t count = enumerators_.size();
 
 private:
   /// Derived metadata, computed once during constant evaluation.
@@ -570,11 +570,11 @@ private:
 
     template for (constexpr auto I : std::views::iota(0zu, count))
     {
-      constexpr E value = std::meta::extract<E>(enumerators[I]);
+      constexpr E value = std::meta::extract<E>(enumerators_[I]);
 
       d.values[I] = value;
 #if STDEX_ENUMS_NAME_MODE == 0
-      d.names[I] = std::meta::identifier_of(enumerators[I]);
+      d.names[I] = std::meta::identifier_of(enumerators_[I]);
 #endif
 
       auto const bits = static_cast<unsigned_type>(std::to_underlying(value));
@@ -603,7 +603,7 @@ private:
       }
 
 #if STDEX_ENUMS_NAME_MODE != 0
-      blob_size += std::meta::identifier_of(enumerators[I]).size();
+      blob_size += std::meta::identifier_of(enumerators_[I]).size();
 #endif
     }
 
@@ -616,7 +616,7 @@ private:
       {
         blob += scope.prefix;
         blob += "::";
-        blob += std::meta::identifier_of(enumerators[I]);
+        blob += std::meta::identifier_of(enumerators_[I]);
       }
 
       char const *base = std::define_static_string(blob);
@@ -626,7 +626,7 @@ private:
       std::size_t offset = 0;
       template for (constexpr auto I : std::views::iota(0zu, count))
       {
-        constexpr auto identifier = std::meta::identifier_of(enumerators[I]);
+        constexpr auto identifier = std::meta::identifier_of(enumerators_[I]);
         d.names[I]                = std::string_view {
           base + offset,
           unqualified_offset + identifier.size()
@@ -770,14 +770,14 @@ public:
    * assignment terse; the destination type is still `flags<E>`, never `E`.
    */
   constexpr flags(E value) noexcept
-      : bits_ { to_bits(value) }
+      : bits_ { static_cast<unsigned_type>(std::to_underlying(value)) }
   {
   }
 
   constexpr flags(std::initializer_list<E> values) noexcept
   {
     for (auto const value : values) {
-      bits_ |= to_bits(value);
+      bits_ |= static_cast<unsigned_type>(std::to_underlying(value));
     }
   }
 
@@ -838,7 +838,7 @@ public:
 
   [[nodiscard]] constexpr bool test(E flag) const noexcept
   {
-    auto const mask = to_bits(flag);
+    auto const mask = static_cast<unsigned_type>(std::to_underlying(flag));
     return (bits_ & mask) == mask;
   }
 
@@ -849,7 +849,7 @@ public:
 
   [[nodiscard]] constexpr bool test_any(E flag) const noexcept
   {
-    return (bits_ & to_bits(flag)) != unsigned_type { 0 };
+    return (bits_ & static_cast<unsigned_type>(std::to_underlying(flag))) != unsigned_type { 0 };
   }
 
   [[nodiscard]] constexpr bool test_any(flags set) const noexcept
@@ -864,9 +864,9 @@ public:
   constexpr flags &set(E flag, bool value = true) noexcept
   {
     if (value) {
-      bits_ |= to_bits(flag);
+      bits_ |= static_cast<unsigned_type>(std::to_underlying(flag));
     } else {
-      bits_ &= static_cast<unsigned_type>(~to_bits(flag));
+      bits_ &= static_cast<unsigned_type>(~static_cast<unsigned_type>(std::to_underlying(flag)));
     }
     return *this;
   }
@@ -875,7 +875,7 @@ public:
 
   constexpr flags &flip(E flag) noexcept
   {
-    bits_ ^= to_bits(flag);
+    bits_ ^= static_cast<unsigned_type>(std::to_underlying(flag));
     return *this;
   }
 
@@ -949,11 +949,6 @@ public:
   friend constexpr bool operator== (flags const &, flags const &) noexcept = default;
 
 private:
-  [[nodiscard]] static constexpr unsigned_type to_bits(E value) noexcept
-  {
-    return static_cast<unsigned_type>(std::to_underlying(value));
-  }
-
   unsigned_type bits_ {};
 };
 

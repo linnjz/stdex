@@ -484,6 +484,13 @@ struct inline_storage : public Traits
 #if defined(__clang__)
 #  pragma clang diagnostic push
 #  pragma clang diagnostic ignored "-Wattributes"
+// `[[assume]]` is a C++23 attribute; clang accepts it in C++20 mode as an
+// extension. The __has_cpp_attribute guard below already falls back to
+// `assert` where the attribute is unavailable, so the extension warning
+// carries no information for these uses.
+#  if __has_warning("-Wc++23-attribute-extensions")
+#    pragma clang diagnostic ignored "-Wc++23-attribute-extensions"
+#  endif
 #elif defined(__GNUC__)
 #  pragma GCC diagnostic push
 #  pragma GCC diagnostic ignored "-Wattributes"

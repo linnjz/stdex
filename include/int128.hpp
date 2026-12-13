@@ -1731,6 +1731,9 @@ constexpr uint128_t::uint128_t(int128_t const &bits) noexcept
   return product.lo() ^ product.hi();
 }
 
+#pragma push_macro("STDEX_INT128_DEFINE_MIXED")
+#undef STDEX_INT128_DEFINE_MIXED
+
 #define STDEX_INT128_DEFINE_MIXED(TYPE)                                                           \
   template <standard_integral_operand T>                                                          \
   [[nodiscard]] constexpr TYPE operator+ (TYPE const lhs, T const rhs) noexcept                   \
@@ -2742,4 +2745,4 @@ struct numeric_limits<stdex::int128_t>
 #endif
 } // namespace std
 
-#undef STDEX_INT128_DEFINE_MIXED
+#pragma pop_macro("STDEX_INT128_DEFINE_MIXED")
