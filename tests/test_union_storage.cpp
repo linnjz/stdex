@@ -24,6 +24,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
+#include <scoped_allocator>
 #include <string>
 #include <tuple>
 #include <type_traits>
@@ -71,6 +73,7 @@ using stdex::pointer_niche_storage;
 using stdex::storage_for;
 using stdex::union_storage;
 using stdex::union_storage_detail::sentinel_storage;
+using stdex::untagged_union_storage;
 
 std::uint64_t g_state = 0x9E37'79B9'7F4A'7C15ULL;
 
@@ -140,6 +143,119 @@ struct throwing_type
   ~throwing_type() { --live; }
 };
 
+// Records whether its destructor ran, so storage destruction can be observed.
+struct dtor_probe
+{
+  bool *destroyed;
+
+  explicit dtor_probe(bool &flag) noexcept
+      : destroyed(&flag)
+  {
+  }
+
+  ~dtor_probe() { *destroyed = true; }
+};
+
+// Immovable but constructible in place: the reason an untagged slot exists.
+struct immovable_probe
+{
+  int value;
+
+  explicit immovable_probe(int v) noexcept
+      : value(v)
+  {
+  }
+
+  immovable_probe(immovable_probe const &)             = delete;
+  immovable_probe(immovable_probe &&)                  = delete;
+  immovable_probe &operator= (immovable_probe const &) = delete;
+  immovable_probe &operator= (immovable_probe &&)      = delete;
+  ~immovable_probe()                                   = default;
+};
+
+// Non-trivial destructor that is still constant-evaluable.
+struct constexpr_box
+{
+  int value;
+
+  constexpr explicit constexpr_box(int v) noexcept
+      : value(v)
+  {
+  }
+
+  constexpr ~constexpr_box() {}
+};
+
+struct allocator_hook_counts
+{
+  int construct_calls = 0;
+  int destroy_calls   = 0;
+};
+
+template <class T>
+struct hook_allocator
+{
+  using value_type = T;
+
+  allocator_hook_counts *counts = nullptr;
+
+  hook_allocator() noexcept = default;
+  constexpr explicit hook_allocator(allocator_hook_counts &counts_) noexcept
+      : counts { &counts_ }
+  {
+  }
+
+  template <class U>
+  hook_allocator(hook_allocator<U> const &other) noexcept
+      : counts { other.counts }
+  {
+  }
+
+  template <class U>
+  struct rebind
+  {
+    using other = hook_allocator<U>;
+  };
+
+  [[nodiscard]] T *allocate(std::size_t n) { return std::allocator<T> {}.allocate(n); }
+  void deallocate(T *p, std::size_t n) noexcept { std::allocator<T> {}.deallocate(p, n); }
+
+  template <class U, class... Args>
+  constexpr void construct(U *p, Args &&...args)
+  {
+    ++counts->construct_calls;
+    std::construct_at(p, std::forward<Args>(args)...);
+  }
+
+  template <class U>
+  constexpr void destroy(U *p) noexcept
+  {
+    ++counts->destroy_calls;
+    std::destroy_at(p);
+  }
+};
+
+struct allocator_aware_probe
+{
+  using allocator_type = std::allocator<char>;
+
+  std::string value;
+  bool used_allocator = false;
+
+  explicit allocator_aware_probe(char const *text)
+      : value { text }
+  {
+  }
+
+  allocator_aware_probe(std::allocator_arg_t, allocator_type const &, char const *text)
+      : value { text }
+      , used_allocator { true }
+  {
+  }
+};
+
+static_assert(std::uses_allocator_v<allocator_aware_probe, std::allocator<char>>);
+
 static_assert(union_storage<int, double>::size() == 2);
 static_assert(union_storage<int, double>::npos == 2);
 static_assert(sizeof(union_storage<char>) == 2);
@@ -160,6 +276,21 @@ static_assert(sizeof(pointer_niche_storage<int &>) == sizeof(int *));
 static_assert(std::is_trivially_copyable_v<pointer_niche_storage<int &>>);
 static_assert(std::is_same_v<optional_storage_t<niche_handle>, sentinel_storage<niche_handle>>);
 static_assert(std::is_same_v<optional_storage_t<int>, union_storage<int>>);
+
+// untagged_union_storage: one slot, no discriminator, no lifetime management.
+static_assert(sizeof(untagged_union_storage<char>) == sizeof(char));
+static_assert(sizeof(untagged_union_storage<double>) == sizeof(double));
+static_assert(alignof(untagged_union_storage<double>) == alignof(double));
+static_assert(std::is_same_v<untagged_union_storage<int>::value_type, int>);
+static_assert(std::is_trivially_copyable_v<untagged_union_storage<int>>);
+static_assert(std::is_trivially_destructible_v<untagged_union_storage<int>>);
+static_assert(std::is_trivially_copyable_v<untagged_union_storage<double *>>);
+static_assert(std::is_default_constructible_v<untagged_union_storage<std::string>>);
+static_assert(!std::is_copy_constructible_v<untagged_union_storage<std::string>>);
+static_assert(!std::is_move_constructible_v<untagged_union_storage<std::string>>);
+static_assert(!std::is_trivially_destructible_v<untagged_union_storage<std::string>>);
+static_assert(!std::is_copy_constructible_v<untagged_union_storage<immovable_probe>>);
+static_assert(!std::is_move_constructible_v<untagged_union_storage<immovable_probe>>);
 
 constexpr int storage_constexpr()
 {
@@ -202,6 +333,72 @@ constexpr int sentinel_niche_constexpr()
   return (empty0 ? 1 : 0) + (has ? 1 : 0) + (s.valueless() ? 1 : 0);
 }
 static_assert(sentinel_niche_constexpr() == 3);
+
+constexpr int untagged_storage_constexpr()
+{
+  untagged_union_storage<int> slot;
+  slot.construct(40);
+  int const first = slot.get();
+  slot.destroy();
+
+  slot.construct(2);
+  int const second = slot.get();
+  slot.destroy();
+
+  untagged_union_storage<constexpr_box> box;
+  box.construct(7);
+  int const third = box.get().value;
+  box.destroy();
+  return first + second + third;
+}
+static_assert(untagged_storage_constexpr() == 49);
+
+constexpr int allocator_storage_constexpr()
+{
+  union_storage<int, constexpr_box> s;
+  std::allocator<int> int_alloc {};
+  std::allocator<constexpr_box> box_alloc {};
+
+  auto &first = s.emplace_with_allocator<0>(int_alloc, 40);
+  first = 41;
+  int const a = s.get<0>();
+  s.destroy_with_allocator<0>(int_alloc);
+
+  s.emplace_with_allocator<1>(box_alloc, 2);
+  int const b = s.get<1>().value;
+  s.destroy_active_with_allocator(box_alloc);
+
+  untagged_union_storage<constexpr_box> slot;
+  slot.construct_with_allocator(box_alloc, 3);
+  int const c = slot.get().value;
+  slot.destroy_with_allocator(box_alloc);
+  return a + b + c;
+}
+static_assert(allocator_storage_constexpr() == 46);
+
+constexpr int allocator_hook_constexpr()
+{
+  allocator_hook_counts counts {};
+  hook_allocator<int> alloc(counts);
+
+  union_storage<int, constexpr_box> s;
+  s.emplace_with_allocator<0>(alloc, 40);
+  int const a = s.get<0>();
+  s.destroy_with_allocator<0>(alloc);
+
+  s.emplace_with_allocator<1>(alloc, 2);
+  int const b = s.get<1>().value;
+  s.destroy_active_with_allocator(alloc);
+
+  untagged_union_storage<constexpr_box> slot;
+  slot.construct_with_allocator(alloc, 3);
+  int const c = slot.get().value;
+  slot.destroy_with_allocator(alloc);
+
+  bool const hooks_matched = counts.construct_calls == 3 && counts.destroy_calls == 3;
+  return a + b + c + (hooks_matched ? 0 : 1000);
+}
+static_assert(allocator_hook_constexpr() == 45);
 
 static void test_engine_access()
 {
@@ -297,6 +494,136 @@ static void test_sentinel_niche()
   a.swap(b);
   CHECK(a.valueless());
   CHECK(b.has_value() && b.get<0>() == niche_handle::b);
+}
+
+static void test_untagged_storage()
+{
+  SECTION("untagged_union_storage: caller-managed lifetime");
+  {
+    untagged_union_storage<std::string> slot;
+    slot.construct(std::string("hello"));
+    CHECK(slot.get() == "hello");
+    slot.get() += "!";
+    slot.destroy();
+
+    slot.construct("world");
+    CHECK(slot.get() == "world");
+    slot.destroy();
+  }
+
+  {
+    bool destroyed = false;
+    {
+      untagged_union_storage<dtor_probe> slot;
+      slot.construct(destroyed);
+      CHECK(!destroyed);
+    }
+    // The storage destructor never runs the value's destructor; the caller
+    // owns that lifetime.
+    CHECK(!destroyed);
+
+    untagged_union_storage<dtor_probe> released;
+    released.construct(destroyed);
+    released.destroy();
+    CHECK(destroyed);
+  }
+
+  {
+    untagged_union_storage<immovable_probe> slot;
+    slot.construct(11);
+    CHECK(slot.get().value == 11);
+    slot.destroy();
+  }
+
+  {
+    untagged_union_storage<int> source;
+    source.construct(5);
+
+    untagged_union_storage<int> copied = source;
+    CHECK(copied.get() == 5);
+
+    untagged_union_storage<int> assigned;
+    assigned = source;
+    CHECK(assigned.get() == 5);
+  }
+}
+
+static void test_allocator_aware_storage()
+{
+  SECTION("union_storage: allocator-aware construct/destroy");
+  allocator_hook_counts counts {};
+  hook_allocator<int> int_alloc(counts);
+  hook_allocator<std::string> string_alloc(counts);
+
+  union_storage<int, std::string> s;
+  s.emplace_with_allocator<1>(string_alloc, "hello");
+  CHECK(s.index() == 1);
+  CHECK(s.get<1>() == "hello");
+  CHECK(counts.construct_calls == 1);
+
+  s.emplace_with_allocator<0>(int_alloc, 42);
+  CHECK(s.index() == 0);
+  CHECK(s.get<0>() == 42);
+  CHECK(counts.construct_calls == 2);
+  CHECK(counts.destroy_calls == 1);
+
+  s.destroy_active_with_allocator(int_alloc);
+  CHECK(s.valueless());
+  CHECK(counts.destroy_calls == 2);
+  s.destroy_active_with_allocator(int_alloc);
+  CHECK(counts.destroy_calls == 2);
+
+  {
+    allocator_hook_counts untagged_counts {};
+    hook_allocator<std::string> untagged_alloc(untagged_counts);
+    untagged_union_storage<std::string> slot;
+    slot.construct_with_allocator(untagged_alloc, "world");
+    CHECK(slot.get() == "world");
+    CHECK(untagged_counts.construct_calls == 1);
+    slot.destroy_with_allocator(untagged_alloc);
+    CHECK(untagged_counts.destroy_calls == 1);
+  }
+
+  {
+    allocator_hook_counts scoped_counts {};
+    using scoped_allocator = std::scoped_allocator_adaptor<hook_allocator<allocator_aware_probe>, std::allocator<char>>;
+    hook_allocator<allocator_aware_probe> outer_alloc(scoped_counts);
+    scoped_allocator scoped { outer_alloc, std::allocator<char> {} };
+
+    union_storage<allocator_aware_probe> scoped_s;
+    scoped_s.emplace_with_allocator<0>(scoped, "uses allocator");
+    CHECK(scoped_s.get<0>().used_allocator);
+    CHECK(scoped_counts.construct_calls == 1);
+    scoped_s.destroy_active_with_allocator(scoped);
+    CHECK(scoped_counts.destroy_calls == 1);
+
+    untagged_union_storage<allocator_aware_probe> scoped_slot;
+    scoped_slot.construct_with_allocator(scoped, "untagged uses allocator");
+    CHECK(scoped_slot.get().used_allocator);
+    CHECK(scoped_counts.construct_calls == 2);
+    scoped_slot.destroy_with_allocator(scoped);
+    CHECK(scoped_counts.destroy_calls == 2);
+  }
+
+  {
+    allocator_hook_counts throwing_counts {};
+    hook_allocator<throwing_type> throwing_alloc(throwing_counts);
+    union_storage<int, throwing_type> throwing_s;
+    throwing_s.emplace_with_allocator<1>(throwing_alloc, 1);
+    CHECK(throwing_type::live == 1);
+    throwing_type::throw_ctor = true;
+    bool threw = false;
+    try {
+      throwing_s.emplace_with_allocator<1>(throwing_alloc, 2);
+    } catch (int) {
+      threw = true;
+    }
+    throwing_type::throw_ctor = false;
+    CHECK(threw);
+    CHECK(throwing_s.valueless());
+    CHECK(throwing_type::live == 0);
+  }
+  CHECK(throwing_type::live == 0);
 }
 
 struct engine_model
@@ -449,6 +776,8 @@ int main()
   test_engine_copy_move();
   test_pointer_niche();
   test_sentinel_niche();
+  test_untagged_storage();
+  test_allocator_aware_storage();
   test_fuzz_engine();
   test_exception_safety();
 
