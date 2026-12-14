@@ -17,7 +17,7 @@
 #pragma once
 
 #include <cassert>     // assert
-#include <concepts>    // std::convertible_to
+#include <concepts>    // std::constructible_from, std::convertible_to, std::destructible
 #include <cstddef>     // std::size_t
 #include <cstdint>     // std::uint8_t/16/32/64_t
 #include <functional>  // std::invoke
@@ -301,6 +301,175 @@ constexpr auto const *head_ptr(union_holder<Ts...> const &u) noexcept
 } // namespace union_storage_detail
 
 /**
+ * @brief Untagged storage for exactly one `T`, with caller-managed lifetime.
+ *
+ * @details
+ * The tag-less counterpart of `union_storage`: one union slot, no
+ * discriminator. The caller owns the disengaged state (its own flag, or the
+ * knowledge that a value is always alive) and drives `construct`/`destroy` in
+ * matching pairs; this type never starts or ends a value on its own. Because
+ * there is no tag, `construct` does not destroy a live value and `get` cannot
+ * assert that one is engaged.
+ *
+ * Copying and moving are enabled exactly when `T` is trivially
+ * copy/move-constructible (and assignable): an engaged value can then be
+ * relocated by copying its object representation. For a non-trivial `T` those
+ * operations are deleted, since relocation would have to run constructors that
+ * this buffer deliberately never runs.
+ *
+ * @tparam T Value type; a non-cv, non-array object type.
+ */
+template <class T>
+class untagged_union_storage
+{
+  static_assert(std::is_object_v<T>, "untagged_union_storage requires an object type");
+  static_assert(!std::is_reference_v<T>, "untagged_union_storage requires a non-reference type");
+  static_assert(!std::is_array_v<T>, "untagged_union_storage does not support array types");
+  static_assert(!std::is_const_v<T> && !std::is_volatile_v<T>, "untagged_union_storage requires a cv-unqualified type");
+
+  using data_t = union_storage_detail::union_holder<T>; ///< Raw union slot.
+
+public:
+  using value_type = T;                 ///< Stored value type.
+  using traits     = storage_traits<T>; ///< Trait bundle of the value type.
+
+  // ---------------------------------------------------------------------------
+  // Special member functions
+  // ---------------------------------------------------------------------------
+
+  constexpr untagged_union_storage() noexcept = default;
+
+  constexpr ~untagged_union_storage() = default;
+
+  constexpr untagged_union_storage(untagged_union_storage const &)
+  requires (traits::all_trivially_copy_constructible)
+  = default;
+
+  constexpr untagged_union_storage(untagged_union_storage const &)
+  requires (!traits::all_trivially_copy_constructible)
+  = delete;
+
+  constexpr untagged_union_storage(untagged_union_storage &&)
+  requires (traits::all_trivially_move_constructible)
+  = default;
+
+  constexpr untagged_union_storage(untagged_union_storage &&)
+  requires (!traits::all_trivially_move_constructible)
+  = delete;
+
+  constexpr untagged_union_storage &operator= (untagged_union_storage const &)
+  requires (traits::all_trivially_copy_assignable)
+  = default;
+
+  constexpr untagged_union_storage &operator= (untagged_union_storage const &)
+  requires (!traits::all_trivially_copy_assignable)
+  = delete;
+
+  constexpr untagged_union_storage &operator= (untagged_union_storage &&)
+  requires (traits::all_trivially_move_assignable)
+  = default;
+
+  constexpr untagged_union_storage &operator= (untagged_union_storage &&)
+  requires (!traits::all_trivially_move_assignable)
+  = delete;
+
+  // ---------------------------------------------------------------------------
+  // Element access
+  // ---------------------------------------------------------------------------
+
+  [[nodiscard]] constexpr T &get() & noexcept { return data_.head_; }
+  [[nodiscard]] constexpr T const &get() const & noexcept { return data_.head_; }
+  [[nodiscard]] constexpr T &&get() && noexcept { return static_cast<T &&>(data_.head_); }
+  [[nodiscard]] constexpr T const &&get() const && noexcept { return static_cast<T const &&>(data_.head_); }
+
+  // ---------------------------------------------------------------------------
+  // Modifiers
+  // ---------------------------------------------------------------------------
+
+  /**
+   * @brief Starts the lifetime of the value.
+   *
+   * @details
+   * Reconstructs the union slot as a whole: placement-new into a nested union
+   * member is rejected in constant evaluation (same reason as
+   * `union_storage::emplace`).
+   *
+   * @pre No value is alive; call `destroy()` first when replacing one.
+   * @return A reference to the new value.
+   */
+  template <class... Args>
+  requires std::constructible_from<T, Args...>
+  constexpr T &construct(Args &&...args) noexcept(std::is_nothrow_constructible_v<T, Args...>)
+  {
+    std::construct_at(std::addressof(data_), std::in_place_index<0>, std::forward<Args>(args)...);
+    return data_.head_;
+  }
+
+  /**
+   * @brief Starts the lifetime of the value through an allocator.
+   *
+   * @details
+   * The allocator-aware counterpart of @ref construct: `allocator_traits::construct`
+   * is used (constexpr since C++20) so a custom allocator's `construct` (and
+   * `uses_allocator` propagation performed by e.g. `scoped_allocator_adaptor`)
+   * is honoured, in constant evaluation too.
+   *
+   * @pre No value is alive; call `destroy()` first when replacing one.
+   * @return A reference to the new value.
+   */
+  template <class Alloc, class... Args>
+  requires requires (Alloc &a, T *p, Args &&...args) {
+    std::allocator_traits<Alloc>::construct(a, p, std::forward<Args>(args)...);
+  }
+  constexpr T &construct_with_allocator(Alloc &alloc, Args &&...args)
+      noexcept(noexcept(std::allocator_traits<Alloc>::construct(
+          alloc, static_cast<T *>(nullptr), std::forward<Args>(args)...)))
+  {
+    std::allocator_traits<Alloc>::construct(alloc, std::addressof(data_.head_), std::forward<Args>(args)...);
+    return data_.head_;
+  }
+
+  /**
+   * @brief Ends the lifetime of the value.
+   *
+   * @details
+   * A no-op for a trivially destructible `T`, so it stays usable in constant
+   * evaluation for those types.
+   *
+   * @pre A value is alive.
+   */
+  constexpr void destroy() noexcept(std::is_nothrow_destructible_v<T>)
+  requires std::destructible<T>
+  {
+    if constexpr (!std::is_trivially_destructible_v<T>) {
+      std::destroy_at(std::addressof(data_.head_));
+    }
+  }
+
+  /**
+   * @brief Ends the lifetime of the value through an allocator.
+   *
+   * @details
+   * Mirrors @ref destroy but lets an allocator's custom `destroy` see the
+   * element. `allocator_traits::destroy` is constexpr since C++20, so this
+   * works in constant evaluation too.
+   *
+   * @pre A value is alive.
+   */
+  template <class Alloc>
+  constexpr void destroy_with_allocator(Alloc &alloc)
+      noexcept(std::is_nothrow_destructible_v<T> &&
+               noexcept(std::allocator_traits<Alloc>::destroy(alloc, static_cast<T *>(nullptr))))
+  requires std::is_destructible_v<T>
+  {
+    std::allocator_traits<Alloc>::destroy(alloc, std::addressof(data_.head_));
+  }
+
+private:
+  data_t data_ {}; ///< Union slot; no member is alive until `construct`.
+};
+
+/**
  * @brief Tagged inline storage for at most one object from `Ts...`.
  *
  * @details
@@ -500,6 +669,49 @@ public:
     return this->template get<I>();
   }
 
+  /**
+   * @brief Emplaces alternative `I` through an allocator.
+   *
+   * @details
+   * Allocator-aware counterpart of @ref emplace: `allocator_traits::construct`
+   * is used so a custom allocator's `construct` is honoured. At run time the
+   * alternative pointer is passed, so `scoped_allocator_adaptor`'s
+   * `uses_allocator` propagation also sees the alternative. Constant evaluation
+   * must instead reconstruct the whole union holder through
+   * `allocator_traits::construct` (a nested union member cannot be
+   * placement-newed there); in that mode an allocator hook sees the holder, not
+   * the alternative.
+   *
+   * @tparam I   Alternative index.
+   * @tparam Alloc Allocator type.
+   * @tparam Args  Constructor argument types.
+   * @param alloc  Allocator reference used for construction.
+   * @param args  Arguments forwarded to the alternative's constructor.
+   * @return A reference to the new alternative.
+   */
+  template <std::size_t I, class Alloc, class... Args>
+  requires (I < N) &&
+           requires (Alloc &a, std::remove_cv_t<std::tuple_element_t<I, std::tuple<Ts...>>> *p, Args &&...args) {
+             std::allocator_traits<Alloc>::construct(a, p, std::forward<Args>(args)...);
+           }
+  constexpr decltype(auto) emplace_with_allocator(Alloc &alloc, Args &&...args)
+      noexcept(traits::all_nothrow_destructible &&
+               noexcept(std::allocator_traits<Alloc>::construct(
+                   alloc,
+                   static_cast<std::remove_cv_t<std::tuple_element_t<I, std::tuple<Ts...>>> *>(nullptr),
+                   std::forward<Args>(args)...)))
+  {
+    if (has_value()) destroy_active_with_allocator(alloc);
+    if (std::is_constant_evaluated()) {
+      std::allocator_traits<Alloc>::construct(alloc, std::addressof(data_), std::in_place_index<I>,
+                                               std::forward<Args>(args)...);
+    } else {
+      std::allocator_traits<Alloc>::construct(alloc, union_storage_detail::head_ptr<I>(data_), std::forward<Args>(args)...);
+    }
+    which_ = static_cast<tag_t>(I);
+    return this->template get<I>();
+  }
+
   template <std::size_t I>
   requires (I < N)
   constexpr void destroy() noexcept(std::is_nothrow_destructible_v<std::tuple_element_t<I, std::tuple<Ts...>>>)
@@ -512,16 +724,61 @@ public:
     which_ = static_cast<tag_t>(N);
   }
 
+  /**
+   * @brief Destroys alternative `I` through an allocator.
+   *
+   * @details
+   * Mirrors @ref destroy but lets an allocator's custom `destroy` see the
+   * element. `allocator_traits::destroy` is constexpr since C++20, so this
+   * works in constant evaluation too.
+   *
+   * @pre Alternative `I` is active.
+   */
+  template <std::size_t I, class Alloc>
+  requires (I < N) &&
+           std::is_destructible_v<std::remove_cv_t<std::tuple_element_t<I, std::tuple<Ts...>>>>
+  constexpr void destroy_with_allocator(Alloc &alloc)
+      noexcept(std::is_nothrow_destructible_v<std::remove_cv_t<std::tuple_element_t<I, std::tuple<Ts...>>>> &&
+               noexcept(std::allocator_traits<Alloc>::destroy(
+                   alloc,
+                   static_cast<std::remove_cv_t<std::tuple_element_t<I, std::tuple<Ts...>>> *>(nullptr))))
+  {
+    assert(static_cast<std::size_t>(which_) == I && "union_storage::destroy: alternative is not active");
+    std::allocator_traits<Alloc>::destroy(alloc, union_storage_detail::head_ptr<I>(data_));
+    which_ = static_cast<tag_t>(N);
+  }
+
   constexpr void destroy_active() noexcept(traits::all_nothrow_destructible)
   {
-    if (!has_value()) {
-      return;
-    }
+    if (!has_value()) return;
     if constexpr (N == 1) {
       this->template destroy<0>();
     } else {
       variant_detail::at_index<N>(*this, [&]<std::size_t I>(std::integral_constant<std::size_t, I>) {
         this->template destroy<I>();
+      });
+    }
+  }
+
+  /**
+   * @brief Destroys the active alternative through an allocator.
+   *
+   * @details
+   * Allocator-aware counterpart of @ref destroy_active.
+   *
+   * @param alloc Allocator reference used for destruction.
+   */
+  template <class Alloc>
+  constexpr void destroy_active_with_allocator(Alloc &alloc) noexcept(traits::all_nothrow_destructible)
+  {
+    if (!has_value()) {
+      return;
+    }
+    if constexpr (N == 1) {
+      this->template destroy_with_allocator<0>(alloc);
+    } else {
+      variant_detail::at_index<N>(*this, [&]<std::size_t I>(std::integral_constant<std::size_t, I>) {
+        this->template destroy_with_allocator<I>(alloc);
       });
     }
   }
