@@ -35,44 +35,30 @@
 #  include <vector>
 #endif
 
+#include "../containers_detail/associative_traits.hpp"
+#include "../containers_detail/container_compatible_range.hpp"
+#include "../containers_detail/hash_traits.hpp"
+#include "../containers_detail/try_key_extraction.hpp"
+#include "../containers_detail/throw_helpers.hpp"
 #include "../optional.hpp"
 #include "inline_storage.hpp"
-#include "try_key_extraction.hpp"
 
 namespace stdex::unordered_flat_detail
 {
-template <std::input_iterator Iter>
-using guide_key_t = std::remove_const_t<std::tuple_element_t<0, typename std::iterator_traits<Iter>::value_type>>;
-template <std::input_iterator Iter>
-using guide_mapped_t = std::tuple_element_t<1, typename std::iterator_traits<Iter>::value_type>;
-template <class Rng>
-using range_key_t = std::remove_const_t<std::tuple_element_t<0, std::ranges::range_value_t<Rng>>>;
-template <class Rng>
-using range_mapped_t = std::tuple_element_t<1, std::ranges::range_value_t<Rng>>;
-
-template <class A>
-concept is_allocator = requires (A &a) {
-  typename A::value_type;
-  a.deallocate(a.allocate(std::size_t{1}), std::size_t{1});
-};
+using containers_detail::container_compatible_range;
+using containers_detail::guide_key_t;
+using containers_detail::guide_mapped_t;
+using containers_detail::has_is_transparent;
+using containers_detail::is_allocator;
+using containers_detail::is_hasher_for;
+using containers_detail::not_iterator_convertible;
+using containers_detail::range_key_t;
+using containers_detail::range_mapped_t;
+using containers_detail::transparent_hash_equal;
+using containers_detail::try_key_extraction;
 
 template <class Alloc>
 using guide_size_type_t = typename std::allocator_traits<std::conditional_t<is_allocator<Alloc>, Alloc, std::allocator<int>>>::size_type;
-
-template <class H, class K>
-concept is_hasher_for = std::invocable<H const &, K const &> && std::convertible_to<std::invoke_result_t<H const &, K const &>, std::size_t>;
-
-template <class R, class T>
-concept container_compatible_range = std::ranges::input_range<R> && std::convertible_to<std::ranges::range_reference_t<R>, T>;
-
-template <class T>
-inline constexpr bool has_is_transparent = requires { typename T::is_transparent; };
-
-template <class Hasher, class KeyEqual>
-concept transparent_hash_equal = has_is_transparent<Hasher> && has_is_transparent<KeyEqual>;
-
-template <class KeyType, class Iter, class ConstIter>
-concept not_iterator_convertible = !std::is_convertible_v<KeyType, Iter> && !std::is_convertible_v<KeyType, ConstIter>;
 
 template <class KeyType, class Hasher, class KeyEqual, class Iter, class ConstIter>
 concept heterogeneous_key = transparent_hash_equal<Hasher, KeyEqual> && not_iterator_convertible<KeyType, Iter, ConstIter>;
@@ -249,15 +235,27 @@ private:
       } else {
         // `dest` is raw storage and the branch requires an implicit-lifetime
         // value_type, so memcpy starts the lifetime of the copied elements
-        // instead of assigning over live objects.
-#if defined(__GNUC__) && !defined(__clang__)
+        // instead of assigning over live objects. That only needs trivial
+        // copy construction + destruction; the warnings below fire on the
+        // stricter trivially-copyable test (libstdc++'s pair has user-provided
+        // assignment operators even when both members are scalars).
+#if defined(__clang__)
+#  if __has_warning("-Wnontrivial-memcall")
+#    pragma clang diagnostic push
+#    pragma clang diagnostic ignored "-Wnontrivial-memcall"
+#  endif
+#elif defined(__GNUC__)
 #  pragma GCC diagnostic push
 #  pragma GCC diagnostic ignored "-Wclass-memaccess"
 #endif
         if (source.capacity() != 0) {
           std::memcpy(dest.elements_address_(), source.elements_address_(), source.capacity() * sizeof(value_type));
         }
-#if defined(__GNUC__) && !defined(__clang__)
+#if defined(__clang__)
+#  if __has_warning("-Wnontrivial-memcall")
+#    pragma clang diagnostic pop
+#  endif
+#elif defined(__GNUC__)
 #  pragma GCC diagnostic pop
 #endif
         dest.size_ = source.size_;
@@ -1390,7 +1388,7 @@ public:
     [[nodiscard]] constexpr typename Tr::mapped_type const &at(key_type const &key) const
     {
       const_iterator const it = find_impl_(key);
-      if (it == end()) [[unlikely]] throw std::out_of_range("unordered_flat hash_table::at: key not found");
+      if (it == end()) [[unlikely]] containers_detail::throw_key_not_found();
       return it->second;
     }
 
@@ -1399,7 +1397,7 @@ public:
     [[nodiscard]] constexpr typename Tr::mapped_type const &at(K const &key) const
     {
       const_iterator const it = find_impl_(key);
-      if (it == end()) [[unlikely]] throw std::out_of_range("unordered_flat hash_table::at: key not found");
+      if (it == end()) [[unlikely]] containers_detail::throw_key_not_found();
       return it->second;
     }
 

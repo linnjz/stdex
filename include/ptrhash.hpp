@@ -23,7 +23,6 @@
 #include <concepts>         // std::convertible_to, std::same_as, std::invocable
 #include <cstddef>          // std::size_t, std::ptrdiff_t
 #include <cstdint>          // std::uint8_t, std::uint32_t, std::uint64_t
-#include <cstdlib>          // std::abort
 #include <cstring>          // std::memcpy
 #include <initializer_list> // std::initializer_list
 #include <iterator>         // std::forward_iterator, std::sentinel_for
@@ -31,7 +30,6 @@
 #include <memory>           // std::allocator, std::allocator_traits
 #include <ranges>           // std::ranges::forward_range, std::ranges::begin
 #include <span>             // std::span
-#include <stdexcept>        // std::length_error, std::runtime_error
 #include <type_traits>      // std::remove_cvref_t, std::is_*_v
 #include <utility>          // std::move, std::pair, std::declval
 #include <version>          // __cpp_lib_containers_ranges
@@ -40,6 +38,7 @@
 #  include <meta>           // std::define_static_array
 #endif
 
+#include "containers_detail/throw_helpers.hpp"
 #include "hash.hpp"
 #include "inlined_bitset.hpp"
 #include "inplace_array.hpp"
@@ -1015,7 +1014,7 @@ private:
       : hasher_ { std::move(hasher_arg) }
   {
     if (!try_build_impl_(first, last)) [[unlikely]] {
-      throw_runtime_error_("construction failure");
+      throw_runtime_error_();
     }
   }
 
@@ -1026,7 +1025,7 @@ private:
       , hasher_ { std::move(hasher_arg) }
   {
     if (!try_build_impl_(first, last)) [[unlikely]] {
-      throw_runtime_error_("construction failure");
+      throw_runtime_error_();
     }
   }
 
@@ -1945,23 +1944,8 @@ private:
   }
 
 private:
-  [[noreturn]] static void throw_length_error_()
-  {
-#if defined(_CPPUNWIND) || defined(__EXCEPTIONS)
-    throw std::length_error("length exceeds 2^32 - 1");
-#else
-    std::abort();
-#endif
-  }
-
-  [[noreturn]] static void throw_runtime_error_(char const *description)
-  {
-#if defined(_CPPUNWIND) || defined(__EXCEPTIONS)
-    throw std::runtime_error(description);
-#else
-    std::abort();
-#endif
-  }
+  [[noreturn]] static void throw_length_error_() { containers_detail::throw_length_error("length exceeds 2^32 - 1"); }
+  [[noreturn]] static void throw_runtime_error_() { containers_detail::throw_runtime_error("construction failure"); }
 
 private:
   index_table_type index_table_; ///< Pilot, remap, and fingerprint bytes.

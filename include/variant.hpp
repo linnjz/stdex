@@ -336,7 +336,7 @@ struct compare_cat_of<std::tuple<Ms...>>
 /// @brief Throws `bad_variant_access`, or aborts when exceptions are off.
 [[noreturn]] inline void throw_bad_variant_access()
 {
-#if defined(_CPPUNWIND) || defined(__EXCEPTIONS)
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
   throw bad_variant_access {};
 #else
   std::abort();

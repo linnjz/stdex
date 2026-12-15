@@ -29,11 +29,20 @@
 #include <utility>          // std::in_place_t, std::move
 #include <version>          // __cpp_lib_containers_ranges
 
+#include "containers_detail/throw_helpers.hpp"
 #include "inplace_storage.hpp"
 #include "uninitialized_algorithms.hpp"
 
 namespace stdex
 {
+namespace inplace_array_detail
+{
+[[noreturn]] inline void throw_length_error()
+{
+  containers_detail::throw_length_error("size must equal N");
+}
+} // namespace inplace_array_detail
+
 /**
  * @brief Fixed-size contiguous container with embedded elements.
  *
@@ -178,7 +187,7 @@ public:
       : base {}
   {
     if (ilist.size() != size()) [[unlikely]] {
-      inplace_storage_detail::throw_length_error("inplace_array: initializer_list size must equal N");
+      inplace_array_detail::throw_length_error();
     }
     // uninitialized_copy takes the memcpy fast path for bit-copyable elements
     // and destroys any already-built prefix if a copy throws.
@@ -191,7 +200,7 @@ public:
       : base {}
   {
     if (static_cast<size_type>(std::ranges::distance(first, last)) != size()) [[unlikely]] {
-      inplace_storage_detail::throw_length_error("inplace_array: range size must equal N");
+      inplace_array_detail::throw_length_error();
     }
     (void) ::stdex::uninitialized_copy(first, last, data(), data() + size());
   }
@@ -205,18 +214,18 @@ public:
     ::stdex::uninitialized_backout<value_type *> backout { data() };
     for (; first != last; ++first) {
       if (static_cast<size_type>(backout.last() - data()) == size()) [[unlikely]] {
-        inplace_storage_detail::throw_length_error("inplace_array: range size must equal N");
+        inplace_array_detail::throw_length_error();
       }
       backout.emplace_back(*first);
     }
     if (static_cast<size_type>(backout.last() - data()) != size()) [[unlikely]] {
-      inplace_storage_detail::throw_length_error("inplace_array: range size must equal N");
+      inplace_array_detail::throw_length_error();
     }
     backout.release();
   }
 
 #ifdef __cpp_lib_containers_ranges
-  template <inplace_storage_detail::container_compatible_range<value_type> R>
+  template <containers_detail::container_compatible_range<value_type> R>
   constexpr inplace_array(std::from_range_t, R &&rg)
       : inplace_array(std::ranges::begin(rg), std::ranges::end(rg))
   {
@@ -289,12 +298,10 @@ public:
   }
 
   friend constexpr auto operator<=> (inplace_array const &lhs, inplace_array const &rhs)
-  requires requires (value_type const &lhs_value, value_type const &rhs_value) {
-    inplace_storage_detail::synth_three_way(lhs_value, rhs_value);
-  }
+  requires requires (value_type const &a, value_type const &b) { containers_detail::synth_three_way(a, b); }
   {
     return std::lexicographical_compare_three_way(lhs.begin(), lhs.end(), rhs.begin(), rhs.end(),
-                                                  inplace_storage_detail::synth_three_way);
+                                                  containers_detail::synth_three_way);
   }
 };
 
@@ -371,22 +378,22 @@ public:
   constexpr inplace_array(std::initializer_list<value_type> ilist)
   {
     if (ilist.size() != 0) [[unlikely]]
-      inplace_storage_detail::throw_length_error("inplace_array: initializer_list size must equal N");
+      inplace_array_detail::throw_length_error();
   }
 
   template <std::input_iterator It, std::sentinel_for<It> Sent>
   constexpr inplace_array(It first, Sent last)
   {
     if (first != last) [[unlikely]]
-      inplace_storage_detail::throw_length_error("inplace_array: range size must equal N");
+      inplace_array_detail::throw_length_error();
   }
 
 #ifdef __cpp_lib_containers_ranges
-  template <inplace_storage_detail::container_compatible_range<value_type> R>
+  template <containers_detail::container_compatible_range<value_type> R>
   constexpr inplace_array(std::from_range_t, R &&rg)
   {
     if (std::ranges::begin(rg) != std::ranges::end(rg)) [[unlikely]]
-      inplace_storage_detail::throw_length_error("inplace_array: range size must equal N");
+      inplace_array_detail::throw_length_error();
   }
 #endif
 
@@ -402,16 +409,8 @@ public:
   // Comparison
   // ---------------------------------------------------------------------------
 
-  friend constexpr bool operator== (inplace_array const &, inplace_array const &)
-  requires std::equality_comparable<value_type>
-  {
-    return true;
-  }
-
+  friend constexpr bool operator== (inplace_array const &, inplace_array const &) { return true; }
   friend constexpr auto operator<=> (inplace_array const &, inplace_array const &)
-  requires requires (value_type const &lhs_value, value_type const &rhs_value) {
-    inplace_storage_detail::synth_three_way(lhs_value, rhs_value);
-  }
   {
     return std::strong_ordering::equal;
   }

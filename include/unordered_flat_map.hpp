@@ -15,9 +15,9 @@
  */
 
 #pragma once
-#include <stdexcept> // std::out_of_range
-#include <version>   // __cpp_lib_containers_ranges
+#include <version> // __cpp_lib_containers_ranges
 
+#include "containers_detail/throw_helpers.hpp"
 #include "unordered_flat_detail/ufmap_traits.hpp" // ufmap_traits
 #include "unordered_flat_detail/hash_table.hpp"   // hash_table, guide_*
 #include "hash.hpp"                               // stdex::hash
@@ -459,14 +459,14 @@ public:
   constexpr mapped_type &at(key_type const &key_val)
   {
     auto it = this->find(key_val);
-    if (it == this->end()) throw std::out_of_range("unordered_flat_map::at: key not found");
+    if (it == this->end()) containers_detail::throw_key_not_found();
     return it->second;
   }
 
   constexpr mapped_type const &at(key_type const &key_val) const
   {
     auto it = this->find(key_val);
-    if (it == this->end()) throw std::out_of_range("unordered_flat_map::at: key not found");
+    if (it == this->end()) containers_detail::throw_key_not_found();
     return it->second;
   }
 
@@ -474,7 +474,7 @@ public:
   constexpr mapped_type &at(K const &key_val)
   {
     auto it = this->find(key_val);
-    if (it == this->end()) throw std::out_of_range("unordered_flat_map::at: key not found");
+    if (it == this->end()) containers_detail::throw_key_not_found();
     return it->second;
   }
 
@@ -482,7 +482,7 @@ public:
   constexpr mapped_type const &at(K const &key_val) const
   {
     auto it = this->find(key_val);
-    if (it == this->end()) throw std::out_of_range("unordered_flat_map::at: key not found");
+    if (it == this->end()) containers_detail::throw_key_not_found();
     return it->second;
   }
 
