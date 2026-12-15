@@ -26,7 +26,6 @@
 #include <limits>           // std::numeric_limits
 #include <memory>           // std::allocator_traits, std::addressof, std::construct_at, std::destroy_at      
 #include <ranges>           // std::ranges::forward_range, std::ranges::subrange, std::views::transform
-#include <stdexcept>        // std::out_of_range
 #include <tuple>            // std::tuple_element_t
 #include <type_traits>      // std::remove_cvref_t, std::conditional_t, std::derived_from
 #include <utility>          // std::move, std::exchange, std::pair
@@ -36,6 +35,9 @@
 #  include <meta> // std::define_static_array
 #endif
 
+#include "../containers_detail/associative_traits.hpp"
+#include "../containers_detail/hash_traits.hpp"
+#include "../containers_detail/throw_helpers.hpp"
 #include "../inplace_vector.hpp"
 #include "../ptrhash.hpp"
 #include "../optional.hpp"
@@ -48,33 +50,17 @@
 
 namespace stdex::minimal_perfect_hash_detail
 {
-template <std::input_iterator Iter>
-using guide_key_t = std::remove_const_t<std::tuple_element_t<0, typename std::iterator_traits<Iter>::value_type>>;
-template <std::input_iterator Iter>
-using guide_mapped_t = std::tuple_element_t<1, typename std::iterator_traits<Iter>::value_type>;
-template <class Range>
-using range_key_t = std::remove_const_t<std::tuple_element_t<0, std::ranges::range_value_t<Range>>>;
-template <class Range>
-using range_mapped_t = std::tuple_element_t<1, std::ranges::range_value_t<Range>>;
-
-template <class Alloc>
-concept is_allocator = requires (Alloc &alloc) {
-  typename Alloc::value_type;
-  alloc.deallocate(alloc.allocate(std::size_t { 1 }), std::size_t { 1 });
-};
+using containers_detail::guide_key_t;
+using containers_detail::guide_mapped_t;
+using containers_detail::has_is_transparent;
+using containers_detail::is_allocator;
+using containers_detail::not_iterator_convertible;
+using containers_detail::range_key_t;
+using containers_detail::range_mapped_t;
+using containers_detail::transparent_hash_equal;
 
 template <class Hasher, class Key>
-concept is_hasher_for = std::regular_invocable<Hasher const &, Key const &> &&
-                        std::convertible_to<std::invoke_result_t<Hasher const &, Key const &>, std::uint64_t>;
-
-template <class T>
-inline constexpr bool has_is_transparent = requires { typename T::is_transparent; };
-
-template <class Hasher, class KeyEqual>
-concept transparent_hash_equal = has_is_transparent<Hasher> && has_is_transparent<KeyEqual>;
-
-template <class KeyType, class Iter, class ConstIter>
-concept not_iterator_convertible = !std::is_convertible_v<KeyType, Iter> && !std::is_convertible_v<KeyType, ConstIter>;
+concept is_hasher_for = containers_detail::is_hasher_for<Hasher, Key, std::uint64_t>;
 
 template <class KeyType, class Hasher, class KeyEqual, class Iter, class ConstIter, class K>
 concept heterogeneous_key =
@@ -525,12 +511,10 @@ private:
   template <class K>
   [[nodiscard]] constexpr mapped_type const &at_impl_(K const &key) const
   {
-    if (empty()) [[unlikely]] {
-      throw std::out_of_range("minimal_perfect_hash::at: key not found");
-    }
+    if (empty()) [[unlikely]] containers_detail::throw_key_not_found();
     size_type const index = ptr_hash_storage_.index_unchecked(key);
     if (index == ptr_hash_storage_type::npos || !key_eq_(Traits::key_of(value_storage_[index]), key)) [[unlikely]] {
-      throw std::out_of_range("minimal_perfect_hash::at: key not found");
+      containers_detail::throw_key_not_found();
     }
     assert(index < size());
     return Traits::mapped_of(value_storage_[index]);
@@ -756,12 +740,10 @@ public:
     template <class K>
     [[nodiscard]] constexpr mapped_type const &at_impl_(K const &key) const
     {
-      if (empty()) [[unlikely]] {
-        throw std::out_of_range("minimal_perfect_hash_view::at: key not found");
-      }
+      if (empty()) [[unlikely]] containers_detail::throw_key_not_found();
       size_type const index = index_.index_unchecked(key);
       if (index == ptr_hash_storage_type::npos || !key_eq_(Traits::key_of(values_[index]), key)) [[unlikely]] {
-        throw std::out_of_range("minimal_perfect_hash_view::at: key not found");
+        containers_detail::throw_key_not_found();
       }
       assert(index < size_);
       return Traits::mapped_of(values_[index]);

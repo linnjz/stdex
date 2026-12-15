@@ -22,7 +22,6 @@
 #include <concepts>         // std::convertible_to, std::unsigned_integral
 #include <cstddef>          // std::ptrdiff_t, std::size_t
 #include <cstdint>          // std::uint32_t, std::uint64_t
-#include <cstdlib>          // std::abort
 #include <cstring>          // std::memmove, std::memset
 #include <initializer_list> // std::initializer_list
 #include <iosfwd>           // std::basic_istream, std::basic_ostream
@@ -32,7 +31,6 @@
 #include <limits>           // std::numeric_limits
 #include <memory>           // std::allocator
 #include <ranges>           // std::from_range_t, std::ranges::input_range, std::ranges::range_reference_t, std::ranges::range_value_t
-#include <stdexcept>        // std::overflow_error
 #include <string>           // std::basic_string, std::char_traits
 #include <string_view>      // std::basic_string_view
 #include <type_traits>      // std::remove_cv_t, std::remove_cvref_t
@@ -83,6 +81,8 @@
 #  define STDEX_MSVC_RT_INSTRUCTION_SET_ARCHITECTURE_DISPATCH 1
 #endif
 
+#include "containers_detail/synth_three_way.hpp"
+#include "containers_detail/throw_helpers.hpp"
 #include "inline_storage.hpp"
 
 namespace stdex
@@ -2438,6 +2438,13 @@ public:
     return lhs.storage_equal_(rhs);
   }
 
+  [[nodiscard]] friend constexpr auto operator<=> (inlined_bitset const &lhs, inlined_bitset const &rhs)
+  requires requires (value_type const &a, value_type const &b) { containers_detail::synth_three_way(a, b); }
+  {
+    return std::lexicographical_compare_three_way(lhs.begin(), lhs.end(), rhs.begin(), rhs.end(),
+                                                  containers_detail::synth_three_way);
+  }
+
 public:
   /**
    * @brief Non-owning read-only view over a packed block array.
@@ -2822,41 +2829,10 @@ public:
 #endif
 
 private:
-  [[noreturn]] static void throw_overflow_error_()
-  {
-#if defined(_CPPUNWIND) || defined(__EXCEPTIONS)
-    throw std::overflow_error("overflow in arithmetic type.");
-#else
-    std::abort();
-#endif
-  }
-
-  [[noreturn]] static void throw_out_of_range_()
-  {
-#if defined(_CPPUNWIND) || defined(__EXCEPTIONS)
-    throw std::out_of_range("invalid bitset position");
-#else
-    std::abort();
-#endif
-  }
-
-  [[noreturn]] static void throw_invalid_argument_()
-  {
-#if defined(_CPPUNWIND) || defined(__EXCEPTIONS)
-    throw std::invalid_argument("invalid bitset char");
-#else
-    std::abort();
-#endif
-  }
-
-  [[noreturn]] static void throw_size_mismatch_()
-  {
-#if defined(_CPPUNWIND) || defined(__EXCEPTIONS)
-    throw std::invalid_argument("bitset size mismatch");
-#else
-    std::abort();
-#endif
-  }
+  [[noreturn]] static void throw_overflow_error_() { containers_detail::throw_overflow_error("overflow in arithmetic type."); }
+  [[noreturn]] static void throw_out_of_range_() { containers_detail::throw_out_of_range("invalid bitset position"); }
+  [[noreturn]] static void throw_invalid_argument_() { containers_detail::throw_invalid_argument("invalid bitset char"); }
+  [[noreturn]] static void throw_size_mismatch_() { containers_detail::throw_invalid_argument("bitset size mismatch"); }
 
 private:
   size_type bit_size_ {};

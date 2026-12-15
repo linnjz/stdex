@@ -22,15 +22,16 @@
 #include <compare>     // std::weak_ordering, std::three_way_comparable_with
 #include <concepts>    // std::convertible_to, std::equality_comparable, std::same_as
 #include <cstddef>     // std::size_t
-#include <cstdlib>     // std::abort
 #include <iterator>    // std::reverse_iterator
 #include <memory>      // std::construct_at, std::destroy_at, std::start_lifetime
-#include <new>         // std::bad_alloc
 #include <ranges>      // std::ranges::input_range, std::ranges::range_reference_t
-#include <stdexcept>   // std::out_of_range, std::length_error
 #include <type_traits> // std::is_trivially_destructible_v, std::is_constant_evaluated
 #include <utility>     // std::forward, std::move_if_noexcept
 #include <version>     // __cpp_lib_start_lifetime
+
+#include "containers_detail/container_compatible_range.hpp"
+#include "containers_detail/synth_three_way.hpp"
+#include "containers_detail/throw_helpers.hpp"
 
 namespace stdex
 {
@@ -52,54 +53,6 @@ inline constexpr uninitialized_t uninitialized {};
 
 namespace inplace_storage_detail
 {
-template <class R, class T>
-concept container_compatible_range = std::ranges::input_range<R> && std::convertible_to<std::ranges::range_reference_t<R>, T>;
-
-struct synth_three_way_fn
-{
-  template <class T, class U>
-  constexpr auto operator() (T const &lhs, U const &rhs) const
-  {
-    if constexpr (std::three_way_comparable_with<T, U>) {
-      return lhs <=> rhs;
-    } else {
-      if (lhs < rhs) return std::weak_ordering::less;
-      if (rhs < lhs) return std::weak_ordering::greater;
-      return std::weak_ordering::equivalent;
-    }
-  }
-};
-
-inline constexpr synth_three_way_fn synth_three_way {};
-
-[[noreturn]] inline void throw_out_of_range()
-{
-#if defined(_CPPUNWIND) || defined(__EXCEPTIONS)
-  throw std::out_of_range("index out of range");
-#else
-  std::abort();
-#endif
-}
-
-[[noreturn]] inline void throw_bad_alloc()
-{
-#if defined(_CPPUNWIND) || defined(__EXCEPTIONS)
-  throw std::bad_alloc();
-#else
-  std::abort();
-#endif
-}
-
-[[noreturn]] inline void throw_length_error(char const *what)
-{
-#if defined(_CPPUNWIND) || defined(__EXCEPTIONS)
-  throw std::length_error(what);
-#else
-  (void) what;
-  std::abort();
-#endif
-}
-
 /// @brief Size policy that stores the logical element count.
 ///
 /// Used by dynamically sized consumers such as `inplace_vector`.
@@ -272,13 +225,13 @@ public:
 
   [[nodiscard]] constexpr reference at(size_type const index)
   {
-    if (index >= size()) [[unlikely]] inplace_storage_detail::throw_out_of_range();
+    if (index >= size()) [[unlikely]] containers_detail::throw_index_out_of_range();
     return this->elements_[index];
   }
 
   [[nodiscard]] constexpr const_reference at(size_type const index) const
   {
-    if (index >= size()) [[unlikely]] inplace_storage_detail::throw_out_of_range();
+    if (index >= size()) [[unlikely]] containers_detail::throw_index_out_of_range();
     return this->elements_[index];
   }
 
@@ -356,10 +309,10 @@ public:
   }
 
   friend constexpr auto operator<=> (inplace_storage const &lhs, inplace_storage const &rhs)
-  requires requires (value_type const &lhs_value, value_type const &rhs_value) { inplace_storage_detail::synth_three_way(lhs_value, rhs_value); }
+  requires requires (value_type const &a, value_type const &b) { containers_detail::synth_three_way(a, b); }
   {
     return std::lexicographical_compare_three_way(lhs.begin(), lhs.end(), rhs.begin(), rhs.end(),
-                                                  inplace_storage_detail::synth_three_way);
+                                                  containers_detail::synth_three_way);
   }
 
 };
@@ -423,12 +376,12 @@ public:
 
   [[nodiscard]] constexpr reference at(size_type)
   {
-    inplace_storage_detail::throw_out_of_range();
+    containers_detail::throw_index_out_of_range();
   }
 
   [[nodiscard]] constexpr const_reference at(size_type) const
   {
-    inplace_storage_detail::throw_out_of_range();
+    containers_detail::throw_index_out_of_range();
   }
 
   [[nodiscard]] constexpr reference front() noexcept
@@ -501,10 +454,10 @@ public:
   }
 
   friend constexpr auto operator<=> (inplace_storage const &lhs, inplace_storage const &rhs)
-  requires requires (value_type const &lhs_value, value_type const &rhs_value) { inplace_storage_detail::synth_three_way(lhs_value, rhs_value); }
+  requires requires (value_type const &a, value_type const &b) { containers_detail::synth_three_way(a, b); }
   {
     return std::lexicographical_compare_three_way(lhs.begin(), lhs.end(), rhs.begin(), rhs.end(),
-                                                  inplace_storage_detail::synth_three_way);
+                                                  containers_detail::synth_three_way);
   }
 };
 } // namespace stdex

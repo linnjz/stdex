@@ -23,6 +23,8 @@
 #include <type_traits>  // std::conditional_t
 #include <utility>      // std::pair (reference may be a pair proxy)
 
+#include "../containers_detail/arrow_proxy.hpp"
+
 namespace stdex::unordered_flat_detail
 {
 template <class Traits, class Hasher, class KeyEqual, class Allocator>
@@ -84,22 +86,9 @@ public:
   using reference         = iterator_reference_t<Traits, IsConstant>;
   using const_reference   = typename Traits::const_reference;
 
-  /// Holds the proxy produced by operator* so operator-> can hand back a pointer
-  /// to it; the temporary lives until the end of the full expression, which is
-  /// all `it->member` needs.
-  class arrow_proxy
-  {
-  public:
-    constexpr explicit arrow_proxy(reference ref) noexcept
-        : ref_ { ref }
-    {
-    }
-
-    constexpr reference *operator->() noexcept { return std::addressof(ref_); }
-
-  private:
-    reference ref_;
-  };
+  using arrow_proxy = containers_detail::arrow_proxy<
+                      hash_table_iterator<Traits, value_pointer, group_pointer, IsConstant>,
+                      reference>;
 
   constexpr hash_table_iterator() noexcept
       : element_ptr_ { nullptr }

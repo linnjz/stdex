@@ -21,16 +21,16 @@
 #include <compare>          // std::three_way_comparable, std::three_way_comparable_with, std::weak_ordering
 #include <concepts>         // std::constructible_from, std::convertible_to
 #include <cstddef>          // std::size_t, std::ptrdiff_t
-#include <cstdlib>          // std::abort
 #include <initializer_list> // std::initializer_list
 #include <iterator>         // std::input_iterator, std::sentinel_for, std::iter_reference_t
 #include <memory>           // std::allocator, std::allocator_traits
 #include <ranges>           // std::ranges::input_range, std::from_range_t, std::ranges::begin/end
-#include <stdexcept>        // std::out_of_range
 #include <type_traits>      // std::is_nothrow_move_constructible_v, std::remove_cv_t
 #include <utility>          // std::forward, std::move
 #include <version>          // __cpp_lib_containers_ranges
 
+#include "containers_detail/synth_three_way.hpp"
+#include "containers_detail/throw_helpers.hpp"
 #include "inline_storage.hpp"
 
 namespace stdex
@@ -227,13 +227,13 @@ public:
 
   [[nodiscard]] constexpr reference at(size_type const index)
   {
-    if (index >= size()) [[unlikely]] throw_out_of_range_();
+    if (index >= size()) [[unlikely]] containers_detail::throw_index_out_of_range();
     return data()[index];
   }
 
   [[nodiscard]] constexpr const_reference at(size_type const index) const
   {
-    if (index >= size()) [[unlikely]] throw_out_of_range_();
+    if (index >= size()) [[unlikely]] containers_detail::throw_index_out_of_range();
     return data()[index];
   }
 
@@ -451,17 +451,17 @@ public:
   // Comparison
   // ---------------------------------------------------------------------------
 
-  [[nodiscard]] constexpr bool operator== (inlined_vector const &other) const
+  [[nodiscard]] friend constexpr bool operator== (inlined_vector const &lhs, inlined_vector const &rhs)
   {
-    if (size() != other.size()) return false;
-    return storage_equal_(static_cast<base const &>(other));
+    if (lhs.size() != rhs.size()) return false;
+    return lhs.storage_equal_(static_cast<base const &>(rhs));
   }
 
-  [[nodiscard]] constexpr auto operator<=> (inlined_vector const &other) const
-  requires requires (value_type const &a, value_type const &b) { base::synth_three_way(a, b); }
+  [[nodiscard]] friend constexpr auto operator<=> (inlined_vector const &lhs, inlined_vector const &rhs)
+  requires requires (value_type const &a, value_type const &b) { containers_detail::synth_three_way(a, b); }
   {
-    return std::lexicographical_compare_three_way(begin(), end(), other.begin(), other.end(),
-                                                  base::synth_three_way);
+    return std::lexicographical_compare_three_way(lhs.begin(), lhs.end(), rhs.begin(), rhs.end(),
+                                                  containers_detail::synth_three_way);
   }
 
   // ---------------------------------------------------------------------------
@@ -476,16 +476,6 @@ public:
   friend constexpr void swap(inlined_vector &lhs, inlined_vector &rhs) noexcept(noexcept(lhs.swap(rhs)))
   {
     lhs.swap(rhs);
-  }
-
-private:
-  [[noreturn]] static void throw_out_of_range_()
-  {
-#if defined(_CPPUNWIND) || defined(__EXCEPTIONS)
-    throw std::out_of_range("inlined_vector::at: index out of range");
-#else
-    std::abort();
-#endif
   }
 };
 } // namespace stdex

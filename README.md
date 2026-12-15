@@ -2,7 +2,7 @@
 
 A header-only C++ extension library: portable 128-bit integers, hashing, fast modular arithmetic, flat hash tables, inlined bitsets, stable radix sort, minimal perfect hashing, 64-bit pseudorandom number generators, and small utilities.
 
-All public library headers live under `include/` in namespace `stdex` (hash-table internals in `stdex::unordered_flat_detail` and `stdex::minimal_perfect_hash_detail`); the standalone macro headers live under `marco/` (see [Macro headers](#macro-headers-marco)). The library has no runtime dependencies; tests use CTest and benchmarks use Google Benchmark plus Boost / Abseil / frozen for comparison.
+All public library headers live under `include/` in namespace `stdex` (shared container internals under `include/containers_detail/`, hash-table internals in `stdex::unordered_flat_detail` and `stdex::minimal_perfect_hash_detail`); the standalone macro headers live under `marco/` (see [Macro headers](#macro-headers-marco)). The library has no runtime dependencies; tests use CTest and benchmarks use Google Benchmark plus Boost / Abseil / frozen for comparison.
 
 ## Requirements
 
@@ -14,6 +14,7 @@ All public library headers live under `include/` in namespace `stdex` (hash-tabl
 
 ```text
 include/                        public headers (add to include path)
+  containers_detail/            shared container implementation details (see table)
   unordered_flat_detail/        hash-table implementation details (see table)
   minimal_perfect_hash_detail/  minimal-perfect hash-table implementation details (see table)
 marco/                          standalone macro headers (add to include path)
@@ -33,8 +34,8 @@ CMakePresets.json               base/toolchain presets (MSVC, clang-cl, clang, g
 | `include/fancy_pointer_iterator.hpp`   | C++20    | Fancy-pointer-aware random-access iterator (`stdex::fancy_pointer_iterator<ValueType, Pointer, Container>`) with the full comparison/arithmetic operator set, a `std::pointer_traits` specialization, conditional `noexcept`, and layered pointer concepts selecting `iterator_concept` (contiguous when the pointer offers linear addressing and a valid `std::to_address`). Standalone utility for containers that cannot expose raw-pointer iterators. |
 | `include/uninitialized_algorithms.hpp` | C++20    | Allocator-aware `uninitialized_copy`/`move`/`fill`/`default_construct`/`value_construct` (with `_n`, sentinel and explicit-`Allocator` overloads), plus `default_construct_in_place`, the `has_custom_construct`/`has_custom_destroy` concepts, and `uninitialized_backout` rollback helpers. Used by `inline_storage.hpp` and `uninitialized_buffer.hpp`. |
 | `include/uninitialized_buffer.hpp`     | C++20    | Fixed-size allocator-backed raw storage (`stdex::uninitialized_buffer<T, Allocator>`) for trivially default-constructible types, with rebound/fancy-pointer support, accessors, size queries and move semantics. Copy is enabled only when `T` is trivially copyable and both `T` and the allocator are copy-constructible (assignment additionally requires copy-assignability). |
-| `include/inline_storage.hpp`           | C++20    | Generic `stdex::inline_storage<T, N, Allocator>` base: inline (SBO) storage for `N` elements with heap fallback, plus construct/destroy/relocate helpers and RAII guards; `swap` and `shrink_to_fit` keep ownership and size state consistent under throwing transfers. Iterators expose raw pointers even with fancy-pointer allocators. Distinct from `unordered_flat_detail/inline_storage.hpp`; reused by `inlined_bitset.hpp`/`inlined_vector.hpp`, and hosts the shared `synth_three_way` comparator. |
-| `include/inplace_storage.hpp`          | C++20    | Generic fixed-capacity element storage (`stdex::inplace_storage<T, N, SizePolicy>`) shared by `inplace_vector`/`inplace_array`. Selects `array_storage` (trivial values before C++26, constexpr-friendly), `trivial_union_storage` (C++26 `std::start_lifetime`) or `nontrivial_storage`; the injected `SizePolicy` gives logical-size (`inplace_vector`) or fixed-count (`inplace_array`) behaviour. Buffers are sized exactly `N` (`N == 0` reserves nothing). Also hosts the shared `synth-three-way` comparator and `container_compatible_range` concept. |
+| `include/inline_storage.hpp`           | C++20    | Generic `stdex::inline_storage<T, N, Allocator>` base: inline (SBO) storage for `N` elements with heap fallback, plus construct/destroy/relocate helpers and RAII guards; `swap` and `shrink_to_fit` keep ownership and size state consistent under throwing transfers. Iterators expose raw pointers even with fancy-pointer allocators. Distinct from `unordered_flat_detail/inline_storage.hpp`; reused by `inlined_bitset.hpp`/`inlined_vector.hpp`. |
+| `include/inplace_storage.hpp`          | C++20    | Generic fixed-capacity element storage (`stdex::inplace_storage<T, N, SizePolicy>`) shared by `inplace_vector`/`inplace_array`. Selects `array_storage` (trivial values before C++26, constexpr-friendly), `trivial_union_storage` (C++26 `std::start_lifetime`) or `nontrivial_storage`; the injected `SizePolicy` gives logical-size (`inplace_vector`) or fixed-count (`inplace_array`) behaviour. Buffers are sized exactly `N` (`N == 0` reserves nothing). |
 | `include/union_storage.hpp`            | C++20    | Tagged union storage engine (`stdex::union_storage<Ts...>`) shared by the sum-type headers: recursive union with chained constexpr construction, minimal-width discriminator, P0848-conditional special members, and dispatched get/emplace/destroy/copy/move/swap, plus allocator-aware `emplace_with_allocator` / `destroy_*_with_allocator` entry points. Ships `storage_traits` plus an opt-in `pointer_niche_storage` (the `optional<T&>` representation) and a `storage_for` policy selector. Also hosts the tag-less single-value kernel `untagged_union_storage<T>`, whose lifetime the caller manages. `detail/variant_dispatch.hpp` supplies the stamped-switch `at_index` used by visitation. |
 | `include/optional.hpp`                 | C++20    | Optional value wrapper (`stdex::optional<T>`): full C++17/20 API plus C++23 monadic `and_then`/`transform`/`or_else` and C++26 additions — `optional<T&>` reference specialization (P2988, pointer representation, `sizeof == sizeof(T*)`, rebinding assignment), begin/end range support (P3168) and `ranges::enable_view`/`enable_borrowed_range`. Lifetime and P0848 conditional triviality are delegated to `union_storage<T>`; the C++26 surface is available on a C++20 baseline. An opt-in sentinel niche (`stdex::optional_niche<T>`) drops the discriminator entirely (size == sizeof(T)) for trivially-copyable pointer/enum/handle types. Also `value_or_else` (P3413R0): lazily-evaluated fallback. |
 | `include/variant.hpp`                  | C++20    | Tagged union `stdex::variant<Ts...>`: C++17 API + C++20 three-way comparison + C++26 member `visit`/`visit<R>` (P2637). Overload-resolution converting constructor (accepted index), `get`/`get_if`/`holds_alternative`, `emplace`, `swap`, multi-variant Cartesian `visit` (stamped-switch dispatch), comparisons, `hash`, `variant_size`/`variant_alternative`, `monostate`. Storage/lifetime/triviality delegated to `union_storage<Ts...>`; `valueless_by_exception` supported. Also `match(v, handlers...)` overload-set dispatch (via `overloaded`). |
@@ -86,7 +87,6 @@ Included indirectly by the map/set facades (upstream Boost.FoA layout: public he
 | `hash_table_iterator.hpp` | Forward iterators (const/mutable + lazy variants) shared by map and set. |
 | `ufmap_traits.hpp`        | Map traits: `pair<const Key, T>` value model, `key_fn`, reference proxies. |
 | `ufset_traits.hpp`        | Set traits: key-is-value model.                              |
-| `try_key_extraction.hpp`  | `try_key_extraction`: perfect-forwarding key hint extraction for `emplace` (avoids hashing before knowing whether construction is possible). |
 
 ### `include/minimal_perfect_hash_detail/` internals
 
@@ -97,6 +97,21 @@ Included indirectly by the map/set facades (upstream Boost.FoA layout: public he
 | `mphmap_traits.hpp` | Map traits: `value_type` is `std::pair<Key, Mapped>`, with `key_of` / `mapped_of` accessors. |
 | `mphset_traits.hpp` | Set traits: key-is-value model with the same accessors. |
 | `pointer_wrapper.hpp` | Owning raw-pointer handle for heap value storage: stores only the allocator pointer (the allocator itself lives in `ptr_hash`), reached through `std::to_address` so fancy pointers work without a per-buffer allocator copy. |
+
+### `include/containers_detail/` internals
+
+Shared implementation utilities for the Sequence Containers, Associative Containers and Unordered Associative Containers families.
+
+| File | Purpose |
+| ---- | ------- |
+| `container_compatible_range.hpp` | `container_compatible_range<R, T>` concept for range constructors. |
+| `synth_three_way.hpp` | `synth_three_way`: `<=>` when available, otherwise a synthesized `weak_ordering` from `<`, plus `synth_three_way_result`. |
+| `hash_traits.hpp` | Shared hash-container constraints: `is_allocator`, `is_hasher_for`, `has_is_transparent`, `transparent_hash_equal`, `not_iterator_convertible`. |
+| `associative_traits.hpp` | Deduction-guide key/mapped type aliases: `guide_key_t`, `guide_mapped_t`, `range_key_t`, `range_mapped_t`, `iter_key_t`, `iter_mapped_t`. |
+| `arrow_proxy.hpp` | Iterator-friended `arrow_proxy<Friend, Reference>` for iterators whose `operator*` returns a synthesized proxy. |
+| `standard_allocator.hpp` | `standard_allocator` concept: probes an allocator through `std::allocator_traits` (pointer, rebind, traits typedefs and operations). |
+| `try_key_extraction.hpp` | `try_key_extraction`: perfect-forwarding key hint extraction for `emplace` (avoids hashing before knowing whether construction is possible). |
+| `throw_helpers.hpp` | Single exceptions-off policy: `throw_out_of_range`/`throw_length_error`/`throw_bad_alloc`/`throw_invalid_argument`/`throw_overflow_error`/`throw_runtime_error` wrappers over `throw_exception`, so a check cannot accidentally require exception support. |
 
 ## Macro headers (`marco/`)
 

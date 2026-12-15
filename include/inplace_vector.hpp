@@ -30,6 +30,7 @@
 #include <utility>          // std::forward, std::move, std::swap
 #include <version>          // __cpp_lib_containers_ranges
 
+#include "containers_detail/throw_helpers.hpp"
 #include "inplace_storage.hpp"
 #include "optional.hpp"
 #include "uninitialized_algorithms.hpp"
@@ -138,7 +139,7 @@ public:
   constexpr explicit inplace_vector(size_type const count)
       : inplace_vector {}
   {
-    if (count > capacity()) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+    if (count > capacity()) [[unlikely]] containers_detail::throw_bad_alloc();
     (void) ::stdex::uninitialized_value_construct_n(data(), static_cast<difference_type>(count));
     this->size_ = count;
   }
@@ -146,7 +147,7 @@ public:
   constexpr inplace_vector(size_type const count, const_reference value)
       : inplace_vector {}
   {
-    if (count > capacity()) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+    if (count > capacity()) [[unlikely]] containers_detail::throw_bad_alloc();
     (void) ::stdex::uninitialized_fill_n(data(), static_cast<difference_type>(count), value);
     this->size_ = count;
   }
@@ -164,7 +165,7 @@ public:
   }
 
 #ifdef __cpp_lib_containers_ranges
-  template <inplace_storage_detail::container_compatible_range<value_type> R>
+  template <containers_detail::container_compatible_range<value_type> R>
   constexpr inplace_vector(std::from_range_t, R &&rg)
       : inplace_vector {}
   {
@@ -203,7 +204,7 @@ public:
   static constexpr void shrink_to_fit() noexcept { }
   static constexpr void reserve(size_type const count)
   {
-    if (count > N) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+    if (count > N) [[unlikely]] containers_detail::throw_bad_alloc();
   }
 
   // ---------------------------------------------------------------------------
@@ -336,7 +337,7 @@ public:
     if constexpr (std::assignable_from<value_type &, std::iter_reference_t<InputIt>>) {
       if constexpr (std::forward_iterator<InputIt>) {
         size_type const count = static_cast<size_type>(std::ranges::distance(first, last));
-        if (count > capacity()) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+        if (count > capacity()) [[unlikely]] containers_detail::throw_bad_alloc();
         assign_forward_(first, count);
       } else {
         assign_input_(first, last);
@@ -344,7 +345,7 @@ public:
     } else {
       if constexpr (std::forward_iterator<InputIt>) {
         size_type const count = static_cast<size_type>(std::ranges::distance(first, last));
-        if (count > capacity()) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+        if (count > capacity()) [[unlikely]] containers_detail::throw_bad_alloc();
         clear();
         for (; first != last; ++first) (void) unchecked_emplace_back(*first); // capacity pre-checked
       } else {
@@ -354,7 +355,7 @@ public:
     }
   }
 
-  template <inplace_storage_detail::container_compatible_range<value_type> R>
+  template <containers_detail::container_compatible_range<value_type> R>
   constexpr void assign_range(R &&rg)
   {
     assign(std::ranges::begin(rg), std::ranges::end(rg));
@@ -362,7 +363,7 @@ public:
 
   constexpr void assign(size_type const count, const_reference value)
   {
-    if (count > capacity()) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+    if (count > capacity()) [[unlikely]] containers_detail::throw_bad_alloc();
 
     value_type const copy(value);
     if constexpr (std::is_assignable_v<value_type &, const_reference>) {
@@ -392,7 +393,7 @@ public:
 private:
   constexpr size_type resize_prepare_(size_type const count)
   {
-    if (count > capacity()) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+    if (count > capacity()) [[unlikely]] containers_detail::throw_bad_alloc();
     size_type const old = size();
     if (count < old) {
       destroy_from_(count);
@@ -453,7 +454,7 @@ public:
   requires std::constructible_from<value_type, Args...>
   constexpr reference emplace_back(Args &&...args)
   {
-    if (size() == capacity()) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+    if (size() == capacity()) [[unlikely]] containers_detail::throw_bad_alloc();
     return unchecked_emplace_back(std::forward<Args>(args)...);
   }
 
@@ -485,13 +486,13 @@ public:
     return try_emplace_back(std::move(value));
   }
 
-  template <inplace_storage_detail::container_compatible_range<value_type> R>
+  template <containers_detail::container_compatible_range<value_type> R>
   constexpr void append_range(R &&rg)
   {
     if constexpr (std::ranges::sized_range<R> || std::ranges::forward_range<R>) {
       size_type const count = static_cast<size_type>(std::ranges::distance(rg));
       size_type const old   = size();
-      if (count > capacity() - old) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+      if (count > capacity() - old) [[unlikely]] containers_detail::throw_bad_alloc();
 
       if constexpr (uninitialized_detail::iter_copy_cat<std::ranges::iterator_t<R>, value_type *>::bitcopy_constructible) {
         if (!std::is_constant_evaluated()) {
@@ -522,7 +523,7 @@ public:
   constexpr iterator emplace(const_iterator position, Args &&...args)
   {
     size_type const old = size();
-    if (old == capacity()) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+    if (old == capacity()) [[unlikely]] containers_detail::throw_bad_alloc();
     size_type const index = static_cast<size_type>(position - cbegin());
 
     if constexpr (uninitialized_detail::iter_move_cat<value_type *, value_type *>::bitcopy_constructible && std::is_trivially_destructible_v<value_type>) {
@@ -556,7 +557,7 @@ public:
   requires std::movable<value_type>
   {
     size_type const old = size();
-    if (count > capacity() - old) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+    if (count > capacity() - old) [[unlikely]] containers_detail::throw_bad_alloc();
     size_type const index = static_cast<size_type>(position - cbegin());
     if (count == 0) [[unlikely]] return begin() + static_cast<difference_type>(index);
 
@@ -588,7 +589,7 @@ public:
 
     if constexpr (std::forward_iterator<InputIt>) {
       size_type const count = static_cast<size_type>(std::ranges::distance(first, last));
-      if (count > capacity() - old) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+      if (count > capacity() - old) [[unlikely]] containers_detail::throw_bad_alloc();
       if (count == 0) [[unlikely]] return begin() + static_cast<difference_type>(index);
 
       constexpr bool can_relocate = uninitialized_detail::iter_move_cat<value_type *, value_type *>::bitcopy_constructible && std::is_trivially_destructible_v<value_type>;
@@ -611,7 +612,7 @@ public:
     return begin() + static_cast<difference_type>(index);
   }
 
-  template <inplace_storage_detail::container_compatible_range<value_type> R>
+  template <containers_detail::container_compatible_range<value_type> R>
   requires std::movable<value_type>
   constexpr iterator insert_range(const_iterator position, R &&rg)
   {
@@ -690,11 +691,10 @@ public:
   }
 
   friend constexpr auto operator<=> (inplace_vector const &lhs, inplace_vector const &rhs)
-  requires requires (value_type const &lhs_value, value_type const &rhs_value) {
-    inplace_storage_detail::synth_three_way(lhs_value, rhs_value);
-  }
+  requires requires (value_type const &a, value_type const &b) { containers_detail::synth_three_way(a, b); }
   {
-    return std::lexicographical_compare_three_way(lhs.begin(), lhs.end(), rhs.begin(), rhs.end(), inplace_storage_detail::synth_three_way);
+    return std::lexicographical_compare_three_way(lhs.begin(), lhs.end(), rhs.begin(), rhs.end(),
+                                                  containers_detail::synth_three_way);
   }
 };
 
@@ -767,30 +767,30 @@ public:
 
   constexpr explicit inplace_vector(size_type const count)
   {
-    if (count != 0) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+    if (count != 0) [[unlikely]] containers_detail::throw_bad_alloc();
   }
 
   constexpr inplace_vector(size_type const count, const_reference)
   {
-    if (count != 0) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+    if (count != 0) [[unlikely]] containers_detail::throw_bad_alloc();
   }
 
   template <std::input_iterator InputIt, std::sentinel_for<InputIt> Sentinel>
   constexpr inplace_vector(InputIt first, Sentinel last)
   {
-    if (first != last) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+    if (first != last) [[unlikely]] containers_detail::throw_bad_alloc();
   }
 
   constexpr inplace_vector(std::initializer_list<value_type> ilist)
   {
-    if (ilist.size() != 0) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+    if (ilist.size() != 0) [[unlikely]] containers_detail::throw_bad_alloc();
   }
 
 #ifdef __cpp_lib_containers_ranges
-  template <inplace_storage_detail::container_compatible_range<value_type> R>
+  template <containers_detail::container_compatible_range<value_type> R>
   constexpr inplace_vector(std::from_range_t, R &&rg)
   {
-    if (std::ranges::begin(rg) != std::ranges::end(rg)) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+    if (std::ranges::begin(rg) != std::ranges::end(rg)) [[unlikely]] containers_detail::throw_bad_alloc();
   }
 #endif
 
@@ -800,30 +800,30 @@ public:
 
   constexpr inplace_vector &operator=(std::initializer_list<value_type> ilist)
   {
-    if (ilist.size() != 0) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+    if (ilist.size() != 0) [[unlikely]] containers_detail::throw_bad_alloc();
     return *this;
   }
 
   template <std::input_iterator InputIt, std::sentinel_for<InputIt> Sentinel>
   constexpr void assign(InputIt first, Sentinel last)
   {
-    if (first != last) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+    if (first != last) [[unlikely]] containers_detail::throw_bad_alloc();
   }
 
-  template <inplace_storage_detail::container_compatible_range<value_type> R>
+  template <containers_detail::container_compatible_range<value_type> R>
   constexpr void assign_range(R &&rg)
   {
-    if (std::ranges::begin(rg) != std::ranges::end(rg)) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+    if (std::ranges::begin(rg) != std::ranges::end(rg)) [[unlikely]] containers_detail::throw_bad_alloc();
   }
 
   constexpr void assign(size_type const count, const_reference)
   {
-    if (count != 0) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+    if (count != 0) [[unlikely]] containers_detail::throw_bad_alloc();
   }
 
   constexpr void assign(std::initializer_list<value_type> ilist)
   {
-    if (ilist.size() != 0) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+    if (ilist.size() != 0) [[unlikely]] containers_detail::throw_bad_alloc();
   }
 
   // ---------------------------------------------------------------------------
@@ -835,7 +835,7 @@ public:
 
   static constexpr void reserve(size_type const count)
   {
-    if (count != 0) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+    if (count != 0) [[unlikely]] containers_detail::throw_bad_alloc();
   }
 
   // ---------------------------------------------------------------------------
@@ -844,19 +844,19 @@ public:
 
   constexpr void resize(size_type const count)
   {
-    if (count != 0) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+    if (count != 0) [[unlikely]] containers_detail::throw_bad_alloc();
   }
 
   constexpr void resize(size_type const count, const_reference)
   {
-    if (count != 0) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+    if (count != 0) [[unlikely]] containers_detail::throw_bad_alloc();
   }
 
   template <class... Args>
-  constexpr reference emplace_back(Args &&...) { inplace_storage_detail::throw_bad_alloc(); }
-  constexpr reference push_back(const_reference) { inplace_storage_detail::throw_bad_alloc(); }
+  constexpr reference emplace_back(Args &&...) { containers_detail::throw_bad_alloc(); }
+  constexpr reference push_back(const_reference) { containers_detail::throw_bad_alloc(); }
 
-  constexpr reference push_back(value_type &&) { inplace_storage_detail::throw_bad_alloc(); }
+  constexpr reference push_back(value_type &&) { containers_detail::throw_bad_alloc(); }
 
   template <class... Args>
   [[nodiscard]] constexpr stdex::optional<value_type &> try_emplace_back(Args &&...) noexcept
@@ -874,38 +874,38 @@ public:
     return try_emplace_back();
   }
 
-  template <inplace_storage_detail::container_compatible_range<value_type> R>
+  template <containers_detail::container_compatible_range<value_type> R>
   constexpr void append_range(R &&rg)
   {
-    if (std::ranges::begin(rg) != std::ranges::end(rg)) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+    if (std::ranges::begin(rg) != std::ranges::end(rg)) [[unlikely]] containers_detail::throw_bad_alloc();
   }
 
   constexpr void pop_back() noexcept { assert(false && "inplace_vector<T, 0>::pop_back on empty"); }
 
   template <class... Args>
-  constexpr iterator emplace(const_iterator, Args &&...) { inplace_storage_detail::throw_bad_alloc(); }
-  constexpr iterator insert(const_iterator, const_reference) { inplace_storage_detail::throw_bad_alloc(); }
-  constexpr iterator insert(const_iterator, value_type &&) { inplace_storage_detail::throw_bad_alloc(); }
+  constexpr iterator emplace(const_iterator, Args &&...) { containers_detail::throw_bad_alloc(); }
+  constexpr iterator insert(const_iterator, const_reference) { containers_detail::throw_bad_alloc(); }
+  constexpr iterator insert(const_iterator, value_type &&) { containers_detail::throw_bad_alloc(); }
   constexpr iterator insert(const_iterator, size_type const count, const_reference)
   {
-    if (count != 0) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+    if (count != 0) [[unlikely]] containers_detail::throw_bad_alloc();
     return nullptr;
   }
   template <std::input_iterator InputIt, std::sentinel_for<InputIt> Sentinel>
   constexpr iterator insert(const_iterator, InputIt first, Sentinel last)
   {
-    if (first != last) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+    if (first != last) [[unlikely]] containers_detail::throw_bad_alloc();
     return nullptr;
   }
-  template <inplace_storage_detail::container_compatible_range<value_type> R>
+  template <containers_detail::container_compatible_range<value_type> R>
   constexpr iterator insert_range(const_iterator, R &&rg)
   {
-    if (std::ranges::begin(rg) != std::ranges::end(rg)) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+    if (std::ranges::begin(rg) != std::ranges::end(rg)) [[unlikely]] containers_detail::throw_bad_alloc();
     return nullptr;
   }
   constexpr iterator insert(const_iterator, std::initializer_list<value_type> ilist)
   {
-    if (ilist.size() != 0) [[unlikely]] inplace_storage_detail::throw_bad_alloc();
+    if (ilist.size() != 0) [[unlikely]] containers_detail::throw_bad_alloc();
     return nullptr;
   }
 

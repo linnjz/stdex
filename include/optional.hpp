@@ -82,7 +82,7 @@ namespace optional_detail
 /// @brief Throws `bad_optional_access`, or aborts when exceptions are off.
 [[noreturn]] inline void throw_bad_optional_access()
 {
-#if defined(_CPPUNWIND) || defined(__EXCEPTIONS)
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
   throw bad_optional_access {};
 #else
   std::abort();

@@ -21,15 +21,14 @@
 #include <compare>     // std::common_comparison_category_t, std::strong_ordering
 #include <concepts>    // std::constructible_from
 #include <cstddef>     // std::size_t
-#include <cstdlib>     // std::abort
 #include <iterator>    // std::reverse_iterator
 #include <limits>      // std::numeric_limits
 #include <memory>      // std::allocator, std::allocator_traits, std::to_address,
                        // std::construct_at, std::destroy_at
-#include <stdexcept>   // std::length_error
 #include <type_traits> // std::is_unsigned_v, std::is_nothrow_default_constructible_v
 #include <utility>     // std::forward
 
+#include "containers_detail/throw_helpers.hpp"
 #include "uninitialized_algorithms.hpp"
 
 #if defined(__clang__)
@@ -45,31 +44,6 @@
 
 namespace stdex
 {
-namespace inline_storage_detail
-{
-/// @brief `synth-three-way`: `<=>` when available, otherwise a synthesized
-/// `weak_ordering` from `<`.
-///
-/// This is the rule the standard algorithms use, and the one `std::vector` and
-/// `std::inplace_vector` follow. It lives here so every `inline_storage`-based
-/// container shares one definition; derived types reach it through
-/// `base::synth_three_way`.
-struct synth_three_way_fn
-{
-  template <class L, class R>
-  constexpr auto operator() (L const &lhs, R const &rhs) const
-  {
-    if constexpr (std::three_way_comparable_with<L, R>) {
-      return lhs <=> rhs;
-    } else {
-      if (lhs < rhs) return std::weak_ordering::less;
-      if (rhs < lhs) return std::weak_ordering::greater;
-      return std::weak_ordering::equivalent;
-    }
-  }
-};
-} // namespace inline_storage_detail
-
 /** @brief Tag type selecting the heap-only `shrink_to_fit` overload. */
 struct stay_on_heap_t
 {
@@ -143,15 +117,6 @@ protected:
   static constexpr bool is_pocma_v        = allocator_traits::propagate_on_container_move_assignment::value;
   static constexpr bool is_pocs_v         = allocator_traits::propagate_on_container_swap::value;
   static constexpr bool is_always_equal_v = allocator_traits::is_always_equal::value;
-
-  /**
-   * @brief Shared comparator that applies the synth-three-way rule.
-   * 
-   * Derived containers call `base::synth_three_way(a, b)` or pass it as the
-   * comparator to get `std::vector`-style ordering for element types that
-   * only provide `<`.
-   */
-  static constexpr inline_storage_detail::synth_three_way_fn synth_three_way {};
 
   static constexpr bool allocators_equal_(allocator_type const &left, allocator_type const &right) noexcept
   {
@@ -1466,14 +1431,7 @@ protected:
     size_ = (count << size_type(1)) | flag;
   }
 
-  [[noreturn]] static void throw_length_error_()
-  {
-#if defined(_CPPUNWIND) || defined(__EXCEPTIONS)
-    throw std::length_error("requested size exceeds max_size()");
-#else
-    std::abort();
-#endif
-  }
+  [[noreturn]] static void throw_length_error_() { containers_detail::throw_length_error("requested size exceeds max_size()"); }
 
 protected:
   struct heap_block

@@ -31,7 +31,7 @@
 #  pragma warning(disable : 5030)
 #endif
 
-namespace stdex::unordered_flat_detail
+namespace stdex::containers_detail
 {
 // clang-format off
 struct extract_key_priority_tag0 {};
@@ -92,7 +92,7 @@ try_key_extraction(WithKey with_key, WithoutKey without_key, Args &&...args)
   using Ret = decltype(without_key(std::forward<Args>(args)...));
   return try_key_extraction_impl<KeyT, Ret>(extract_key_priority_tag1 {}, with_key, without_key, std::forward<Args>(args)...);
 }
-} // namespace stdex::unordered_flat_detail
+} // namespace stdex::containers_detail
 
 #if defined(__clang__)
 #  pragma clang diagnostic pop
