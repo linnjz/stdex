@@ -14,24 +14,24 @@ on:
         required: false
         default: ""
       relaxed:
-        description: "Linux gcc/clang: add -w to suppress warnings (only if pre-existing warnings reappear; strict is green)"
+        description: "Add -w (or /w) to suppress warnings during the full test run"
         required: false
         default: "false"
 
 jobs:
   test:
-    name: ${{ matrix.os }} / ${{ matrix.compiler }} / C++${{ github.event.inputs.cxx_version || '23' }}
+    name: ${{ matrix.os }} / ${{ matrix.compiler }} / C++${{ github.event.inputs.cxx_version || matrix.std }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-latest, compiler: msvc }
-          - { os: windows-latest, compiler: clang-cl }
-          - { os: ubuntu-latest,  compiler: gcc }
-          - { os: ubuntu-latest,  compiler: clang }
+          - { os: windows-latest, compiler: msvc,     std: 23 }
+          - { os: windows-latest, compiler: clang-cl, std: 23 }
+          - { os: ubuntu-latest,  compiler: gcc,      std: 23 }
+          - { os: ubuntu-latest,  compiler: clang,    std: 23 }
     env:
-      CXX_STANDARD: ${{ github.event.inputs.cxx_version || '23' }}
+      CXX_STANDARD: ${{ github.event.inputs.cxx_version || matrix.std }}
       DEFINES: ${{ github.event.inputs.defines || '' }}
       RELAXED: ${{ github.event.inputs.relaxed || 'false' }}
     steps:
@@ -43,9 +43,9 @@ jobs:
         if: runner.os == 'Windows'
         uses: seanmiddleditch/gha-setup-ninja@v5
 
-      - name: Ensure Ninja (Linux)
+      - name: Ensure Ninja and OpenMP (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y ninja-build
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libomp-dev
 
       - name: Setup MSVC developer environment
         if: runner.os == 'Windows'
@@ -53,15 +53,53 @@ jobs:
         with:
           arch: x64
 
-      - name: Run all tests (Windows: msvc / clang-cl)
-        if: runner.os == 'Windows'
+      # The MSVC STL rejects clang-cl older than the version it was validated
+      # against (14.52 requires Clang 22+), so the runner's preinstalled LLVM
+      # cannot compile this job.
+      - name: Ensure Clang 22 for clang-cl
+        if: runner.os == 'Windows' && matrix.compiler == 'clang-cl'
         shell: pwsh
-        run: ./ci/run-tests.ps1 -Compiler ${{ matrix.compiler }} -CxxStandard $env:CXX_STANDARD -Defines $env:DEFINES
-
-      - name: Run all tests (Linux: gcc / clang)
-        if: runner.os == 'Linux'
-        shell: bash
         run: |
-          extra=""
-          if [ "${RELAXED}" = "true" ]; then extra="-r"; fi
-          bash ./ci/run-tests.sh -c ${{ matrix.compiler }} -s "$CXX_STANDARD" -d "$DEFINES" $extra
+          $llvmBin = Join-Path $env:ProgramFiles 'LLVM\bin'
+          $clang   = Join-Path $llvmBin 'clang-cl.exe'
+          $version = & $clang --version | Select-Object -First 1
+          if ($version -notmatch 'clang version (\d+)\.' -or [int]$Matches[1] -lt 22) {
+            choco install llvm --version=22.1.8 -y --no-progress --force
+            $env:Path = "$llvmBin;$env:Path"
+            $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          & $clang --version | Select-Object -First 2
+
+      - name: Run full test suite
+        shell: pwsh
+        run: |
+          $params = @{
+            Compiler    = '${{ matrix.compiler }}'
+            CxxStandard = $env:CXX_STANDARD
+            Defines     = $env:DEFINES
+          }
+          if ($env:RELAXED -eq 'true') { $params.Relaxed = $true }
+          ./ci/run-tests.ps1 @params
+
+  bench-build:
+    name: bench / ${{ matrix.os }} / ${{ matrix.compiler }} / C++${{ matrix.std }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, compiler: gcc,   std: 23 }
+          - { os: ubuntu-latest, compiler: clang, std: 23 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Ensure Ninja, Google Benchmark and OpenMP
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libbenchmark-dev libomp-dev
+
+      # BUILD_TESTING=OFF: only prove that the benchmarks compile and link.
+      # They are never executed; timings on shared runners are noise.
+      - name: Verify benchmarks compile and link
+        shell: pwsh
+        run: ./ci/run-bench.ps1 -Compiler ${{ matrix.compiler }} -CxxStandard ${{ matrix.std }}
