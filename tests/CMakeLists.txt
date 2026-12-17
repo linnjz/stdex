@@ -91,6 +91,7 @@ stdex_add_test(test_constant_wrapper test_constant_wrapper.cpp)
 stdex_add_test(test_functional test_functional.cpp)
 
 stdex_add_test(test_union_storage test_union_storage.cpp)
+stdex_add_test(test_btree test_btree.cpp)
 stdex_add_test(test_variant test_variant.cpp)
 stdex_add_test(test_optional test_optional.cpp)
 stdex_add_test(test_expected test_expected.cpp)

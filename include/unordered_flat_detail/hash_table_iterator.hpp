@@ -24,6 +24,7 @@
 #include <utility>      // std::pair (reference may be a pair proxy)
 
 #include "../containers_detail/arrow_proxy.hpp"
+#include "../containers_detail/reference_pointer_traits.hpp"
 
 namespace stdex::unordered_flat_detail
 {
@@ -40,22 +41,6 @@ struct const_iterator_cast_tag
 /// only picks Traits::reference vs Traits::const_reference by IsConstant, so this
 /// one template serves both flat_set and flat_map without IsConstant also having
 /// to encode which of the two it is.
-/// flat_set's iterator (a real const reference) also exposes pointer, exactly
-/// like the underlying container's const_iterator; std::flat_map's proxy iterator
-/// has none, since a synthesized reference cannot be addressed.  The member is
-/// supplied only when the reference is a real reference, and inherited so that
-/// `It::pointer` still resolves through qualified lookup.
-template <class Reference, bool = std::is_reference_v<Reference>>
-struct iterator_pointer
-{
-  using pointer = std::remove_reference_t<Reference> *;
-};
-
-template <class Reference>
-struct iterator_pointer<Reference, false>
-{
-};
-
 template <class Traits, bool IsConstant>
 using iterator_reference_t = std::conditional_t<IsConstant, typename Traits::const_reference, typename Traits::reference>;
 
@@ -68,7 +53,7 @@ using iterator_reference_t = std::conditional_t<IsConstant, typename Traits::con
 /// ValuePointer/GroupPointer are retained as phantom parameters so existing
 /// aliases (inline_storage::iterator) keep their identity across allocators.
 template <class Traits, class ValuePointer, class GroupPointer, bool IsConstant>
-class hash_table_iterator : public iterator_pointer<iterator_reference_t<Traits, IsConstant>>
+class hash_table_iterator : public containers_detail::reference_pointer_traits<iterator_reference_t<Traits, IsConstant>>
 {
   using value_pointer = ValuePointer;
   using group_pointer = GroupPointer;
