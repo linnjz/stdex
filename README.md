@@ -109,6 +109,7 @@ Shared implementation utilities for the Sequence Containers, Associative Contain
 | `hash_traits.hpp` | Shared hash-container constraints: `is_allocator`, `is_hasher_for`, `has_is_transparent`, `transparent_hash_equal`, `not_iterator_convertible`. |
 | `associative_traits.hpp` | Deduction-guide key/mapped type aliases: `guide_key_t`, `guide_mapped_t`, `range_key_t`, `range_mapped_t`, `iter_key_t`, `iter_mapped_t`. |
 | `arrow_proxy.hpp` | Iterator-friended `arrow_proxy<Friend, Reference>` for iterators whose `operator*` returns a synthesized proxy. |
+| `reference_pointer_traits.hpp` | `reference_pointer_traits<Reference>`: exposes `pointer = std::remove_reference_t<Reference>*` only when `Reference` is a real reference; proxy-reference iterators inherit the empty specialization and omit the meaningless `pointer` member. |
 | `standard_allocator.hpp` | `standard_allocator` concept: probes an allocator through `std::allocator_traits` (pointer, rebind, traits typedefs and operations). |
 | `try_key_extraction.hpp` | `try_key_extraction`: perfect-forwarding key hint extraction for `emplace` (avoids hashing before knowing whether construction is possible). |
 | `throw_helpers.hpp` | Single exceptions-off policy: `throw_out_of_range`/`throw_length_error`/`throw_bad_alloc`/`throw_invalid_argument`/`throw_overflow_error`/`throw_runtime_error` wrappers over `throw_exception`, so a check cannot accidentally require exception support. |

@@ -89,10 +89,15 @@ struct from_invoke_t
 
 /// @brief Recursive union that holds one of `Ts...`.
 ///
-/// Laid out like `std::variant` storage: a `char dummy_` first, so a valueless
-/// storage still has a live trivial member; the head alternative is stored as
+/// Laid out like `std::variant` storage: a `char dummy_` first fixes the
+/// layout without ever being read; the head alternative is stored as
 /// `std::remove_cv_t<T>` so `std::construct_at` can build into it; and a tail
-/// union holds the remaining alternatives.
+/// union holds the remaining alternatives. Default construction deliberately
+/// starts no variant member, so constructing an array of slots does not write
+/// `dummy_` per cell. Tagged storage (`union_storage`) already distinguishes
+/// the valueless state with its tag; untagged callers
+/// (`untagged_union_storage`) track lifetimes externally and must not touch
+/// `head_` before constructing it.
 ///
 /// Construction goes through the chained `std::in_place_index_t`
 /// constructors. A constant evaluator rejects placement-new into a nested
@@ -108,7 +113,7 @@ union union_holder;
 template <class T>
 union union_holder<T>
 {
-  char dummy_;               ///< Live member when no alternative is engaged.
+  char dummy_;               ///< Layout prefix; never read.
   std::remove_cv_t<T> head_; ///< Storage of the alternative.
 
   static constexpr bool triv_dtor = std::is_trivially_destructible_v<T>;
@@ -118,7 +123,6 @@ union union_holder<T>
   static constexpr bool triv_ma   = triv_mc && std::is_trivially_move_assignable_v<T>;
 
   constexpr union_holder() noexcept
-      : dummy_ {}
   {
   }
 
@@ -187,7 +191,7 @@ union union_holder<T>
 template <class T, class... Rest>
 union union_holder<T, Rest...>
 {
-  char dummy_;                 ///< Live member when no alternative is engaged.
+  char dummy_;                 ///< Layout prefix; never read.
   std::remove_cv_t<T> head_;   ///< Head alternative.
   union_holder<Rest...> tail_; ///< Remaining alternatives.
 
@@ -198,7 +202,6 @@ union union_holder<T, Rest...>
   static constexpr bool triv_ma   = triv_mc && std::is_trivially_move_assignable_v<T> && (std::is_trivially_move_assignable_v<Rest> && ...);
 
   constexpr union_holder() noexcept
-      : dummy_ {}
   {
   }
 
