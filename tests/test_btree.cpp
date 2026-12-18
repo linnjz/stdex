@@ -16,14 +16,15 @@
 
 // test_btree.cpp
 //
-// Acceptance tests for the ordered B-tree family. This file currently covers
-// the node layer, empty containers, the verify() invariant checker, iterator
-// conformance, height(), and the full lookup surface (find/count/contains,
-// ordered bounds, equal_range, heterogeneous lookup, map at/lookup).
+// Acceptance tests for the ordered B-tree family. This file covers the node
+// layer, empty containers, the verify() invariant checker, iterator
+// conformance, height(), the full lookup surface (find/count/contains, ordered
+// bounds, equal_range, heterogeneous lookup, map at/lookup), and the insertion
+// engine (fast path, hints, ranges, median/B* overflow handling in both
+// directions, exception safety, and B+ separator maintenance).
 //
-// Insertion and erasure are deliberately not exercised here yet: their engine
-// implementations are still being ported. Once they land, the corresponding
-// sections from tests/test_btree_zh.cpp can be moved over directly.
+// Erasure is deliberately not exercised here yet: its engine implementation is
+// still being ported.
 
 #include <algorithm>
 #include <array>
@@ -33,9 +34,16 @@
 #include <cstdio>
 #include <initializer_list>
 #include <iterator>
+#include <map>
 #include <memory>
+#include <new>
+#include <random>
 #include <ranges>
+#include <scoped_allocator>
+#include <set>
 #include <stdexcept>
+#include <string>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -109,10 +117,17 @@ using set_engine   = engine<btree_set_traits<int>>;
 using bpmap_engine = engine<bplus_tree_map_traits<int, int>>;
 using bpset_engine = engine<bplus_tree_set_traits<int>>;
 
-using acc_map   = btree_detail::btree_access<map_engine>;
-using acc_set   = btree_detail::btree_access<set_engine>;
-using acc_bpmap = btree_detail::btree_access<bpmap_engine>;
-using acc_bpset = btree_detail::btree_access<bpset_engine>;
+struct multi_set_traits : btree_set_traits<int>
+{
+  static constexpr auto key_multiplicity = btree_key_multiplicity::multi;
+};
+using multi_set_engine = engine<multi_set_traits>;
+
+using acc_map       = btree_detail::btree_access<map_engine>;
+using acc_set       = btree_detail::btree_access<set_engine>;
+using acc_bpmap     = btree_detail::btree_access<bpmap_engine>;
+using acc_bpset     = btree_detail::btree_access<bpset_engine>;
+using acc_multi_set = btree_detail::btree_access<multi_set_engine>;
 
 using map_value = std::pair<int const, int>;
 
@@ -325,6 +340,21 @@ void test_node_layout()
                 "B+ internal nodes must not carry mapped values");
   static_assert(sizeof(bpt_big::leaf_node) > sizeof(bpt_big::internal_node),
                 "B+ payload lives in the larger leaves");
+
+  // Pair slots are not trivially copyable because their assignment members are
+  // restricted, yet raw relocation is valid when the underlying value is
+  // trivially copyable and the slot's lifetime operations are trivial.
+  using bt_map_tree = btree<btree_map_traits<int, int>, 4>;
+  using flat_map_tree = btree<btree_map_traits<int, int, btree_map_value_type_kind::std_flat_map>, 4>;
+  using bt_str_tree = btree<btree_set_traits<std::string>, 4>;
+  static_assert(btree_detail::btree_access<bt_map_tree>::value_slot_byte_relocatable,
+                "trivially copyable pair values should use byte relocation");
+  static_assert(btree_detail::btree_access<flat_map_tree>::value_slot_byte_relocatable,
+                "flat pair values should use byte relocation");
+  static_assert(!btree_detail::btree_access<bt_str_tree>::value_slot_byte_relocatable,
+                "non-trivially-copyable values must not be relocated by bytes");
+  static_assert(!btree_detail::btree_access<bt_str_tree>::key_slot_byte_relocatable,
+                "non-trivially-copyable keys must not be relocated by bytes");
 
   // Count type must hold the overflow value N (bottom-up reserves one extra slot).
   static_assert(std::is_same_v<btree_detail::btree_node_count_type<255>, std::uint8_t>);
@@ -578,6 +608,29 @@ void test_btree_verify_rejects_invalid()
     acc_map::set_tree(t, root, l0, l1, 3);
     CHECK_NOTHROW(verify_tree(t));
     l1->parent = nullptr;
+    CHECK_THROWS(verify_tree(t));
+  }
+  {
+    // Multi leaves allow equivalent neighbours; the same relaxation applies to
+    // ancestor bounds and cross-leaf links.
+    multi_set_engine t;
+    auto            *root = acc_multi_set::make_leaf_node(t, nullptr, 0);
+    acc_multi_set::emplace_value(t, root, 0, 1);
+    acc_multi_set::emplace_value(t, root, 1, 2);
+    acc_multi_set::emplace_value(t, root, 2, 2);
+    acc_multi_set::set_count(root, 3);
+    acc_multi_set::set_tree(t, root, root, root, 3);
+    CHECK_NOTHROW(verify_tree(t));
+  }
+  {
+    // Descending keys remain invalid in a multi tree.
+    multi_set_engine t;
+    auto            *root = acc_multi_set::make_leaf_node(t, nullptr, 0);
+    acc_multi_set::emplace_value(t, root, 0, 2);
+    acc_multi_set::emplace_value(t, root, 1, 2);
+    acc_multi_set::emplace_value(t, root, 2, 1);
+    acc_multi_set::set_count(root, 3);
+    acc_multi_set::set_tree(t, root, root, root, 3);
     CHECK_THROWS(verify_tree(t));
   }
 }
@@ -1452,26 +1505,30 @@ void test_lookup_multi_maps()
 {
   SECTION("lookup: multi map facades");
 
-  // verify() still enforces strict ordering, so duplicate fixtures are checked
-  // through lookup/ordering results until the multi-verification relaxation lands.
+  // verify() accepts equivalent keys in multi trees, so duplicate fixtures are
+  // checked structurally as well as through lookup and ordering results.
   {
     multi_btree_map m;
     auto keys = build_multi_fixture(m);
+    CHECK_NOTHROW(verify_tree(m));
     check_container_queries(m, keys);
   }
   {
     multi_bplus_tree_map m;
     auto keys = build_multi_fixture(m);
+    CHECK_NOTHROW(verify_tree(m));
     check_container_queries(m, keys);
   }
   {
     multi_bstar_tree_map m;
     auto keys = build_multi_fixture(m);
+    CHECK_NOTHROW(verify_tree(m));
     check_container_queries(m, keys);
   }
   {
     multi_bstarplus_tree_map m;
     auto keys = build_multi_fixture(m);
+    CHECK_NOTHROW(verify_tree(m));
     check_container_queries(m, keys);
   }
 }
@@ -1483,21 +1540,25 @@ void test_lookup_multi_sets()
   {
     multi_btree_set s;
     auto keys = build_multi_fixture(s);
+    CHECK_NOTHROW(verify_tree(s));
     check_container_queries(s, keys);
   }
   {
     multi_bplus_tree_set s;
     auto keys = build_multi_fixture(s);
+    CHECK_NOTHROW(verify_tree(s));
     check_container_queries(s, keys);
   }
   {
     multi_bstar_tree_set s;
     auto keys = build_multi_fixture(s);
+    CHECK_NOTHROW(verify_tree(s));
     check_container_queries(s, keys);
   }
   {
     multi_bstarplus_tree_set s;
     auto keys = build_multi_fixture(s);
+    CHECK_NOTHROW(verify_tree(s));
     check_container_queries(s, keys);
   }
 }
@@ -1594,6 +1655,1320 @@ void test_lookup_default_comparator()
   }
 }
 
+// -----------------------------------------------------------------------------
+// Insertion tests.
+// -----------------------------------------------------------------------------
+
+template <class BaseTraits, btree_flavor Flavor, btree_insert_overflow_action Overflow,
+          btree_rebalance_direction Direction, btree_key_multiplicity Multi = btree_key_multiplicity::unique>
+struct insert_test_traits : BaseTraits
+{
+  static constexpr auto flavor                 = Flavor;
+  static constexpr auto insert_overflow_action = Overflow;
+  static constexpr auto rebalance_direction    = Direction;
+  static constexpr auto key_multiplicity       = Multi;
+};
+
+template <class Value>
+int insert_key_of(Value const &value)
+{
+  if constexpr (requires { value.first; }) return static_cast<int>(value.first);
+  else if constexpr (requires { value.value; }) return static_cast<int>(value.value);
+  else return static_cast<int>(value);
+}
+
+template <class Tree>
+std::vector<int> collect_insert_keys(Tree const &tree)
+{
+  std::vector<int> out;
+  for (auto const &value : tree) out.push_back(insert_key_of(value));
+  return out;
+}
+
+template <class Traits, std::size_t N, bool Verify>
+void run_insert_matrix_case(char const *name, int pattern, int count)
+{
+  using Tree = engine<Traits, N>;
+  constexpr bool unique = Traits::key_multiplicity == btree_key_multiplicity::unique;
+
+  Tree t;
+  std::multiset<int> ref;
+  std::set<int> unique_ref;
+  std::mt19937 rng(static_cast<unsigned>(pattern * 977 + count * 31 + static_cast<int>(N)));
+  std::uniform_int_distribution<int> small_dist(0, 7);
+  std::uniform_int_distribution<int> medium_dist(0, 90);
+  std::uniform_int_distribution<int> sparse_dist(0, count * 4);
+
+  for (int step = 0; step < count; ++step) {
+    int key = 0;
+    switch (pattern) {
+    case 0: key = medium_dist(rng); break;
+    case 1: key = step; break;
+    case 2: key = count - 1 - step; break;
+    case 3: key = sparse_dist(rng); break;
+    case 4: key = (step % 2 == 0) ? step / 2 : count - 1 - step / 2; break;
+    default: key = (step * 37 + 11) % 211; break;
+    }
+
+    bool inserted = true;
+    if constexpr (Traits::is_map) {
+      auto result = t.emplace(key, key * 10 + (step % 7));
+      if constexpr (unique) {
+        inserted = unique_ref.insert(key).second;
+        CHECK(result.second == inserted);
+      } else {
+        (void) result;
+      }
+    } else {
+      auto result = t.emplace(key);
+      if constexpr (unique) {
+        inserted = unique_ref.insert(key).second;
+        CHECK(result.second == inserted);
+      } else {
+        (void) result;
+      }
+    }
+    if (inserted) ref.insert(key);
+    CHECK(t.size() == ref.size());
+    if constexpr (Verify) btree_detail::btree_access<Tree>::verify(t);
+    std::vector<int> const got      = collect_insert_keys(t);
+    std::vector<int> const expected(ref.begin(), ref.end());
+    CHECK(got == expected);
+    (void) name;
+  }
+  if constexpr (Verify) btree_detail::btree_access<Tree>::verify(t);
+}
+
+template <class Traits, std::size_t N>
+void run_unique_insert_matrix(char const *name)
+{
+  int const patterns[] = { 0, 1, 2, 4 };
+  for (int pattern : patterns) run_insert_matrix_case<Traits, N, true>(name, pattern, 120);
+}
+
+template <class Traits, std::size_t N>
+void run_multi_insert_matrix(char const *name)
+{
+  int const patterns[] = { 0, 1, 2, 3, 4, 5 };
+  for (int pattern : patterns) run_insert_matrix_case<Traits, N, true>(name, pattern, 120);
+}
+
+void test_insert_fast_path_and_ranges()
+{
+  SECTION("insert: fast path, hints, ranges, initializer_list");
+
+  {
+    btree_map<int, int, 4> m;
+    CHECK(m.empty());
+    auto r1 = m.insert(map_value(2, 20));
+    CHECK(r1.second && r1.first->first == 2 && r1.first->second == 20);
+    auto r2 = m.emplace(1, 10);
+    CHECK(r2.second);
+    auto r3 = m.insert(map_value(3, 30));
+    CHECK(r3.second);
+    auto dup = m.insert(map_value(2, 999));
+    CHECK(!dup.second && dup.first->second == 20);
+    CHECK(m.size() == 3);
+    CHECK_NOTHROW(verify_tree(m));
+
+    auto h0 = m.emplace_hint(m.cbegin(), 0, 0);
+    CHECK(h0->first == 0 && h0->second == 0);
+    auto h4 = m.insert(m.cend(), map_value(4, 40));
+    CHECK(h4->first == 4 && h4->second == 40);
+    auto h5 = m.emplace_hint(h4, 5, 50);
+    CHECK(h5->first == 5 && h5->second == 50);
+
+    std::vector<map_value> range;
+    range.emplace_back(6, 60);
+    range.emplace_back(0, 999);
+    range.emplace_back(7, 70);
+    m.insert(range.begin(), range.end());
+    m.insert({ map_value(8, 80), map_value(2, 222), map_value(-1, -10) });
+    CHECK(collect_keys(m) == std::vector<int> { -1, 0, 1, 2, 3, 4, 5, 6, 7, 8 });
+    CHECK(m.find(0)->second == 0 && m.find(2)->second == 20 && m.find(8)->second == 80);
+    CHECK_NOTHROW(verify_tree(m));
+  }
+
+  {
+    btree_set<int, 4> s;
+    CHECK(s.empty());
+    CHECK(s.insert(2).second);
+    CHECK(!s.insert(2).second);
+    CHECK(s.emplace(1).second);
+    CHECK(s.insert(s.cend(), 3) != s.end());
+    s.insert({ 5, 4, 2, 6 });
+    std::vector<int> extra { 9, 8, 7, 5 };
+    s.insert(extra.begin(), extra.end());
+    CHECK(collect_keys(s) == std::vector<int> { 1, 2, 3, 4, 5, 6, 7, 8, 9 });
+    CHECK_NOTHROW(verify_tree(s));
+  }
+
+  {
+    btree_multiset<int, 4> ms;
+    ms.insert(3);
+    ms.insert(1);
+    ms.emplace(2);
+    ms.emplace_hint(ms.cbegin(), 1);
+    ms.insert({ 4, 1, 3 });
+    CHECK(collect_keys(ms) == std::vector<int> { 1, 1, 1, 2, 3, 3, 4 });
+    CHECK_NOTHROW(verify_tree(ms));
+  }
+
+  {
+    btree_multimap<int, int, 4> mm;
+    mm.emplace(2, 20);
+    mm.emplace(2, 21);
+    mm.insert(map_value(2, 22));
+    mm.emplace_hint(mm.cend(), 1, 10);
+    mm.emplace(2, 23);
+    std::vector<std::pair<int, int>> got;
+    for (auto const &v : mm) got.emplace_back(v.first, v.second);
+    std::vector<std::pair<int, int>> const expected { { 1, 10 }, { 2, 20 }, { 2, 21 }, { 2, 22 }, { 2, 23 } };
+    CHECK(got == expected);
+    CHECK_NOTHROW(verify_tree(mm));
+  }
+}
+
+template <class Traits, std::size_t N>
+void run_multi_map_order_case(char const *name)
+{
+  using Tree = engine<Traits, N>;
+  Tree t;
+  std::mt19937 rng(4242 + static_cast<unsigned>(N));
+  std::uniform_int_distribution<int> key_dist(0, 9);
+  std::vector<std::pair<int, int>> expected;
+  int serial = 0;
+  for (int step = 0; step < 180; ++step) {
+    int const key  = key_dist(rng);
+    int const seq  = serial++;
+    auto r = t.emplace(key, seq * 100 + key);
+    (void) r;
+    auto const pos = std::upper_bound(expected.begin(), expected.end(), key,
+                                      [](int k, std::pair<int, int> const &p) { return k < p.first; });
+    expected.insert(pos, { key, seq * 100 + key });
+  }
+  std::vector<std::pair<int, int>> got;
+  for (auto const &v : t) got.emplace_back(v.first, v.second);
+  CHECK(got == expected);
+  btree_detail::btree_access<Tree>::verify(t);
+  (void) name;
+}
+
+template <class Traits, std::size_t N>
+void run_multi_hint_order_case(char const *name)
+{
+  using Tree = engine<Traits, N>;
+  Tree t;
+  std::vector<std::pair<int, int>> expected;
+  auto model_insert = [&expected](int key, int value) {
+    auto const pos = std::upper_bound(expected.begin(), expected.end(), key,
+                                      [](int k, std::pair<int, int> const &entry) { return k < entry.first; });
+    expected.insert(pos, { key, value });
+  };
+  auto collect_pairs = [&t]() {
+    std::vector<std::pair<int, int>> out;
+    for (auto const &entry : t) out.emplace_back(entry.first, entry.second);
+    return out;
+  };
+
+  std::mt19937 rng(8080 + static_cast<unsigned>(N));
+  std::uniform_int_distribution<int> key_dist(0, 11);
+  int serial = 0;
+  for (int step = 0; step < 180; ++step) {
+    int const key   = key_dist(rng);
+    int const value = serial * 100 + key;
+    ++serial;
+    typename Tree::const_iterator hint = t.cend();
+    switch (step % 5) {
+    case 1:
+      hint = t.cbegin();
+      break;
+    case 3: {
+      auto it   = t.cbegin();
+      int advance = (step * 7) % 19;
+      while (advance-- > 0 && it != t.cend()) ++it;
+      hint = it;
+      break;
+    }
+    default:
+      break;
+    }
+    auto it = t.emplace_hint(hint, key, value);
+    model_insert(key, value);
+    CHECK(it != t.end() && it->first == key && it->second == value);
+  }
+  CHECK(collect_pairs() == expected);
+  btree_detail::btree_access<Tree>::verify(t);
+
+  // Monotone range input exercises the rightmost append path while duplicates
+  // span several leaves and internal nodes.
+  std::vector<std::pair<int, int>> range;
+  for (int i = 0; i < 180; ++i) {
+    int const key   = 12 + i / 9;
+    int const value = serial * 100 + key;
+    ++serial;
+    range.emplace_back(key, value);
+    model_insert(key, value);
+  }
+  t.insert(range.begin(), range.end());
+  CHECK(collect_pairs() == expected);
+
+  std::initializer_list<typename Tree::value_type> init {
+    { 4, 9001 }, { 12, 9002 }, { 4, 9003 }, { 0, 9004 }, { 31, 9005 }, { 12, 9006 }
+  };
+  for (auto const &entry : init) model_insert(entry.first, entry.second);
+  t.insert(init);
+  CHECK(collect_pairs() == expected);
+  btree_detail::btree_access<Tree>::verify(t);
+  (void) name;
+}
+
+void test_insert_multi_order()
+{
+  SECTION("insert: multi append semantics and equivalent-key order");
+
+  run_multi_map_order_case<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_tree,
+                                              btree_insert_overflow_action::median_split,
+                                              btree_rebalance_direction::bottom_up,
+                                              btree_key_multiplicity::multi>, 4>("bt med bu");
+  run_multi_map_order_case<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::median_split,
+                                              btree_rebalance_direction::bottom_up,
+                                              btree_key_multiplicity::multi>, 4>("bp med bu");
+  run_multi_map_order_case<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::bottom_up,
+                                              btree_key_multiplicity::multi>, 4>("bt bstar bu");
+  run_multi_map_order_case<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::bottom_up,
+                                              btree_key_multiplicity::multi>, 4>("bp bstar bu");
+
+  run_multi_hint_order_case<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_tree,
+                                               btree_insert_overflow_action::median_split,
+                                               btree_rebalance_direction::bottom_up,
+                                               btree_key_multiplicity::multi>, 4>("bt med bu hint");
+  run_multi_hint_order_case<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_plus_tree,
+                                               btree_insert_overflow_action::median_split,
+                                               btree_rebalance_direction::bottom_up,
+                                               btree_key_multiplicity::multi>, 4>("bp med bu hint");
+  run_multi_hint_order_case<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_tree,
+                                               btree_insert_overflow_action::redistribute_then_split,
+                                               btree_rebalance_direction::bottom_up,
+                                               btree_key_multiplicity::multi>, 4>("bt bstar bu hint");
+  run_multi_hint_order_case<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_plus_tree,
+                                               btree_insert_overflow_action::redistribute_then_split,
+                                               btree_rebalance_direction::bottom_up,
+                                               btree_key_multiplicity::multi>, 4>("bp bstar bu hint");
+  run_multi_hint_order_case<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_plus_tree,
+                                               btree_insert_overflow_action::redistribute_then_split,
+                                               btree_rebalance_direction::bottom_up,
+                                               btree_key_multiplicity::multi>, 6>("bp bstar bu hint n6");
+}
+
+void test_insert_matrix()
+{
+  SECTION("insert: flavor x overflow x direction x multiplicity matrix");
+
+  run_unique_insert_matrix<insert_test_traits<btree_set_traits<int>, btree_flavor::b_tree,
+                                              btree_insert_overflow_action::median_split,
+                                              btree_rebalance_direction::bottom_up>, 4>("bt med bu set");
+  run_unique_insert_matrix<insert_test_traits<btree_set_traits<int>, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::median_split,
+                                              btree_rebalance_direction::bottom_up>, 4>("bp med bu set");
+  run_unique_insert_matrix<insert_test_traits<btree_set_traits<int>, btree_flavor::b_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::bottom_up>, 4>("bt bstar bu set");
+  run_unique_insert_matrix<insert_test_traits<btree_set_traits<int>, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::bottom_up>, 4>("bp bstar bu set");
+  run_unique_insert_matrix<insert_test_traits<btree_set_traits<int>, btree_flavor::b_tree,
+                                              btree_insert_overflow_action::median_split,
+                                              btree_rebalance_direction::top_down>, 4>("bt med td set");
+  run_unique_insert_matrix<insert_test_traits<btree_set_traits<int>, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::median_split,
+                                              btree_rebalance_direction::top_down>, 4>("bp med td set");
+  run_unique_insert_matrix<insert_test_traits<btree_set_traits<int>, btree_flavor::b_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::top_down>, 4>("bt bstar td set");
+  run_unique_insert_matrix<insert_test_traits<btree_set_traits<int>, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::top_down>, 4>("bp bstar td set");
+
+  run_unique_insert_matrix<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_tree,
+                                              btree_insert_overflow_action::median_split,
+                                              btree_rebalance_direction::bottom_up>, 4>("bt med bu map");
+  run_unique_insert_matrix<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::median_split,
+                                              btree_rebalance_direction::bottom_up>, 4>("bp med bu map");
+  run_unique_insert_matrix<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::bottom_up>, 4>("bt bstar bu map");
+  run_unique_insert_matrix<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::bottom_up>, 4>("bp bstar bu map");
+  run_unique_insert_matrix<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_tree,
+                                              btree_insert_overflow_action::median_split,
+                                              btree_rebalance_direction::top_down>, 4>("bt med td map");
+  run_unique_insert_matrix<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::median_split,
+                                              btree_rebalance_direction::top_down>, 4>("bp med td map");
+  run_unique_insert_matrix<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::top_down>, 4>("bt bstar td map");
+  run_unique_insert_matrix<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::top_down>, 4>("bp bstar td map");
+
+  run_multi_insert_matrix<insert_test_traits<btree_set_traits<int>, btree_flavor::b_tree,
+                                             btree_insert_overflow_action::median_split,
+                                             btree_rebalance_direction::bottom_up,
+                                             btree_key_multiplicity::multi>, 4>("bt med bu multi set");
+  run_multi_insert_matrix<insert_test_traits<btree_set_traits<int>, btree_flavor::b_plus_tree,
+                                             btree_insert_overflow_action::median_split,
+                                             btree_rebalance_direction::bottom_up,
+                                             btree_key_multiplicity::multi>, 4>("bp med bu multi set");
+  run_multi_insert_matrix<insert_test_traits<btree_set_traits<int>, btree_flavor::b_tree,
+                                             btree_insert_overflow_action::redistribute_then_split,
+                                             btree_rebalance_direction::bottom_up,
+                                             btree_key_multiplicity::multi>, 4>("bt bstar bu multi set");
+  run_multi_insert_matrix<insert_test_traits<btree_set_traits<int>, btree_flavor::b_plus_tree,
+                                             btree_insert_overflow_action::redistribute_then_split,
+                                             btree_rebalance_direction::bottom_up,
+                                             btree_key_multiplicity::multi>, 4>("bp bstar bu multi set");
+  run_multi_insert_matrix<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_tree,
+                                             btree_insert_overflow_action::median_split,
+                                             btree_rebalance_direction::bottom_up,
+                                             btree_key_multiplicity::multi>, 4>("bt med bu multi map");
+  run_multi_insert_matrix<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_plus_tree,
+                                             btree_insert_overflow_action::median_split,
+                                             btree_rebalance_direction::bottom_up,
+                                             btree_key_multiplicity::multi>, 4>("bp med bu multi map");
+  run_multi_insert_matrix<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_tree,
+                                             btree_insert_overflow_action::redistribute_then_split,
+                                             btree_rebalance_direction::bottom_up,
+                                             btree_key_multiplicity::multi>, 4>("bt bstar bu multi map");
+  run_multi_insert_matrix<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_plus_tree,
+                                             btree_insert_overflow_action::redistribute_then_split,
+                                             btree_rebalance_direction::bottom_up,
+                                             btree_key_multiplicity::multi>, 4>("bp bstar bu multi map");
+
+  run_unique_insert_matrix<insert_test_traits<btree_set_traits<int>, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::top_down>, 6>("bp bstar td set n6");
+  run_unique_insert_matrix<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::top_down>, 6>("bp bstar td map n6");
+}
+
+template <class Traits, std::size_t N>
+void run_insert_hint_case(char const *name)
+{
+  using Tree = engine<Traits, N>;
+  constexpr bool unique = Traits::key_multiplicity == btree_key_multiplicity::unique;
+  Tree t;
+  std::set<int> unique_ref;
+  std::multiset<int> multi_ref;
+  std::mt19937 rng(1234 + static_cast<unsigned>(N));
+  std::uniform_int_distribution<int> dist(0, 70);
+
+  auto make_hint = [&]() -> typename Tree::const_iterator {
+    if (t.empty() || rng() % 5 == 0) return t.cend();
+    if (rng() % 4 == 0) return t.cbegin();
+    auto it = t.begin();
+    std::size_t const advance = static_cast<std::size_t>(rng()) % (t.size() + 1);
+    for (std::size_t i = 0; i < advance && it != t.end(); ++i) ++it;
+    return it;
+  };
+
+  auto check_order = [&]() {
+    std::vector<int> got = collect_insert_keys(t);
+    std::vector<int> expected;
+    if constexpr (unique) expected.assign(unique_ref.begin(), unique_ref.end());
+    else expected.assign(multi_ref.begin(), multi_ref.end());
+    if (got != expected) {
+      CHECK(got == expected);
+      return false;
+    }
+    return true;
+  };
+
+  for (int step = 0; step < 160; ++step) {
+    int const key = dist(rng);
+    bool const existed = unique && unique_ref.count(key) != 0;
+    auto hint = make_hint();
+    int const kind = step % 3;
+    if (kind == 0) {
+      auto it = t.emplace_hint(hint, key);
+      CHECK(it != t.end() && *it == key);
+    } else if (kind == 1) {
+      auto it = t.insert(hint, key);
+      CHECK(it != t.end() && *it == key);
+    } else if constexpr (unique) {
+      auto result = t.emplace(key);
+      CHECK(result.second == !existed);
+      CHECK(result.first != t.end() && *result.first == key);
+    } else {
+      auto it = t.emplace(key);
+      CHECK(it != t.end() && *it == key);
+    }
+    if constexpr (unique) {
+      if (!existed) unique_ref.insert(key);
+    } else {
+      multi_ref.insert(key);
+    }
+    btree_detail::btree_access<Tree>::verify(t);
+    CHECK(t.size() == (unique ? unique_ref.size() : multi_ref.size()));
+    if (step % 11 == 0 && !check_order()) return;
+  }
+  CHECK(check_order());
+  btree_detail::btree_access<Tree>::verify(t);
+
+  std::vector<int> range;
+  for (int i = 0; i < 40; ++i) range.push_back(static_cast<int>(rng() % 50));
+  for (int v : range) {
+    if constexpr (unique) unique_ref.insert(v);
+    else multi_ref.insert(v);
+  }
+  t.insert(range.begin(), range.end());
+  CHECK(check_order());
+  btree_detail::btree_access<Tree>::verify(t);
+
+  t.insert({ 7, 3, 9, 1, 5, 3, 8, 2 });
+  for (int v : { 7, 3, 9, 1, 5, 3, 8, 2 }) {
+    if constexpr (unique) unique_ref.insert(v);
+    else multi_ref.insert(v);
+  }
+  CHECK(check_order());
+  btree_detail::btree_access<Tree>::verify(t);
+  (void) name;
+}
+
+void test_insert_hints()
+{
+  SECTION("insert: hint validation and range fallbacks");
+
+  run_insert_hint_case<insert_test_traits<btree_set_traits<int>, btree_flavor::b_tree,
+                                           btree_insert_overflow_action::median_split,
+                                           btree_rebalance_direction::bottom_up>, 4>("bt med bu");
+  run_insert_hint_case<insert_test_traits<btree_set_traits<int>, btree_flavor::b_plus_tree,
+                                           btree_insert_overflow_action::median_split,
+                                           btree_rebalance_direction::bottom_up>, 4>("bp med bu");
+  run_insert_hint_case<insert_test_traits<btree_set_traits<int>, btree_flavor::b_tree,
+                                           btree_insert_overflow_action::redistribute_then_split,
+                                           btree_rebalance_direction::bottom_up>, 4>("bt bstar bu");
+  run_insert_hint_case<insert_test_traits<btree_set_traits<int>, btree_flavor::b_plus_tree,
+                                           btree_insert_overflow_action::redistribute_then_split,
+                                           btree_rebalance_direction::bottom_up>, 4>("bp bstar bu");
+  run_insert_hint_case<insert_test_traits<btree_set_traits<int>, btree_flavor::b_tree,
+                                           btree_insert_overflow_action::median_split,
+                                           btree_rebalance_direction::top_down>, 4>("bt med td");
+  run_insert_hint_case<insert_test_traits<btree_set_traits<int>, btree_flavor::b_plus_tree,
+                                           btree_insert_overflow_action::median_split,
+                                           btree_rebalance_direction::top_down>, 4>("bp med td");
+  run_insert_hint_case<insert_test_traits<btree_set_traits<int>, btree_flavor::b_tree,
+                                           btree_insert_overflow_action::redistribute_then_split,
+                                           btree_rebalance_direction::top_down>, 4>("bt bstar td");
+  run_insert_hint_case<insert_test_traits<btree_set_traits<int>, btree_flavor::b_plus_tree,
+                                           btree_insert_overflow_action::redistribute_then_split,
+                                           btree_rebalance_direction::top_down>, 4>("bp bstar td");
+  run_insert_hint_case<insert_test_traits<btree_set_traits<int>, btree_flavor::b_plus_tree,
+                                           btree_insert_overflow_action::redistribute_then_split,
+                                           btree_rebalance_direction::top_down>, 6>("bp bstar td n6");
+
+  run_insert_hint_case<insert_test_traits<btree_set_traits<int>, btree_flavor::b_tree,
+                                           btree_insert_overflow_action::median_split,
+                                           btree_rebalance_direction::bottom_up,
+                                           btree_key_multiplicity::multi>, 4>("bt med bu multi");
+  run_insert_hint_case<insert_test_traits<btree_set_traits<int>, btree_flavor::b_plus_tree,
+                                           btree_insert_overflow_action::median_split,
+                                           btree_rebalance_direction::bottom_up,
+                                           btree_key_multiplicity::multi>, 4>("bp med bu multi");
+  run_insert_hint_case<insert_test_traits<btree_set_traits<int>, btree_flavor::b_tree,
+                                           btree_insert_overflow_action::redistribute_then_split,
+                                           btree_rebalance_direction::bottom_up,
+                                           btree_key_multiplicity::multi>, 4>("bt bstar bu multi");
+  run_insert_hint_case<insert_test_traits<btree_set_traits<int>, btree_flavor::b_plus_tree,
+                                           btree_insert_overflow_action::redistribute_then_split,
+                                           btree_rebalance_direction::bottom_up,
+                                           btree_key_multiplicity::multi>, 4>("bp bstar bu multi");
+}
+
+template <class Map>
+void run_alias_map_case(char const *name)
+{
+  Map m;
+  CHECK(m.emplace(10, std::string("aaaaaaaa")).second);
+  CHECK(m.emplace(30, std::string("cccccccc")).second);
+  CHECK(m.emplace(40, std::string("dddddddd")).second);
+  auto it = m.find(30);
+  CHECK(it != m.end());
+  auto const alias_copy = it->second;
+  auto r = m.emplace(20, it->second);
+  CHECK(r.second);
+  CHECK(m.find(20)->second == alias_copy);
+  CHECK(m.find(30)->second == alias_copy);
+  verify_tree(m);
+
+  auto it2 = m.find(30);
+  auto r2 = m.emplace(std::piecewise_construct, std::forward_as_tuple(25),
+                      std::forward_as_tuple(it2->second));
+  CHECK(r2.second);
+  CHECK(m.find(25)->second == alias_copy);
+  verify_tree(m);
+  (void) name;
+}
+
+struct counted_mapped
+{
+  static inline int ctor_calls = 0;
+  int value;
+  explicit counted_mapped(int v)
+      : value { v }
+  {
+    ++ctor_calls;
+  }
+  counted_mapped(counted_mapped const &) noexcept            = default;
+  counted_mapped(counted_mapped &&) noexcept                 = default;
+  counted_mapped &operator= (counted_mapped const &) noexcept = default;
+  counted_mapped &operator= (counted_mapped &&) noexcept      = default;
+};
+
+struct move_only_key
+{
+  int value;
+  explicit move_only_key(int v) noexcept
+      : value { v }
+  {
+  }
+  move_only_key(move_only_key const &)             = delete;
+  move_only_key &operator= (move_only_key const &) = delete;
+  move_only_key(move_only_key &&other) noexcept
+      : value { other.value }
+  {
+  }
+  move_only_key &operator= (move_only_key &&other) noexcept
+  {
+    value = other.value;
+    return *this;
+  }
+  friend bool operator< (move_only_key const &a, move_only_key const &b) noexcept { return a.value < b.value; }
+};
+
+template <class Traits, std::size_t N>
+void run_move_key_case(char const *name)
+{
+  using Tree = engine<Traits, N>;
+  Tree t;
+  int const keys[] = { 10, 3, 7, 1, 9, 2, 8, 4, 6, 5, 20, 15, 25, 0, 30 };
+  for (int key : keys) {
+    auto r = t.emplace(move_only_key(key), key * 10);
+    CHECK(r.second);
+  }
+  auto it = t.emplace_hint(t.cbegin(), move_only_key(17), 170);
+  CHECK(it != t.end() && it->first.value == 17);
+  std::vector<int> got;
+  for (auto const &value : t) got.push_back(value.first.value);
+  std::vector<int> expected(std::begin(keys), std::end(keys));
+  expected.push_back(17);
+  std::sort(expected.begin(), expected.end());
+  CHECK(got == expected);
+  btree_detail::btree_access<Tree>::verify(t);
+  (void) name;
+}
+
+void test_insert_alias_and_value_models()
+{
+  SECTION("insert: argument aliasing, construction counts, move-only flat keys");
+
+  CHECK(true);
+  run_alias_map_case<btree_map<int, std::string, 4>>("btree_map");
+  run_alias_map_case<bplus_tree_map<int, std::string, 4>>("bplus_tree_map");
+  run_alias_map_case<bstar_tree_map<int, std::string, 4>>("bstar_tree_map");
+  run_alias_map_case<bstarplus_tree_map<int, std::string, 4>>("bstarplus_tree_map");
+
+  {
+    using traits = insert_test_traits<btree_map_traits<int, counted_mapped>, btree_flavor::b_tree,
+                                      btree_insert_overflow_action::median_split,
+                                      btree_rebalance_direction::bottom_up>;
+    engine<traits, 4> t;
+    auto r = t.emplace(1, 5);
+    CHECK(r.second);
+    int const before = counted_mapped::ctor_calls;
+    auto dup = t.emplace(1, 99);
+    CHECK(!dup.second);
+    CHECK(counted_mapped::ctor_calls == before);
+    CHECK(t.find(1)->second.value == 5);
+    btree_detail::btree_access<decltype(t)>::verify(t);
+  }
+
+  using flat_traits = insert_test_traits<
+      btree_map_traits<move_only_key, int, btree_map_value_type_kind::std_flat_map>,
+      btree_flavor::b_tree, btree_insert_overflow_action::median_split,
+      btree_rebalance_direction::bottom_up>;
+  run_move_key_case<flat_traits, 4>("flat med bu");
+  using flat_bstar_traits = insert_test_traits<
+      btree_map_traits<move_only_key, int, btree_map_value_type_kind::std_flat_map>,
+      btree_flavor::b_tree, btree_insert_overflow_action::redistribute_then_split,
+      btree_rebalance_direction::bottom_up>;
+  run_move_key_case<flat_bstar_traits, 4>("flat bstar bu");
+}
+
+struct throw_mapped
+{
+  static inline int countdown = -1;
+  int value;
+  throw_mapped(int v)
+      : value { v }
+  {
+    if (countdown == 0) {
+      countdown = -1;
+      throw std::runtime_error("throw_mapped");
+    }
+    if (countdown > 0) --countdown;
+  }
+  throw_mapped(throw_mapped const &) noexcept            = default;
+  throw_mapped(throw_mapped &&) noexcept                 = default;
+  throw_mapped &operator= (throw_mapped const &) noexcept = default;
+  throw_mapped &operator= (throw_mapped &&) noexcept      = default;
+};
+
+struct alloc_control
+{
+  static inline int countdown = -1;
+  static inline int fail_at   = -1;
+  static inline int calls     = 0;
+
+  static void set(int value) noexcept { countdown = value; }
+  static void script(int call) noexcept
+  {
+    fail_at = call;
+    calls   = 0;
+  }
+  static void clear_script() noexcept
+  {
+    fail_at = -1;
+    calls   = 0;
+  }
+};
+
+template <class T>
+struct throwing_allocator
+{
+  using value_type = T;
+  throwing_allocator() noexcept = default;
+  template <class U>
+  throwing_allocator(throwing_allocator<U> const &) noexcept
+  {
+  }
+  T *allocate(std::size_t n)
+  {
+    if (alloc_control::fail_at >= 0) {
+      if (alloc_control::calls == alloc_control::fail_at) {
+        alloc_control::fail_at = -1;
+        throw std::bad_alloc();
+      }
+      ++alloc_control::calls;
+    } else {
+      if (alloc_control::countdown == 0) {
+        alloc_control::countdown = -1;
+        throw std::bad_alloc();
+      }
+      if (alloc_control::countdown > 0) --alloc_control::countdown;
+    }
+    return static_cast<T *>(::operator new(n * sizeof(T)));
+  }
+  void deallocate(T *p, std::size_t) noexcept { ::operator delete(p); }
+  template <class U>
+  [[maybe_unused]] bool operator== (throwing_allocator<U> const &) const noexcept
+  {
+    return true;
+  }
+};
+
+// Tracks allocator custom-construct calls so failures can be injected at every
+// construction point of an insertion, distinguishing element constructs from
+// node-block constructs.
+struct construct_control
+{
+  static inline int fail_at        = -1;
+  static inline int calls          = 0;
+  static inline int value_attempts = 0;
+  static inline int constructed    = 0;
+  static inline int destroyed      = 0;
+  static inline int live_allocs    = 0;
+
+  static void reset_all() noexcept
+  {
+    fail_at        = -1;
+    calls          = 0;
+    value_attempts = 0;
+    constructed    = 0;
+    destroyed      = 0;
+    live_allocs    = 0;
+  }
+  static void script(int index) noexcept
+  {
+    fail_at        = index;
+    calls          = 0;
+    value_attempts = 0;
+  }
+  static void clear() noexcept { fail_at = -1; }
+};
+
+template <class T, bool TrackValue = true>
+struct throwing_construct_allocator
+{
+  using value_type = T;
+
+  // Rebound allocators construct node blocks, not elements; carrying the flag
+  // out of the rebind keeps element attempts attributable to the user value.
+  template <class U>
+  struct rebind
+  {
+    using other = std::conditional_t<std::is_same_v<U, T>,
+                                     throwing_construct_allocator<T, TrackValue>,
+                                     throwing_construct_allocator<U, false>>;
+  };
+
+  throwing_construct_allocator() noexcept = default;
+  template <class U, bool Track>
+  throwing_construct_allocator(throwing_construct_allocator<U, Track> const &) noexcept
+  {
+  }
+
+  T *allocate(std::size_t n)
+  {
+    ++construct_control::live_allocs;
+    return static_cast<T *>(::operator new(n * sizeof(T)));
+  }
+  void deallocate(T *p, std::size_t) noexcept
+  {
+    --construct_control::live_allocs;
+    ::operator delete(p);
+  }
+  template <class U, class... Args>
+  void construct(U *p, Args &&...args)
+  {
+    if constexpr (TrackValue) ++construct_control::value_attempts;
+    int const call = construct_control::calls++;
+    if (construct_control::fail_at == call) {
+      construct_control::fail_at = -1;
+      throw std::runtime_error("construct");
+    }
+    std::construct_at(p, std::forward<Args>(args)...);
+    ++construct_control::constructed;
+  }
+  template <class U>
+  void destroy(U *p) noexcept
+  {
+    std::destroy_at(p);
+    ++construct_control::destroyed;
+  }
+  template <class U, bool Track>
+  bool operator== (throwing_construct_allocator<U, Track> const &) const noexcept
+  {
+    return true;
+  }
+};
+
+struct allocator_aware_mapped
+{
+  static inline int alloc_ctor_calls  = 0;
+  static inline int other_ctor_calls  = 0;
+
+  using allocator_type = std::allocator<char>;
+  int value;
+
+  template <class Alloc>
+  allocator_aware_mapped(std::allocator_arg_t, Alloc const &, int v)
+      : value { v }
+  {
+    ++alloc_ctor_calls;
+  }
+  template <class Alloc>
+  allocator_aware_mapped(std::allocator_arg_t, Alloc const &, allocator_aware_mapped const &other)
+      : value { other.value }
+  {
+    ++other_ctor_calls;
+  }
+  template <class Alloc>
+  allocator_aware_mapped(std::allocator_arg_t, Alloc const &, allocator_aware_mapped &&other)
+      : value { other.value }
+  {
+    ++other_ctor_calls;
+  }
+  allocator_aware_mapped(int v)
+      : value { v }
+  {
+    ++other_ctor_calls;
+  }
+  allocator_aware_mapped(allocator_aware_mapped const &) noexcept            = default;
+  allocator_aware_mapped(allocator_aware_mapped &&) noexcept                 = default;
+  allocator_aware_mapped &operator= (allocator_aware_mapped const &) noexcept = default;
+  allocator_aware_mapped &operator= (allocator_aware_mapped &&) noexcept      = default;
+};
+
+struct throw_key
+{
+  static inline int copy_budget = -1;
+  int value;
+  explicit throw_key(int v) noexcept
+      : value { v }
+  {
+  }
+  throw_key(throw_key const &other)
+      : value { other.value }
+  {
+    if (copy_budget == 0) {
+      copy_budget = -1;
+      throw std::runtime_error("throw_key copy");
+    }
+    if (copy_budget > 0) --copy_budget;
+  }
+  throw_key(throw_key &&other) noexcept
+      : value { other.value }
+  {
+  }
+  throw_key &operator= (throw_key const &) noexcept = default;
+  throw_key &operator= (throw_key &&) noexcept      = default;
+  friend bool operator< (throw_key const &a, throw_key const &b) noexcept { return a.value < b.value; }
+};
+
+template <class Tree>
+void run_mapped_throw_case(int seed_count)
+{
+  Tree t;
+  for (int k = 0; k < seed_count; ++k) (void) t.emplace(k * 2, k);
+  std::vector<int> const before_keys = collect_insert_keys(t);
+  std::size_t const before_size     = t.size();
+
+  throw_mapped::countdown = 0;
+  bool threw = false;
+  try {
+    (void) t.emplace(seed_count * 2 - 1, 77);
+  } catch (std::runtime_error const &) {
+    threw = true;
+  }
+  throw_mapped::countdown = -1;
+  CHECK(threw);
+  CHECK(t.size() == before_size);
+  CHECK(collect_insert_keys(t) == before_keys);
+  btree_detail::btree_access<Tree>::verify(t);
+
+  (void) t.emplace(seed_count * 2 - 1, 77);
+  CHECK(t.size() == before_size + 1);
+  btree_detail::btree_access<Tree>::verify(t);
+}
+
+template <class Traits, std::size_t N>
+void run_alloc_throw_case(char const *name)
+{
+  using Alloc = throwing_allocator<typename Traits::value_type>;
+  using Tree  = btree<Traits, N, std::less<typename Traits::key_type>, Alloc>;
+  using Access = btree_detail::btree_access<Tree>;
+  alloc_control::set(-1);
+
+  Tree t(Alloc {});
+  alloc_control::set(0);
+  bool threw = false;
+  try {
+    (void) t.emplace(1);
+  } catch (std::bad_alloc const &) {
+    threw = true;
+  }
+  alloc_control::set(-1);
+  CHECK(threw);
+  CHECK(t.empty());
+  (void) t.emplace(1);
+  CHECK(t.size() == 1);
+  Access::verify(t);
+
+  (void) t.emplace(2);
+  (void) t.emplace(3);
+  CHECK(t.size() == 3);
+  std::vector<int> const before_keys = collect_insert_keys(t);
+  alloc_control::set(1);
+  threw = false;
+  try {
+    (void) t.emplace(0);
+  } catch (std::bad_alloc const &) {
+    threw = true;
+  }
+  alloc_control::set(-1);
+  CHECK(threw);
+  CHECK(t.size() == 3);
+  CHECK(collect_insert_keys(t) == before_keys);
+  Access::verify(t);
+  (void) t.emplace(0);
+  CHECK(t.size() == 4);
+  Access::verify(t);
+  (void) name;
+}
+
+template <class Traits, std::size_t N>
+void run_alloc_script_case(int seed_count)
+{
+  using Alloc  = throwing_allocator<typename Traits::value_type>;
+  using Tree   = btree<Traits, N, std::less<typename Traits::key_type>, Alloc>;
+  using Access = btree_detail::btree_access<Tree>;
+
+  alloc_control::set(-1);
+  alloc_control::clear_script();
+  Tree t(Alloc {});
+  for (int key = 0; key < seed_count; ++key) {
+    auto result = t.emplace(key);
+    CHECK(result.second);
+  }
+  std::vector<int> const before = collect_insert_keys(t);
+
+  for (int fail_at = 0; fail_at < 32; ++fail_at) {
+    alloc_control::script(fail_at);
+    bool threw = false;
+    try {
+      auto result = t.emplace(seed_count);
+      CHECK(result.second);
+    } catch (std::bad_alloc const &) {
+      threw = true;
+    }
+    alloc_control::clear_script();
+    if (threw) {
+      CHECK(t.size() == before.size());
+      CHECK(collect_insert_keys(t) == before);
+      Access::verify(t);
+      continue;
+    }
+    std::vector<int> expected = before;
+    expected.push_back(seed_count);
+    CHECK(t.size() == expected.size());
+    CHECK(collect_insert_keys(t) == expected);
+    Access::verify(t);
+    return;
+  }
+  CHECK(false);
+}
+
+template <class Traits, std::size_t N>
+constexpr bool insert_test_is_top_down()
+{
+  return Traits::rebalance_direction == btree_rebalance_direction::top_down;
+}
+
+template <class Traits, std::size_t N>
+void run_key_copy_throw_case(char const *name)
+{
+  using Tree = engine<Traits, N>;
+  bool const top_down = insert_test_is_top_down<Traits, N>();
+  std::mt19937 rng(991 + static_cast<unsigned>(N));
+  std::uniform_int_distribution<int> dist(0, 500);
+  Tree t;
+  std::set<int> ref;
+  int throws_seen = 0;
+  for (int step = 0; step < 180; ++step) {
+    int const key = dist(rng);
+    if (ref.count(key) != 0) continue;
+    throw_key::copy_budget = top_down ? 1 : 0;
+    bool threw = false;
+    try {
+      throw_key k(key);
+      (void) t.emplace(std::move(k));
+    } catch (std::runtime_error const &) {
+      threw = true;
+    }
+    if (threw) {
+      ++throws_seen;
+      CHECK(t.size() == ref.size());
+      btree_detail::btree_access<Tree>::verify(t);
+      throw_key::copy_budget = -1;
+      throw_key retry(key);
+      (void) t.emplace(std::move(retry));
+    }
+    ref.insert(key);
+    CHECK(t.size() == ref.size());
+    if (step % 5 == 0) btree_detail::btree_access<Tree>::verify(t);
+    if (step % 17 == 0) {
+      std::vector<int> const got = collect_insert_keys(t);
+      std::vector<int> const expected(ref.begin(), ref.end());
+      CHECK(got == expected);
+    }
+  }
+  throw_key::copy_budget = -1;
+  btree_detail::btree_access<Tree>::verify(t);
+  CHECK(throws_seen > 0);
+  std::vector<int> const got = collect_insert_keys(t);
+  std::vector<int> const expected(ref.begin(), ref.end());
+  CHECK(got == expected);
+  (void) name;
+}
+
+template <class Traits, std::size_t N>
+void run_construct_throw_case(char const *name)
+{
+  using Alloc  = throwing_construct_allocator<typename Traits::value_type>;
+  using Tree   = btree<Traits, N, std::less<typename Traits::key_type>, Alloc>;
+  using Access = btree_detail::btree_access<Tree>;
+  constexpr bool unique = Traits::key_multiplicity == btree_key_multiplicity::unique;
+
+  construct_control::reset_all();
+  {
+    Tree t;
+    std::vector<int> expected;
+    int const total = unique ? 64 : 72;
+    for (int step = 0; step < total; ++step) {
+      int const key = unique ? (step * 37 + 11) % 257 : (step * 13 + 5) % 17;
+      std::vector<int> const before = collect_insert_keys(t);
+      CHECK(before == expected);
+      bool inserted = false;
+      for (int fail_at = 0; fail_at < 128; ++fail_at) {
+        construct_control::script(fail_at);
+        int const live_before        = construct_control::live_allocs;
+        int const alive_before       = construct_control::constructed - construct_control::destroyed;
+        std::size_t const size_before = t.size();
+        bool threw = false;
+        try {
+          if constexpr (Traits::is_map) {
+            (void) t.emplace(key, key * 10);
+          } else {
+            (void) t.emplace(key);
+          }
+        } catch (std::runtime_error const &) {
+          threw = true;
+        }
+        construct_control::clear();
+        if (threw) {
+          CHECK(t.size() == size_before);
+          CHECK(collect_insert_keys(t) == before);
+          CHECK(construct_control::live_allocs == live_before);
+          CHECK(construct_control::constructed - construct_control::destroyed == alive_before);
+          CHECK(construct_control::value_attempts <= 1);
+          Access::verify(t);
+          continue;
+        }
+        CHECK(construct_control::value_attempts == 1);
+        Access::verify(t);
+        auto const pos = std::upper_bound(expected.begin(), expected.end(), key);
+        expected.insert(pos, key);
+        inserted = true;
+        break;
+      }
+      CHECK(inserted);
+      if (!inserted) break;
+    }
+    CHECK(collect_insert_keys(t) == expected);
+    Access::verify(t);
+    (void) name;
+  }
+  CHECK(construct_control::live_allocs == 0);
+  CHECK(construct_control::constructed == construct_control::destroyed);
+}
+
+template <class Traits, std::size_t N>
+void run_scoped_allocator_case(char const *name)
+{
+  using Value  = typename Traits::value_type;
+  using Alloc  = std::scoped_allocator_adaptor<std::allocator<Value>, std::allocator<char>>;
+  using Tree   = btree<Traits, N, std::less<typename Traits::key_type>, Alloc>;
+  using Access = btree_detail::btree_access<Tree>;
+
+  allocator_aware_mapped::alloc_ctor_calls = 0;
+  allocator_aware_mapped::other_ctor_calls = 0;
+  Tree t;
+  for (int key = 0; key < 80; ++key) {
+    auto result = t.emplace(key, key * 10);
+    CHECK(result.second);
+  }
+  for (int key = 0; key < 80; key += 7) {
+    auto it = t.find(key);
+    CHECK(it != t.end() && it->second.value == key * 10);
+  }
+  CHECK(allocator_aware_mapped::alloc_ctor_calls == 80);
+  CHECK(allocator_aware_mapped::other_ctor_calls == 0);
+  Access::verify(t);
+  (void) name;
+}
+
+void test_insert_exception_safety()
+{
+  SECTION("insert: exception safety (mapped ctor, allocator, B+ key copies)");
+
+  using map_traits = btree_map_traits<int, throw_mapped>;
+  using int_map_traits = btree_map_traits<int, int>;
+  using set_traits = btree_set_traits<int>;
+
+  for (int seed_count : { 0, 3, 10 }) {
+    run_mapped_throw_case<engine<insert_test_traits<map_traits, btree_flavor::b_tree,
+                                                      btree_insert_overflow_action::median_split,
+                                                      btree_rebalance_direction::bottom_up>, 4>>(seed_count);
+    run_mapped_throw_case<engine<insert_test_traits<map_traits, btree_flavor::b_plus_tree,
+                                                      btree_insert_overflow_action::median_split,
+                                                      btree_rebalance_direction::bottom_up>, 4>>(seed_count);
+    run_mapped_throw_case<engine<insert_test_traits<map_traits, btree_flavor::b_tree,
+                                                      btree_insert_overflow_action::redistribute_then_split,
+                                                      btree_rebalance_direction::bottom_up>, 4>>(seed_count);
+    run_mapped_throw_case<engine<insert_test_traits<map_traits, btree_flavor::b_plus_tree,
+                                                      btree_insert_overflow_action::redistribute_then_split,
+                                                      btree_rebalance_direction::bottom_up>, 4>>(seed_count);
+    run_mapped_throw_case<engine<insert_test_traits<map_traits, btree_flavor::b_tree,
+                                                      btree_insert_overflow_action::median_split,
+                                                      btree_rebalance_direction::top_down>, 4>>(seed_count);
+    run_mapped_throw_case<engine<insert_test_traits<map_traits, btree_flavor::b_plus_tree,
+                                                      btree_insert_overflow_action::median_split,
+                                                      btree_rebalance_direction::top_down>, 4>>(seed_count);
+    run_mapped_throw_case<engine<insert_test_traits<map_traits, btree_flavor::b_tree,
+                                                      btree_insert_overflow_action::redistribute_then_split,
+                                                      btree_rebalance_direction::top_down>, 4>>(seed_count);
+    run_mapped_throw_case<engine<insert_test_traits<map_traits, btree_flavor::b_plus_tree,
+                                                      btree_insert_overflow_action::redistribute_then_split,
+                                                      btree_rebalance_direction::top_down>, 4>>(seed_count);
+  }
+
+  run_alloc_throw_case<insert_test_traits<set_traits, btree_flavor::b_tree,
+                                          btree_insert_overflow_action::median_split,
+                                          btree_rebalance_direction::bottom_up>, 4>("bt med bu");
+  run_alloc_throw_case<insert_test_traits<set_traits, btree_flavor::b_plus_tree,
+                                          btree_insert_overflow_action::median_split,
+                                          btree_rebalance_direction::bottom_up>, 4>("bp med bu");
+  run_alloc_throw_case<insert_test_traits<set_traits, btree_flavor::b_tree,
+                                          btree_insert_overflow_action::redistribute_then_split,
+                                          btree_rebalance_direction::bottom_up>, 4>("bt bstar bu");
+  run_alloc_throw_case<insert_test_traits<set_traits, btree_flavor::b_plus_tree,
+                                          btree_insert_overflow_action::redistribute_then_split,
+                                          btree_rebalance_direction::bottom_up>, 4>("bp bstar bu");
+  run_alloc_throw_case<insert_test_traits<set_traits, btree_flavor::b_tree,
+                                          btree_insert_overflow_action::median_split,
+                                          btree_rebalance_direction::top_down>, 4>("bt med td");
+  run_alloc_throw_case<insert_test_traits<set_traits, btree_flavor::b_plus_tree,
+                                          btree_insert_overflow_action::median_split,
+                                          btree_rebalance_direction::top_down>, 4>("bp med td");
+  run_alloc_throw_case<insert_test_traits<set_traits, btree_flavor::b_tree,
+                                          btree_insert_overflow_action::redistribute_then_split,
+                                          btree_rebalance_direction::top_down>, 4>("bt bstar td");
+  run_alloc_throw_case<insert_test_traits<set_traits, btree_flavor::b_plus_tree,
+                                          btree_insert_overflow_action::redistribute_then_split,
+                                          btree_rebalance_direction::top_down>, 4>("bp bstar td");
+
+  int const alloc_seeds[] = { 0, 1, 2, 3, 4, 5, 7, 10, 13, 16, 21, 26, 31 };
+  for (int seed_count : alloc_seeds) {
+    run_alloc_script_case<insert_test_traits<set_traits, btree_flavor::b_tree,
+                                              btree_insert_overflow_action::median_split,
+                                              btree_rebalance_direction::bottom_up>, 4>(seed_count);
+    run_alloc_script_case<insert_test_traits<set_traits, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::median_split,
+                                              btree_rebalance_direction::bottom_up>, 4>(seed_count);
+    run_alloc_script_case<insert_test_traits<set_traits, btree_flavor::b_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::bottom_up>, 4>(seed_count);
+    run_alloc_script_case<insert_test_traits<set_traits, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::bottom_up>, 4>(seed_count);
+    run_alloc_script_case<insert_test_traits<set_traits, btree_flavor::b_tree,
+                                              btree_insert_overflow_action::median_split,
+                                              btree_rebalance_direction::top_down>, 4>(seed_count);
+    run_alloc_script_case<insert_test_traits<set_traits, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::median_split,
+                                              btree_rebalance_direction::top_down>, 4>(seed_count);
+    run_alloc_script_case<insert_test_traits<set_traits, btree_flavor::b_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::top_down>, 4>(seed_count);
+    run_alloc_script_case<insert_test_traits<set_traits, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::top_down>, 4>(seed_count);
+  }
+
+  using key_traits = btree_set_traits<throw_key>;
+  run_key_copy_throw_case<insert_test_traits<key_traits, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::median_split,
+                                              btree_rebalance_direction::bottom_up>, 4>("bp med bu");
+  run_key_copy_throw_case<insert_test_traits<key_traits, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::bottom_up>, 4>("bp bstar bu");
+  run_key_copy_throw_case<insert_test_traits<key_traits, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::median_split,
+                                              btree_rebalance_direction::top_down>, 4>("bp med td");
+  run_key_copy_throw_case<insert_test_traits<key_traits, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::top_down>, 4>("bp bstar td");
+
+  // Allocator `construct` runs only at public insertion boundaries; structural
+  // commit and slot relocation must stay raw and nothrow.
+  run_construct_throw_case<insert_test_traits<set_traits, btree_flavor::b_tree,
+                                              btree_insert_overflow_action::median_split,
+                                              btree_rebalance_direction::bottom_up>, 4>("bt med bu construct");
+  run_construct_throw_case<insert_test_traits<set_traits, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::median_split,
+                                              btree_rebalance_direction::bottom_up>, 4>("bp med bu construct");
+  run_construct_throw_case<insert_test_traits<set_traits, btree_flavor::b_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::bottom_up>, 4>("bt bstar bu construct");
+  run_construct_throw_case<insert_test_traits<set_traits, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::bottom_up>, 4>("bp bstar bu construct");
+  run_construct_throw_case<insert_test_traits<set_traits, btree_flavor::b_tree,
+                                              btree_insert_overflow_action::median_split,
+                                              btree_rebalance_direction::top_down>, 4>("bt med td construct");
+  run_construct_throw_case<insert_test_traits<set_traits, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::median_split,
+                                              btree_rebalance_direction::top_down>, 4>("bp med td construct");
+  run_construct_throw_case<insert_test_traits<set_traits, btree_flavor::b_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::top_down>, 4>("bt bstar td construct");
+  run_construct_throw_case<insert_test_traits<set_traits, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::top_down>, 4>("bp bstar td construct");
+
+  run_construct_throw_case<insert_test_traits<set_traits, btree_flavor::b_tree,
+                                              btree_insert_overflow_action::median_split,
+                                              btree_rebalance_direction::bottom_up,
+                                              btree_key_multiplicity::multi>, 4>("bt med bu multi construct");
+  run_construct_throw_case<insert_test_traits<set_traits, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::median_split,
+                                              btree_rebalance_direction::bottom_up,
+                                              btree_key_multiplicity::multi>, 4>("bp med bu multi construct");
+  run_construct_throw_case<insert_test_traits<set_traits, btree_flavor::b_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::bottom_up,
+                                              btree_key_multiplicity::multi>, 4>("bt bstar bu multi construct");
+  run_construct_throw_case<insert_test_traits<set_traits, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::bottom_up,
+                                              btree_key_multiplicity::multi>, 4>("bp bstar bu multi construct");
+
+  run_construct_throw_case<insert_test_traits<int_map_traits, btree_flavor::b_tree,
+                                              btree_insert_overflow_action::median_split,
+                                              btree_rebalance_direction::bottom_up>, 4>("bt med bu map construct");
+  run_construct_throw_case<insert_test_traits<int_map_traits, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::median_split,
+                                              btree_rebalance_direction::bottom_up>, 4>("bp med bu map construct");
+  run_construct_throw_case<insert_test_traits<int_map_traits, btree_flavor::b_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::top_down>, 4>("bt bstar td map construct");
+  run_construct_throw_case<insert_test_traits<int_map_traits, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::top_down>, 4>("bp bstar td map construct");
+  run_construct_throw_case<insert_test_traits<int_map_traits, btree_flavor::b_tree,
+                                              btree_insert_overflow_action::median_split,
+                                              btree_rebalance_direction::bottom_up,
+                                              btree_key_multiplicity::multi>, 4>("bt med bu multi map construct");
+  run_construct_throw_case<insert_test_traits<int_map_traits, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::bottom_up,
+                                              btree_key_multiplicity::multi>, 4>("bp bstar bu multi map construct");
+
+  using aware_map_traits = btree_map_traits<int, allocator_aware_mapped>;
+  run_scoped_allocator_case<insert_test_traits<aware_map_traits, btree_flavor::b_tree,
+                                               btree_insert_overflow_action::median_split,
+                                               btree_rebalance_direction::bottom_up>, 4>("bt med bu scoped");
+  run_scoped_allocator_case<insert_test_traits<aware_map_traits, btree_flavor::b_plus_tree,
+                                               btree_insert_overflow_action::median_split,
+                                               btree_rebalance_direction::bottom_up>, 4>("bp med bu scoped");
+  run_scoped_allocator_case<insert_test_traits<aware_map_traits, btree_flavor::b_tree,
+                                               btree_insert_overflow_action::redistribute_then_split,
+                                               btree_rebalance_direction::top_down>, 4>("bt bstar td scoped");
+  run_scoped_allocator_case<insert_test_traits<aware_map_traits, btree_flavor::b_plus_tree,
+                                               btree_insert_overflow_action::redistribute_then_split,
+                                               btree_rebalance_direction::top_down>, 4>("bp bstar td scoped");
+}
+
 } // namespace
 
 int main()
@@ -1622,6 +2997,13 @@ int main()
   test_lookup_multi_sets();
   test_lookup_deep_trees();
   test_lookup_default_comparator();
+
+  test_insert_fast_path_and_ranges();
+  test_insert_multi_order();
+  test_insert_matrix();
+  test_insert_hints();
+  test_insert_alias_and_value_models();
+  test_insert_exception_safety();
 
   std::printf("\n===============================\n");
   std::printf("PASS: %d   FAIL: %d\n", g_pass, g_fail);

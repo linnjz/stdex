@@ -17,15 +17,18 @@
 #pragma once
 
 #include <algorithm>   // std::lexicographical_compare_three_way
+#include <array>       // std::array
 #include <cassert>     // assert
 #include <concepts>    // std::convertible_to, std::copy_constructible, std::predicate
 #include <cstddef>     // std::size_t, std::ptrdiff_t
-#include <cstdint>     // std::uint8_t
+#include <cstdint>     // std::uint8_t, std::uintptr_t
+#include <cstring>     // std::memmove
 #include <functional>  // std::less
 #include <initializer_list>
 #include <iterator>    // std::bidirectional_iterator_tag, std::input_iterator
 #include <memory>      // std::addressof
 #include <stdexcept>   // std::logic_error
+#include <tuple>       // std::apply, std::tuple_size_v
 #include <type_traits> // std::conditional_t, std::is_same_v
 #include <utility>     // std::declval, std::forward
 
@@ -35,6 +38,7 @@
 #include "containers_detail/synth_three_way.hpp"
 #include "containers_detail/try_key_extraction.hpp"
 #include "union_storage.hpp"
+#include "optional.hpp"
 
 namespace stdex
 {
@@ -717,6 +721,27 @@ struct btree_node_access : Layout
     slots[index].destroy_with_allocator(alloc);
   }
 
+  /// @brief Relocates a value slot without invoking allocator construct/destroy hooks.
+  ///
+  /// Commit-phase moves must not depend on user-supplied allocator hooks,
+  /// whose exceptions are unrelated to the element constructor. The raw
+  /// operation remains conditionally noexcept on the selected element
+  /// constructor; callers pair it with a statically nothrow move or
+  /// const-lvalue copy branch so the surrounding commit cannot throw. The
+  /// inserted element keeps its single allocator-aware construct/destroy pair
+  /// at its public lifetime boundaries.
+  template <class... Args>
+  [[nodiscard]] static constexpr value_type &emplace_slot_raw(value_slot_type *slots, size_type index, Args &&...args)
+      noexcept(std::is_nothrow_constructible_v<value_type, Args...>)
+  {
+    return slots[index].construct(std::forward<Args>(args)...);
+  }
+
+  static constexpr void destroy_slot_raw(value_slot_type *slots, size_type index) noexcept
+  {
+    slots[index].destroy();
+  }
+
   /// @brief Base of the contiguous separator-key array (B+ tree only).
   ///
   /// Accepts `node_base *` as well as `internal_node *` because the engine's
@@ -748,6 +773,30 @@ struct btree_node_access : Layout
   {
     assert(!node->is_leaf() && "b_plus_tree separators live only in internal nodes");
     static_cast<internal_node *>(node)->keys[index].destroy_with_allocator(alloc);
+  }
+
+  /// @brief Raw separator-key construction/destruction for the engine's internals.
+  ///
+  /// B+ separators are engine-derived copies, not user-facing element inserts,
+  /// so their commit-phase moves follow the key's nothrow constructor without
+  /// routing through a possibly throwing allocator `construct` hook.
+  template <class Node, class... Args>
+  [[nodiscard]] static constexpr key_type &emplace_key_raw(Node *node, size_type index, Args &&...args)
+      noexcept(std::is_nothrow_constructible_v<key_type, Args...>)
+  requires (!values_in_internal_nodes && std::is_convertible_v<Node *, node_base *> &&
+            !std::is_same_v<Node, leaf_node>)
+  {
+    assert(!node->is_leaf() && "b_plus_tree separators live only in internal nodes");
+    return static_cast<internal_node *>(node)->keys[index].construct(std::forward<Args>(args)...);
+  }
+
+  template <class Node>
+  static constexpr void destroy_key_raw(Node *node, size_type index) noexcept
+  requires (!values_in_internal_nodes && std::is_convertible_v<Node *, node_base *> &&
+            !std::is_same_v<Node, leaf_node>)
+  {
+    assert(!node->is_leaf() && "b_plus_tree separators live only in internal nodes");
+    static_cast<internal_node *>(node)->keys[index].destroy();
   }
 
   /// @brief Child pointer at `index` in `[0, count]`.
@@ -950,10 +999,10 @@ public:
 private:
   constexpr void increment_() noexcept
   {
-    if (node_ == nullptr || position_ < 0) return; // ++end() is undefined; keep it a no-op
+    if (node_ == nullptr || position_ < 0) [[unlikely]] return; // ++end() is undefined; keep it a no-op
 
     if constexpr (policy::leaf_linked) {
-      if (position_ + 1 < static_cast<difference_type>(node_->count)) {
+      if (position_ + 1 < static_cast<difference_type>(node_->count)) [[likely]] {
         ++position_;
         return;
       }
@@ -970,7 +1019,7 @@ private:
         position_ = 0;
         return;
       }
-      if (position_ + 1 < static_cast<difference_type>(node_->count)) {
+      if (position_ + 1 < static_cast<difference_type>(node_->count)) [[likely]] {
         ++position_;
         return;
       }
@@ -990,7 +1039,7 @@ private:
 
   constexpr void decrement_() noexcept
   {
-    if (node_ == nullptr) return; // --end() on an empty tree is undefined
+    if (node_ == nullptr) [[unlikely]] return; // --end() on an empty tree is undefined
 
     if (position_ < 0) {
       assert(node_->count > 0 && "empty node cannot anchor end()");
@@ -999,7 +1048,7 @@ private:
     }
 
     if constexpr (policy::leaf_linked) {
-      if (position_ > 0) {
+      if (position_ > 0) [[likely]] {
         --position_;
         return;
       }
@@ -1014,7 +1063,7 @@ private:
         position_ = static_cast<difference_type>(node_->count) - 1;
         return;
       }
-      if (position_ > 0) {
+      if (position_ > 0) [[likely]] {
         --position_;
         return;
       }
@@ -1142,6 +1191,9 @@ struct btree_access
   using value_type      = typename Tree::value_type;
   using size_type       = typename Tree::size_type;
 
+  static constexpr bool value_slot_byte_relocatable = Tree::value_slot_byte_relocatable;
+  static constexpr bool key_slot_byte_relocatable   = Tree::key_slot_byte_relocatable;
+
   /// @brief Root node of `tree` (may be null).
   static node_base *root(Tree const &tree) { return tree.root_; }
 
@@ -1220,7 +1272,9 @@ struct btree_access
   /// Checked: node occupancy bounds, key ordering and ancestor bounds, uniform
   /// leaf depth, child/parent/position back-pointers, `size_` agreement, cached
   /// leftmost/rightmost agreement, and (for B+) the separator == first-key-of-
-  /// right-subtree invariant plus leaf-chain consistency.
+  /// right-subtree invariant plus leaf-chain consistency. Ordering is strict for
+  /// unique trees and non-decreasing for multi trees, where equivalent keys may
+  /// share a node or straddle separator boundaries.
   ///
   /// This lives here rather than on the engine because it is white-box
   /// diagnostic machinery: it walks node internals and is not part of the
@@ -1275,6 +1329,7 @@ private:
     if (node == nullptr) return false;
     if (static_cast<size_type>(node->count) > Tree::max_values_per_node) return false;
     if (node != tree.root_ && static_cast<size_type>(node->count) < Tree::min_values_per_node) return false;
+    bool const allow_equiv = Tree::key_multiplicity == btree_key_multiplicity::multi;
 
     if (node->is_leaf()) {
       if (!have_leaf_depth) {
@@ -1286,10 +1341,17 @@ private:
       auto const *const leaf = static_cast<leaf_node const *>(node);
       for (size_type i = 0; i < static_cast<size_type>(node->count); ++i) {
         key_type const &key = policy::key_at(leaf, i);
-        bool const lower_ok = (lower == nullptr) || (policy::leaf_linked ? !tree.comp_(key, *lower) : tree.comp_(*lower, key));
-        bool const upper_ok = (upper == nullptr) || tree.comp_(key, *upper);
+        bool const lower_ok = (lower == nullptr) ||
+                              ((policy::leaf_linked || allow_equiv) ? !tree.comp_(key, *lower)
+                                                                    : tree.comp_(*lower, key));
+        bool const upper_ok = (upper == nullptr) ||
+                              (allow_equiv ? !tree.comp_(*upper, key) : tree.comp_(key, *upper));
         if (!lower_ok || !upper_ok) return false;
-        if (i > 0 && !tree.comp_(policy::key_at(leaf, i - 1), key)) return false;
+        if (i > 0) {
+          key_type const &prev = policy::key_at(leaf, i - 1);
+          bool const ordered   = allow_equiv ? !tree.comp_(key, prev) : tree.comp_(prev, key);
+          if (!ordered) return false;
+        }
         ++counted;
       }
       return true;
@@ -1315,8 +1377,12 @@ private:
         }
         if (j < static_cast<size_type>(node->count)) {
           key_type const &key = policy::key_at(in, j);
-          if (running_lower != nullptr && !tree.comp_(*running_lower, key)) return false;
-          if (upper != nullptr && !tree.comp_(key, *upper)) return false;
+          bool const lower_ok = (running_lower == nullptr) ||
+                                (allow_equiv ? !tree.comp_(key, *running_lower)
+                                             : tree.comp_(*running_lower, key));
+          bool const upper_ok = (upper == nullptr) ||
+                                (allow_equiv ? !tree.comp_(*upper, key) : tree.comp_(key, *upper));
+          if (!lower_ok || !upper_ok) return false;
           running_lower = &policy::key_at(in, j);
           ++counted;
         }
@@ -1328,9 +1394,16 @@ private:
       // empty leaf is rejected instead of reading a dead slot.
       for (size_type j = 0; j < static_cast<size_type>(node->count); ++j) {
         key_type const &key = policy::key_at(in, j);
-        if (j > 0 && !tree.comp_(policy::key_at(in, j - 1), key)) return false;
-        if (lower != nullptr && !tree.comp_(*lower, key)) return false;
-        if (upper != nullptr && !tree.comp_(key, *upper)) return false;
+        if (j > 0) {
+          key_type const &prev = policy::key_at(in, j - 1);
+          bool const ordered   = allow_equiv ? !tree.comp_(key, prev) : tree.comp_(prev, key);
+          if (!ordered) return false;
+        }
+        bool const lower_ok = (lower == nullptr) ||
+                              (allow_equiv ? !tree.comp_(key, *lower) : tree.comp_(*lower, key));
+        bool const upper_ok = (upper == nullptr) ||
+                              (allow_equiv ? !tree.comp_(*upper, key) : tree.comp_(key, *upper));
+        if (!lower_ok || !upper_ok) return false;
       }
       for (size_type j = 0; j <= static_cast<size_type>(node->count); ++j) {
         key_type const *child_lower = (j == 0) ? lower : &policy::key_at(in, j - 1);
@@ -1368,7 +1441,10 @@ private:
       if (prev != nullptr && prev->count > 0 && leaf->count > 0) {
         key_type const &prev_last = policy::key_at(prev, static_cast<size_type>(prev->count) - 1);
         key_type const &first     = policy::key_at(leaf, 0);
-        if (!tree.comp_(prev_last, first)) throw std::logic_error("btree::verify: B+ leaf chain not strictly ordered");
+        bool const ordered = Tree::key_multiplicity == btree_key_multiplicity::multi
+                                 ? !tree.comp_(first, prev_last)
+                                 : tree.comp_(prev_last, first);
+        if (!ordered) throw std::logic_error("btree::verify: B+ leaf chain not ordered");
       }
       prev = leaf;
       leaf = leaf->next_leaf;
@@ -1596,6 +1672,35 @@ private:
   using internal_node   = typename node_policy::internal_node;
   using node_count_type = typename node_policy::node_count_type;
   using value_slot_type = typename node_policy::value_slot_type;
+  using key_slot_type   = typename node_policy::key_slot_type;
+
+  static constexpr size_type insertion_height_capacity = static_cast<size_type>(sizeof(size_type) * 8 + 4);
+  ///< At most one spare per full node on a root-to-leaf path plus a new root.
+  static constexpr size_type insertion_node_capacity   = insertion_height_capacity + 4;
+  static constexpr size_type insertion_op_capacity     = 2 * insertion_height_capacity + 8;
+  ///< A leaf-level rotate stages one key and a following 2->3 pair stages two
+  ///< more; a root leaf split is terminal and stages one. No path stages more.
+  static constexpr size_type staged_key_capacity       = 3;
+  static constexpr size_type staged_array_capacity     = node_policy::values_in_internal_nodes ? 1 : staged_key_capacity;
+  static constexpr size_type no_prep_stage             = static_cast<size_type>(-1);
+
+  ///< Byte relocation is valid when the value and its union slot have trivial
+  ///< copy/move construction and destruction, and the slot adds no storage;
+  ///< assignment triviality is irrelevant because slots are never assigned.
+  template <class Slot, class T>
+  [[nodiscard]] static consteval bool slot_byte_relocatable_() noexcept
+  {
+    return std::is_trivially_copy_constructible_v<T> &&
+           std::is_trivially_move_constructible_v<T> &&
+           std::is_trivially_destructible_v<T> &&
+           std::is_trivially_copy_constructible_v<Slot> &&
+           std::is_trivially_move_constructible_v<Slot> &&
+           std::is_trivially_destructible_v<Slot> &&
+           sizeof(Slot) == sizeof(T) &&
+           alignof(Slot) == alignof(T);
+  }
+  static constexpr bool value_slot_byte_relocatable = slot_byte_relocatable_<value_slot_type, value_type>();
+  static constexpr bool key_slot_byte_relocatable   = slot_byte_relocatable_<key_slot_type, key_type>();
 
   ///< Linear search beats binary search only while a node is small.
   static constexpr std::size_t linear_search_max_values = 8;
@@ -1708,7 +1813,7 @@ private:
 
     constexpr ~node_allocation_guard() noexcept
     {
-      if (active_) node_allocator_traits::deallocate(alloc_, pointer_, 1);
+      if (active_) [[unlikely]] node_allocator_traits::deallocate(alloc_, pointer_, 1);
     }
 
     constexpr void dismiss() noexcept { active_ = false; }
@@ -1866,24 +1971,59 @@ public:
   // ---------------------------------------------------------------------------
 
   template <class... Args>
-  constexpr insert_result_type emplace(Args &&...args);
+  constexpr insert_result_type emplace(Args &&...args)
+  {
+    return emplace_impl_(std::forward<Args>(args)...);
+  }
 
   template <class... Args>
-  constexpr iterator emplace_hint(const_iterator hint, Args &&...args);
+  constexpr iterator emplace_hint(const_iterator hint, Args &&...args)
+  {
+    return emplace_hint_impl_(hint, std::forward<Args>(args)...);
+  }
 
-  constexpr insert_result_type insert(value_type const &value);
-  constexpr insert_result_type insert(value_type &&value);
-  constexpr iterator insert(const_iterator hint, value_type const &value);
-  constexpr iterator insert(const_iterator hint, value_type &&value);
+  constexpr insert_result_type insert(value_type const &value)
+  {
+    return insert_with_key_(traits_type::key_of(value), value);
+  }
+
+  constexpr insert_result_type insert(value_type &&value)
+  {
+    key_type const &key = traits_type::key_of(value);
+    return insert_with_key_(key, std::move(value));
+  }
+
+  constexpr iterator insert(const_iterator hint, value_type const &value)
+  {
+    return insert_with_key_hint_(hint, traits_type::key_of(value), value);
+  }
+
+  constexpr iterator insert(const_iterator hint, value_type &&value)
+  {
+    key_type const &key = traits_type::key_of(value);
+    return insert_with_key_hint_(hint, key, std::move(value));
+  }
 
   template <std::input_iterator InputIt>
-  constexpr void insert(InputIt first, InputIt last);
+  constexpr void insert(InputIt first, InputIt last)
+  {
+    iterator hint = end();
+    for (; first != last; ++first) hint = emplace_hint(hint, *first);
+  }
 
-  constexpr void insert(std::initializer_list<value_type> ilist);
+  constexpr void insert(std::initializer_list<value_type> ilist)
+  {
+    iterator hint = end();
+    for (value_type const &value : ilist) hint = insert(hint, value);
+  }
 
 #ifdef __cpp_lib_containers_ranges
   template <containers_detail::container_compatible_range<value_type> Rng>
-  constexpr void insert_range(Rng &&rng);
+  constexpr void insert_range(Rng &&rng)
+  {
+    iterator hint = end();
+    for (auto &&value : rng) hint = emplace_hint(hint, std::forward<decltype(value)>(value));
+  }
 #endif
 
   // ---------------------------------------------------------------------------
@@ -2074,7 +2214,7 @@ private:
       }
     } else {
       for (size_type i = 0; i < static_cast<size_type>(internal->count); ++i) {
-        node_policy::destroy_key(alloc_, internal, i);
+        node_policy::destroy_key_raw(internal, i);
       }
     }
     auto *block           = static_cast<internal_node_block *>(internal);
@@ -2341,8 +2481,2392 @@ private:
   }
 
   // ---------------------------------------------------------------------------
-  // Insert details
+  // Insertion details
   // ---------------------------------------------------------------------------
+
+  /** @brief Mutable position of a just-inserted element during split repairs. */
+  struct insert_cursor
+  {
+    node_base *node;
+    size_type position;
+  };
+
+  /** @brief Closes a value hole if the pending construction throws. */
+  struct value_hole_guard
+  {
+    btree &tree_;
+    node_base *node_;
+    size_type hole_;
+    size_type count_;
+    bool dismissed_ = false;
+
+    constexpr value_hole_guard(btree &tree, node_base *node, size_type hole, size_type count) noexcept
+        : tree_ { tree }
+        , node_ { node }
+        , hole_ { hole }
+        , count_ { count }
+    {
+    }
+
+    value_hole_guard(value_hole_guard const &)             = delete;
+    value_hole_guard(value_hole_guard &&)                  = delete;
+    value_hole_guard &operator= (value_hole_guard const &) = delete;
+    value_hole_guard &operator= (value_hole_guard &&)      = delete;
+
+    constexpr ~value_hole_guard() noexcept
+    {
+      if (!dismissed_ && hole_ < count_) [[unlikely]] tree_.close_value_hole_(node_, hole_, count_);
+    }
+
+    constexpr void dismiss() noexcept { dismissed_ = true; }
+  };
+
+  /** @brief Allocator-aware temporary value for top-down slow commits.
+   *
+   * Constructing the value before any structural mutation lets a throwing
+   * allocator `construct` fail with the tree untouched. Once the nothrow raw
+   * move reaches the leaf slot, `release` makes destruction raw; the leaf's
+   * normal destruction carries the matching allocator-aware destroy.
+   */
+  struct staged_value_slot
+  {
+    btree &tree_;
+    value_slot_type slot_;
+    bool transferred_ = false;
+
+    template <class... Args>
+    constexpr explicit staged_value_slot(btree &tree, Args &&...args)
+        : tree_ { tree }
+    {
+      (void) slot_.construct_with_allocator(tree_.alloc_, std::forward<Args>(args)...);
+    }
+
+    staged_value_slot(staged_value_slot const &)             = delete;
+    staged_value_slot(staged_value_slot &&)                  = delete;
+    staged_value_slot &operator= (staged_value_slot const &) = delete;
+    staged_value_slot &operator= (staged_value_slot &&)      = delete;
+
+    constexpr ~staged_value_slot() noexcept
+    {
+      if (transferred_) {
+        slot_.destroy();
+      } else {
+        slot_.destroy_with_allocator(tree_.alloc_);
+      }
+    }
+
+    [[nodiscard]] constexpr value_type &get() noexcept { return slot_.get(); }
+    [[nodiscard]] constexpr value_type const &get() const noexcept { return slot_.get(); }
+    constexpr void release() noexcept { transferred_ = true; }
+  };
+
+  /** @brief Destroys a preallocated, not-yet-linked node if setup throws. */
+  struct node_ownership_guard
+  {
+    btree &tree_;
+    node_base *node_;
+
+    constexpr node_ownership_guard(btree &tree, node_base *node) noexcept
+        : tree_ { tree }
+        , node_ { node }
+    {
+    }
+
+    node_ownership_guard(node_ownership_guard const &)             = delete;
+    node_ownership_guard(node_ownership_guard &&)                  = delete;
+    node_ownership_guard &operator= (node_ownership_guard const &) = delete;
+    node_ownership_guard &operator= (node_ownership_guard &&)      = delete;
+
+    constexpr ~node_ownership_guard() noexcept
+    {
+      if (node_ != nullptr) tree_.destroy_subtree_(node_);
+    }
+
+    constexpr void dismiss() noexcept { node_ = nullptr; }
+  };
+
+  /** @brief Rolls back an already-inserted leaf element if staging throws. */
+  struct value_rollback_guard
+  {
+    btree &tree_;
+    node_base *node_;
+    size_type index_;
+    bool active_ = true;
+
+    constexpr value_rollback_guard(btree &tree, node_base *node, size_type index) noexcept
+        : tree_ { tree }
+        , node_ { node }
+        , index_ { index }
+    {
+    }
+
+    value_rollback_guard(value_rollback_guard const &)             = delete;
+    value_rollback_guard(value_rollback_guard &&)                  = delete;
+    value_rollback_guard &operator= (value_rollback_guard const &) = delete;
+    value_rollback_guard &operator= (value_rollback_guard &&)      = delete;
+
+    constexpr ~value_rollback_guard() noexcept
+    {
+      if (active_) [[unlikely]] tree_.remove_value_at_(node_, index_);
+    }
+
+    constexpr void dismiss() noexcept { active_ = false; }
+  };
+
+  /** @brief Fixed-capacity stack arena for split/redistribution nodes.
+   *
+   * @details
+   * All nodes are allocated before the first structural mutation; on an
+   * exception before ownership transfers, the destructor destroys every
+   * still-empty spare. Plan drivers reserve only the nodes they will consume.
+   */
+  struct insert_arena
+  {
+    btree &tree_;
+    std::array<node_base *, insertion_node_capacity> nodes_;
+    size_type count_ = 0;
+    size_type used_  = 0;
+    bool dismissed_  = false;
+
+    explicit constexpr insert_arena(btree &tree) noexcept
+        : tree_ { tree }
+    {
+    }
+
+    insert_arena(insert_arena const &)             = delete;
+    insert_arena(insert_arena &&)                  = delete;
+    insert_arena &operator= (insert_arena const &) = delete;
+    insert_arena &operator= (insert_arena &&)      = delete;
+
+    constexpr ~insert_arena() noexcept
+    {
+      if (!dismissed_) [[unlikely]] {
+        for (size_type i = count_; i > 0; --i) tree_.destroy_subtree_(nodes_[i - 1]);
+      }
+    }
+
+    [[nodiscard]] constexpr leaf_node *reserve_leaf(node_base *parent, node_count_type position)
+    {
+      assert(count_ < insertion_node_capacity);
+      leaf_node *node  = tree_.make_leaf_node_(parent, position);
+      nodes_[count_++] = node;
+      return node;
+    }
+
+    [[nodiscard]] constexpr internal_node *reserve_internal(node_base *parent, node_count_type position)
+    {
+      assert(count_ < insertion_node_capacity);
+      internal_node *node = tree_.make_internal_node_(parent, position);
+      nodes_[count_++]    = node;
+      return node;
+    }
+
+    [[nodiscard]] constexpr node_base *reserve_like(node_base const *model)
+    {
+      return model->is_leaf() ? static_cast<node_base *>(reserve_leaf(nullptr, 0))
+                              : static_cast<node_base *>(reserve_internal(nullptr, 0));
+    }
+
+    [[nodiscard]] constexpr node_base *take() noexcept
+    {
+      assert(used_ < count_);
+      return nodes_[used_++];
+    }
+
+    /** @brief Reserves `model`-kind node and marks it as already consumed by the plan. */
+    [[nodiscard]] constexpr node_base *allocate_like(node_base const *model)
+    {
+      node_base *const node     = reserve_like(model);
+      node_base *const consumed = take();
+      assert(consumed == node);
+      (void) consumed;
+      return node;
+    }
+
+    /** @brief Reserves an internal node and marks it as already consumed by the plan. */
+    [[nodiscard]] constexpr internal_node *allocate_internal()
+    {
+      internal_node *const node = reserve_internal(nullptr, 0);
+      node_base *const consumed  = take();
+      assert(static_cast<node_base *>(node) == consumed);
+      (void) consumed;
+      return node;
+    }
+
+    /** @brief Marks every reserved node as transferred into the tree. */
+    constexpr void dismiss() noexcept
+    {
+      assert(used_ == count_);
+      dismissed_ = true;
+    }
+  };
+
+  // ---- Slot relocation ------------------------------------------------------
+
+  /** @brief Moves live slots as raw bytes; only called when the slot trait holds. */
+  template <class Slot>
+  static constexpr void byte_move_slots_(Slot *dst, Slot const *src, size_type count) noexcept
+  {
+    if (count != 0) {
+      // The wrapper's copy assignment may be deleted even when its copy/move
+      // constructors and destructor are trivial; memmove recreates the
+      // implicit-lifetime slot objects without invoking that assignment.
+      std::memmove(static_cast<void *>(dst), static_cast<void const *>(src), count * sizeof(Slot));
+    }
+  }
+
+  /** @brief Relocates one value slot without allocator construct/destroy hooks.
+   *
+   * Relocation choice follows the value model's nothrow constructor, not the
+   * argument category: `pair<const K, V>` must never be moved through a
+   * throwing operation while a nothrow copy exists.
+   */
+  constexpr void relocate_value_slots_(value_slot_type *dst_slots, size_type dst_index, value_slot_type *src_slots, size_type src_index) noexcept
+  {
+    if constexpr (std::is_nothrow_move_constructible_v<value_type>) {
+      (void) node_policy::emplace_slot_raw(dst_slots, dst_index, std::move(src_slots[src_index].get()));
+    } else {
+      (void) node_policy::emplace_slot_raw(dst_slots, dst_index, std::as_const(src_slots[src_index].get()));
+    }
+    node_policy::destroy_slot_raw(src_slots, src_index);
+  }
+
+  constexpr void relocate_value_(node_base *dst, size_type dst_index, node_base *src, size_type src_index)
+  {
+    relocate_value_slots_(node_policy::value_slots(dst), dst_index, node_policy::value_slots(src), src_index);
+  }
+
+  /** @brief Destroys `node[index]` and shifts the following values left. */
+  constexpr void remove_value_at_(node_base *node, size_type index) noexcept
+  {
+    size_type const count = static_cast<size_type>(node->count);
+    assert(index < count);
+    value_slot_type *const slots = node_policy::value_slots(node);
+    node_policy::destroy_slot(alloc_, slots, index);
+    if constexpr (value_slot_byte_relocatable) {
+      if (!std::is_constant_evaluated()) {
+        if (index + 1 < count) {
+          byte_move_slots_(slots + index, slots + index + 1, count - index - 1);
+        }
+        node->count = static_cast<node_count_type>(count - 1);
+        return;
+      }
+    }
+    for (size_type i = index; i + 1 < count; ++i) relocate_value_slots_(slots, i, slots, i + 1);
+    node->count = static_cast<node_count_type>(count - 1);
+  }
+
+  /** @brief Shifts `[index, count)` right, leaving slot `index` destroyed. */
+  constexpr void open_value_gap_raw_(node_base *node, size_type index, size_type count)
+  {
+    value_slot_type *const slots = node_policy::value_slots(node);
+    if constexpr (value_slot_byte_relocatable) {
+      if (!std::is_constant_evaluated()) {
+        if (count > index) {
+          byte_move_slots_(slots + index + 1, slots + index, count - index);
+        }
+        return;
+      }
+    }
+    for (size_type i = count; i > index; --i) relocate_value_slots_(slots, i, slots, i - 1);
+  }
+
+  /** @brief Shifts `[hole + 1, count]` left into `hole`, destroying the tail. */
+  constexpr void close_value_hole_(node_base *node, size_type hole, size_type count) noexcept
+  {
+    value_slot_type *const slots = node_policy::value_slots(node);
+    if constexpr (value_slot_byte_relocatable) {
+      if (!std::is_constant_evaluated()) {
+        if (count > hole) {
+          byte_move_slots_(slots + hole, slots + hole + 1, count - hole);
+        }
+        return;
+      }
+    }
+    for (size_type i = hole; i < count; ++i) relocate_value_slots_(slots, i, slots, i + 1);
+  }
+
+  /** @brief Opens a hole while advancing the guard so rollback sees each step. */
+  constexpr void open_value_hole_(node_base *node, size_type index, size_type count, value_hole_guard &guard)
+  {
+    value_slot_type *const slots = node_policy::value_slots(node);
+    if constexpr (value_slot_byte_relocatable) {
+      if (!std::is_constant_evaluated()) {
+        if (count > index) {
+          byte_move_slots_(slots + index + 1, slots + index, count - index);
+          guard.hole_ = index;
+        }
+        return;
+      }
+    }
+    for (size_type i = count; i > index; --i) {
+      relocate_value_slots_(slots, i, slots, i - 1);
+      guard.hole_ = i - 1;
+    }
+  }
+
+  // ---- B+ separator-key slot relocation -------------------------------------
+
+  template <bool BPlusOnly = !node_policy::values_in_internal_nodes>
+  requires BPlusOnly
+  [[nodiscard]] constexpr key_slot_type *key_slots_(internal_node *node) noexcept
+  {
+    return node_policy::key_slots(node);
+  }
+
+  template <bool BPlusOnly = !node_policy::values_in_internal_nodes>
+  requires BPlusOnly
+  constexpr void relocate_key_slots_(internal_node *dst, size_type dst_index, internal_node *src, size_type src_index) noexcept
+  {
+    key_slot_type *const src_slots = key_slots_(src);
+    if constexpr (std::is_nothrow_move_constructible_v<key_type>) {
+      (void) node_policy::emplace_key_raw(dst, dst_index, std::move(src_slots[src_index].get()));
+    } else {
+      (void) node_policy::emplace_key_raw(dst, dst_index, std::as_const(src_slots[src_index].get()));
+    }
+    node_policy::destroy_key_raw(src, src_index);
+  }
+
+  template <bool BPlusOnly = !node_policy::values_in_internal_nodes>
+  requires BPlusOnly
+  constexpr void open_key_gap_raw_(internal_node *node, size_type index, size_type count)
+  {
+    key_slot_type *const slots = key_slots_(node);
+    if constexpr (key_slot_byte_relocatable) {
+      if (!std::is_constant_evaluated()) {
+        if (count > index) {
+          byte_move_slots_(slots + index + 1, slots + index, count - index);
+        }
+        return;
+      }
+    }
+    for (size_type i = count; i > index; --i) relocate_key_slots_(node, i, node, i - 1);
+  }
+
+  template <bool BPlusOnly = !node_policy::values_in_internal_nodes>
+  requires BPlusOnly
+  constexpr void close_key_hole_(internal_node *node, size_type hole, size_type count) noexcept
+  {
+    key_slot_type *const slots = key_slots_(node);
+    if constexpr (key_slot_byte_relocatable) {
+      if (!std::is_constant_evaluated()) {
+        if (count > hole) {
+          byte_move_slots_(slots + hole, slots + hole + 1, count - hole);
+        }
+        return;
+      }
+    }
+    for (size_type i = hole; i < count; ++i) relocate_key_slots_(node, i, node, i + 1);
+  }
+
+  /** @brief Constructs a B+ separator from a pre-staged local key. */
+  template <bool BPlusOnly = !node_policy::values_in_internal_nodes>
+  requires BPlusOnly
+  constexpr void emplace_staged_key_(internal_node *parent, size_type index, key_type &staged) noexcept
+  {
+    if constexpr (std::is_nothrow_move_constructible_v<key_type>) {
+      (void) node_policy::emplace_key_raw(parent, index, std::move(staged));
+    } else {
+      (void) node_policy::emplace_key_raw(parent, index, std::as_const(staged));
+    }
+  }
+
+  /** @brief Replaces an occupied B+ separator with a pre-staged key. */
+  template <bool BPlusOnly = !node_policy::values_in_internal_nodes>
+  requires BPlusOnly
+  constexpr void replace_staged_key_(internal_node *parent, size_type index, key_type &staged) noexcept
+  {
+    node_policy::destroy_key_raw(parent, index);
+    emplace_staged_key_(parent, index, staged);
+  }
+
+  // ---- Child-pointer maintenance --------------------------------------------
+
+  /** @brief Inserts `child` at `index`, shifting old children right. */
+  constexpr void insert_child_(internal_node *parent, size_type index, node_base *child, size_type old_child_count) noexcept
+  {
+    assert(index <= old_child_count);
+    for (size_type j = old_child_count; j > index; --j) parent->children[j] = parent->children[j - 1];
+    parent->children[index] = child;
+    for (size_type j = index; j <= old_child_count; ++j) {
+      assert(parent->children[j] != nullptr);
+      parent->children[j]->parent   = parent;
+      parent->children[j]->position = static_cast<node_count_type>(j);
+    }
+  }
+
+  // ---- Argument aliasing and value insertion --------------------------------
+
+  template <class T, std::size_t... I>
+  [[nodiscard]] static consteval bool tuple_protocol_at_(std::index_sequence<I...>)
+  {
+    return (btree_detail::tuple_gettable<T, I> && ...);
+  }
+
+  template <class T>
+  [[nodiscard]] static consteval bool has_tuple_protocol_()
+  {
+    if constexpr (requires { std::tuple_size<T>::value; }) {
+      return tuple_protocol_at_<T>(std::make_index_sequence<std::tuple_size<T>::value> {});
+    } else {
+      return false;
+    }
+  }
+
+  /** @brief Whether an argument refers to storage inside `node`'s value slots. */
+  template <class Arg>
+  [[nodiscard]] static constexpr bool argument_aliases_node_(node_base const *node, Arg const &arg) noexcept
+  {
+    using arg_type = std::remove_cvref_t<Arg>;
+    if constexpr (has_tuple_protocol_<arg_type>()) {
+      return std::apply([node](auto const &...elements) constexpr { return (argument_aliases_node_(node, elements) || ...); }, arg);
+    } else {
+      if (std::is_constant_evaluated()) return true;
+      auto const address = reinterpret_cast<std::uintptr_t>(std::addressof(arg));
+      auto const first   = reinterpret_cast<std::uintptr_t>(node_policy::value_slots(const_cast<node_base *>(node)));
+      return address >= first && address < first + static_cast<std::uintptr_t>(sizeof(value_slot_type)) * fanout;
+    }
+  }
+
+  template <class... Args>
+  constexpr void insert_value_at_no_alias_(node_base *node, size_type index, size_type count, Args &&...args)
+  {
+    value_hole_guard guard { *this, node, count, count };
+    open_value_hole_(node, index, count, guard);
+    (void) node_policy::emplace_value(alloc_, node, index, std::forward<Args>(args)...);
+    guard.dismiss();
+  }
+
+  template <class... Args>
+  constexpr void insert_value_at_(node_base *node, size_type index, size_type count, Args &&...args)
+  {
+    // A mapped argument may refer to a slot the shift below destroys; keep it
+    // in a local before opening the hole. Appends never move existing slots.
+    if constexpr (sizeof...(Args) != 0) {
+      if (index < count && (argument_aliases_node_(node, args) || ...)) [[unlikely]] {
+        value_type tmp(std::forward<Args>(args)...);
+        if constexpr (std::is_nothrow_move_constructible_v<value_type>) {
+          insert_value_at_no_alias_(node, index, count, std::move(tmp));
+        } else {
+          insert_value_at_no_alias_(node, index, count, tmp);
+        }
+        return;
+      }
+    }
+    insert_value_at_no_alias_(node, index, count, std::forward<Args>(args)...);
+  }
+
+  // ---- Result helpers -------------------------------------------------------
+
+  [[nodiscard]] constexpr insert_result_type inserted_result_(insert_cursor const &cursor) const noexcept
+  {
+    iterator it { cursor.node, static_cast<difference_type>(cursor.position) };
+    if constexpr (is_multi) {
+      return it;
+    } else {
+      return { it, true };
+    }
+  }
+
+  [[nodiscard]] constexpr insert_result_type existing_result_(location const &loc) noexcept
+  {
+    iterator it = make_iter_(loc);
+    if constexpr (is_multi) {
+      return it;
+    } else {
+      return { it, false };
+    }
+  }
+
+  // ---- Insertion descent and hints ------------------------------------------
+
+  /** @brief Locates the leaf insertion slot and detects unique duplicates.
+   *
+   * Unique B-trees stop at an equal internal value; multi containers route
+   * with `upper_bound` everywhere so a new equivalent key is appended after
+   * every existing one.
+   */
+  template <class K>
+  [[nodiscard]] constexpr location descend_insert_(K const &key) const
+  {
+    if (root_ == nullptr) [[unlikely]] return { nullptr, 0, false };
+    node_base *node = root_;
+    if constexpr (node_policy::values_in_internal_nodes) {
+      while (!node->is_leaf()) {
+        if constexpr (is_multi) {
+          size_type const pos = node_upper_bound_<false>(node, key);
+          node                = node_policy::child_at(static_cast<internal_node *>(node), pos);
+        } else {
+          size_type const pos = node_lower_bound_<false>(node, key);
+          if (pos < static_cast<size_type>(node->count) && key_equals_at_lower_bound_<false>(node, pos, key)) {
+            return { node, static_cast<node_count_type>(pos), true };
+          }
+          node = node_policy::child_at(static_cast<internal_node *>(node), pos);
+        }
+      }
+    } else {
+      while (!node->is_leaf()) {
+        size_type const pos = node_upper_bound_<false>(node, key);
+        node                = node_policy::child_at(static_cast<internal_node *>(node), pos);
+      }
+    }
+    size_type const pos = is_multi ? node_upper_bound_<true>(node, key) : node_lower_bound_<true>(node, key);
+    bool found          = false;
+    if constexpr (!is_multi) {
+      found = pos < static_cast<size_type>(node->count) && key_equals_at_lower_bound_<true>(node, pos, key);
+    }
+    return { node, static_cast<node_count_type>(pos), found };
+  }
+
+  [[nodiscard]] constexpr key_type const &iterator_key_at_(const_iterator const &it) const noexcept
+  {
+    size_type const pos = static_cast<size_type>(it.position_);
+    if (it.node_->is_leaf()) return node_policy::key_at(static_cast<leaf_node const *>(it.node_), pos);
+    return node_policy::key_at(static_cast<internal_node const *>(it.node_), pos);
+  }
+
+  /** @brief Validates a unique-key hint against its immediate neighbours. */
+  template <class K>
+  [[nodiscard]] constexpr location locate_with_hint_(const_iterator hint, K const &key) const
+  {
+    assert(root_ != nullptr && "locate_with_hint_ requires a non-empty tree");
+
+    auto const accept = [](location loc) constexpr -> location { return loc; };
+
+    if (hint.node_ == nullptr || hint.position_ < 0) {
+      assert(rightmost_ != nullptr && rightmost_->is_leaf() && rightmost_->count > 0);
+      size_type const last_pos = static_cast<size_type>(rightmost_->count) - 1;
+      if (comp_(node_key_at_<true>(rightmost_, last_pos), key)) {
+        return accept(location { rightmost_, rightmost_->count, false });
+      }
+      return descend_insert_(key);
+    }
+
+    if (!hint.node_->is_leaf() || static_cast<size_type>(hint.position_) >= static_cast<size_type>(hint.node_->count)) {
+      return descend_insert_(key);
+    }
+
+    size_type const pos      = static_cast<size_type>(hint.position_);
+    key_type const &hint_key = node_key_at_<true>(hint.node_, pos);
+
+    if (comp_(key, hint_key)) {
+      if (hint.node_ == leftmost_ && pos == 0) {
+        return accept(location { hint.node_, static_cast<node_count_type>(0), false });
+      }
+      const_iterator previous = hint;
+      --previous;
+      if (previous.node_ != nullptr && previous.position_ >= 0) {
+        size_type const previous_pos = static_cast<size_type>(previous.position_);
+        key_type const &previous_key = iterator_key_at_(previous);
+        if (!comp_(key, previous_key)) {
+          if (!comp_(previous_key, key)) {
+            return accept(location { previous.node_, static_cast<node_count_type>(previous_pos), true });
+          }
+          if (previous.node_ == hint.node_) {
+            return accept(location { hint.node_, static_cast<node_count_type>(pos), false });
+          }
+          if (previous.node_->is_leaf()) {
+            if constexpr (node_policy::leaf_linked) {
+              return accept(location { previous.node_, static_cast<node_count_type>(previous_pos + 1), false });
+            }
+            return accept(location { hint.node_, static_cast<node_count_type>(pos), false });
+          }
+          return accept(location { hint.node_, static_cast<node_count_type>(pos), false });
+        }
+      }
+      return descend_insert_(key);
+    }
+
+    if (!comp_(hint_key, key)) {
+      return accept(location { hint.node_, static_cast<node_count_type>(pos), true });
+    }
+
+    if (hint.node_ == rightmost_ && pos + 1 == static_cast<size_type>(hint.node_->count)) {
+      return accept(location { hint.node_, static_cast<node_count_type>(pos + 1), false });
+    }
+    const_iterator next = hint;
+    ++next;
+    if (next.node_ == nullptr || next.position_ < 0) {
+      return accept(location { hint.node_, static_cast<node_count_type>(pos + 1), false });
+    }
+    size_type const next_pos = static_cast<size_type>(next.position_);
+    key_type const &next_key = iterator_key_at_(next);
+    if (!comp_(next_key, key)) {
+      if (!comp_(key, next_key)) {
+        return accept(location { next.node_, static_cast<node_count_type>(next_pos), true });
+      }
+      return accept(location { hint.node_, static_cast<node_count_type>(pos + 1), false });
+    }
+    return descend_insert_(key);
+  }
+
+  // ---- Insertion paths ------------------------------------------------------
+
+  template <class... Args>
+  [[nodiscard]] constexpr insert_result_type insert_empty_(Args &&...args)
+  {
+    leaf_node *leaf = make_leaf_node_(nullptr, 0);
+    node_ownership_guard guard { *this, leaf };
+    (void) node_policy::emplace_value(alloc_, leaf, 0, std::forward<Args>(args)...);
+    leaf->count = 1;
+    root_       = leaf;
+    leftmost_   = leaf;
+    rightmost_  = leaf;
+    size_       = 1;
+    guard.dismiss();
+    return inserted_result_(insert_cursor { leaf, 0 });
+  }
+
+  template <class... Args>
+  [[nodiscard]] constexpr insert_result_type insert_leaf_fast_(location const &loc, Args &&...args)
+  {
+    size_type const count = static_cast<size_type>(loc.node->count);
+    assert(count < max_values_per_node);
+    size_type const index = static_cast<size_type>(loc.position);
+    insert_value_at_(loc.node, index, count, std::forward<Args>(args)...);
+    loc.node->count = static_cast<node_count_type>(count + 1);
+    ++size_;
+    return inserted_result_(insert_cursor { loc.node, index });
+  }
+
+  // ---- Split and root-link primitives ---------------------------------------
+
+  /** @brief Moves the right half of a B-tree node into an empty `right` node.
+   *
+   * The median value stays constructed in `node[left_count]` until the parent
+   * promotion relocates it; only the right half is moved here.
+   */
+  constexpr void split_btree_node_(node_base *node, node_base *right, size_type left_count, size_type right_count)
+  {
+    auto const count = static_cast<size_type>(node->count);
+    assert(count == left_count + 1 + right_count);
+    assert(right->count == 0);
+    (void) count;
+    for (size_type j = 0; j < right_count; ++j) {
+      relocate_value_(right, j, node, left_count + 1 + j);
+    }
+    if (!node->is_leaf()) {
+      auto *const left_internal  = static_cast<internal_node *>(node);
+      auto *const right_internal = static_cast<internal_node *>(right);
+      for (size_type j = 0; j <= right_count; ++j) {
+        node_base *const child = left_internal->children[left_count + 1 + j];
+        assert(child != nullptr);
+        right_internal->children[j]                 = child;
+        child->parent                               = right;
+        child->position                             = static_cast<node_count_type>(j);
+        left_internal->children[left_count + 1 + j] = nullptr;
+      }
+    }
+    node->count  = static_cast<node_count_type>(left_count);
+    right->count = static_cast<node_count_type>(right_count);
+    if (node->is_leaf() && rightmost_ == node) rightmost_ = right;
+  }
+
+  /** @brief Moves the right half of a B+ leaf into `right` and links the chain. */
+  constexpr void split_bplus_leaf_(node_base *node, node_base *right, size_type left_count, size_type right_count)
+  {
+    auto const count = static_cast<size_type>(node->count);
+    assert(count == left_count + right_count);
+    assert(right->count == 0);
+    (void) count;
+    auto *const left    = static_cast<leaf_node *>(node);
+    auto *const right_l = static_cast<leaf_node *>(right);
+    for (size_type j = 0; j < right_count; ++j) {
+      relocate_value_(right, j, node, left_count + j);
+    }
+    left->count        = static_cast<node_count_type>(left_count);
+    right_l->count     = static_cast<node_count_type>(right_count);
+    right_l->prev_leaf = left;
+    right_l->next_leaf = left->next_leaf;
+    if (left->next_leaf != nullptr) left->next_leaf->prev_leaf = right_l;
+    left->next_leaf = right_l;
+    if (rightmost_ == node) rightmost_ = right_l;
+  }
+
+  /** @brief Moves right-half separator keys and children into `right`. */
+  constexpr void split_bplus_internal_(node_base *node, node_base *right, size_type left_count, size_type right_count)
+  {
+    auto const count = static_cast<size_type>(node->count);
+    assert(count == left_count + 1 + right_count);
+    assert(right->count == 0);
+    (void) count;
+    auto *const left_internal  = static_cast<internal_node *>(node);
+    auto *const right_internal = static_cast<internal_node *>(right);
+    for (size_type j = 0; j < right_count; ++j) {
+      relocate_key_slots_(right_internal, j, left_internal, left_count + 1 + j);
+    }
+    for (size_type j = 0; j <= right_count; ++j) {
+      node_base *const child = left_internal->children[left_count + 1 + j];
+      assert(child != nullptr);
+      right_internal->children[j]                 = child;
+      child->parent                               = right;
+      child->position                             = static_cast<node_count_type>(j);
+      left_internal->children[left_count + 1 + j] = nullptr;
+    }
+    left_internal->count  = static_cast<node_count_type>(left_count);
+    right_internal->count = static_cast<node_count_type>(right_count);
+  }
+
+  constexpr void split_node_(node_base *node, node_base *right, size_type left_count, size_type right_count)
+  {
+    if constexpr (node_policy::values_in_internal_nodes) {
+      split_btree_node_(node, right, left_count, right_count);
+    } else if (node->is_leaf()) {
+      split_bplus_leaf_(node, right, left_count, right_count);
+    } else {
+      split_bplus_internal_(node, right, left_count, right_count);
+    }
+  }
+
+  /** @brief Promotes a split pivot into `parent` and links `right` as a child. */
+  constexpr void promote_split_into_parent_(internal_node *parent, size_type child_index, node_base *node,
+                                            node_base *right, size_type left_count, stdex::optional<key_type> &staged_separator)
+  {
+    size_type const parent_count = static_cast<size_type>(parent->count);
+    if constexpr (node_policy::values_in_internal_nodes) {
+      open_value_gap_raw_(parent, child_index, parent_count);
+      relocate_value_(parent, child_index, node, left_count);
+    } else if (node->is_leaf()) {
+      assert(staged_separator.has_value());
+      open_key_gap_raw_(parent, child_index, parent_count);
+      emplace_staged_key_(parent, child_index, *staged_separator);
+    } else {
+      open_key_gap_raw_(parent, child_index, parent_count);
+      relocate_key_slots_(parent, child_index, static_cast<internal_node *>(node), left_count);
+    }
+    insert_child_(parent, child_index + 1, right, parent_count + 1);
+    parent->count = static_cast<node_count_type>(parent_count + 1);
+  }
+
+  /** @brief Links two halves under a freshly allocated root. */
+  constexpr void link_split_root_(node_base *node, node_base *right, size_type left_count,
+                                  internal_node *new_root, stdex::optional<key_type> &staged_separator)
+  {
+    if constexpr (node_policy::values_in_internal_nodes) {
+      relocate_value_(new_root, 0, node, left_count);
+    } else if (node->is_leaf()) {
+      assert(staged_separator.has_value());
+      emplace_staged_key_(new_root, 0, *staged_separator);
+    } else {
+      relocate_key_slots_(new_root, 0, static_cast<internal_node *>(node), left_count);
+    }
+    new_root->children[0] = node;
+    node->parent          = new_root;
+    node->position        = 0;
+    new_root->children[1] = right;
+    right->parent         = new_root;
+    right->position       = 1;
+    new_root->count       = 1;
+    new_root->parent      = nullptr;
+    new_root->position    = 0;
+    root_                 = new_root;
+  }
+
+  // ---- Cursor repair across splits ------------------------------------------
+
+  constexpr void adjust_cursor_after_nonroot_split_(insert_cursor &cursor, node_base *node, node_base *right,
+                                                    size_type left_count, internal_node *parent, size_type child_index) const noexcept
+  {
+    if (cursor.node != node) return;
+    if constexpr (node_policy::values_in_internal_nodes) {
+      size_type const pos = cursor.position;
+      if (pos < left_count) return;
+      if (pos == left_count) {
+        cursor.node     = parent;
+        cursor.position = child_index;
+        return;
+      }
+      cursor.node     = right;
+      cursor.position = pos - left_count - 1;
+    } else if (node->is_leaf()) {
+      if (cursor.position >= left_count) {
+        cursor.node = right;
+        cursor.position -= left_count;
+      }
+    }
+  }
+
+  constexpr void adjust_cursor_after_root_split_(insert_cursor &cursor, node_base *node, node_base *right,
+                                                 size_type left_count, internal_node *new_root) const noexcept
+  {
+    if (cursor.node != node) return;
+    if constexpr (node_policy::values_in_internal_nodes) {
+      size_type const pos = cursor.position;
+      if (pos < left_count) return;
+      if (pos == left_count) {
+        cursor.node     = new_root;
+        cursor.position = 0;
+        return;
+      }
+      cursor.node     = right;
+      cursor.position = pos - left_count - 1;
+    } else if (node->is_leaf()) {
+      if (cursor.position >= left_count) {
+        cursor.node = right;
+        cursor.position -= left_count;
+      }
+    }
+  }
+
+  // ---- Bottom-up median split -----------------------------------------------
+
+  template <class... Args>
+  [[nodiscard]] constexpr insert_result_type insert_bottom_up_median_(location const &loc, Args &&...args)
+  {
+    insert_arena arena { *this };
+
+    node_base *scan = loc.node;
+    while (scan != nullptr && static_cast<size_type>(scan->count) == max_values_per_node) {
+      (void) arena.reserve_like(scan);
+      if (scan == root_) {
+        (void) arena.reserve_internal(nullptr, 0);
+        break;
+      }
+      scan = scan->parent;
+    }
+
+    size_type const old_count = static_cast<size_type>(loc.node->count);
+    size_type const index     = static_cast<size_type>(loc.position);
+    insert_value_at_(loc.node, index, old_count, std::forward<Args>(args)...);
+    loc.node->count = static_cast<node_count_type>(old_count + 1);
+
+    value_rollback_guard rollback { *this, loc.node, index };
+    stdex::optional<key_type> staged_separator;
+    if constexpr (!node_policy::values_in_internal_nodes) {
+      staged_separator.emplace(node_key_at_<true>(loc.node, fanout / 2));
+    }
+    rollback.dismiss();
+
+    insert_cursor cursor { loc.node, index };
+    size_type const left_count = fanout / 2;
+    node_base *current         = loc.node;
+    while (static_cast<size_type>(current->count) == fanout) {
+      node_base *const right = arena.take();
+      size_type right_count;
+      if constexpr (node_policy::values_in_internal_nodes) {
+        right_count = fanout - 1 - left_count;
+      } else if (current->is_leaf()) {
+        right_count = fanout - left_count;
+      } else {
+        right_count = fanout - 1 - left_count;
+      }
+
+      if (current == root_) {
+        auto *const new_root = static_cast<internal_node *>(arena.take());
+        split_node_(current, right, left_count, right_count);
+        adjust_cursor_after_root_split_(cursor, current, right, left_count, new_root);
+        link_split_root_(current, right, left_count, new_root, staged_separator);
+        break;
+      }
+
+      auto *const parent        = static_cast<internal_node *>(current->parent);
+      size_type const child_idx = static_cast<size_type>(current->position);
+      split_node_(current, right, left_count, right_count);
+      adjust_cursor_after_nonroot_split_(cursor, current, right, left_count, parent, child_idx);
+      promote_split_into_parent_(parent, child_idx, current, right, left_count, staged_separator);
+      current = parent;
+    }
+
+    arena.dismiss();
+    ++size_;
+    return inserted_result_(cursor);
+  }
+
+  // ---- Top-down median split ------------------------------------------------
+
+  template <class... Args>
+  [[nodiscard]] constexpr insert_result_type insert_top_down_median_(location const &loc, key_type const &key, Args &&...args)
+  {
+    // Copy before materialising the value: constructing the staged value may
+    // move the key out of a caller's argument (or out of the local value built
+    // by insert_value_), and every later routing step still needs the key.
+    key_type const routing_key(key);
+    staged_value_slot staged_value { *this, std::forward<Args>(args)... };
+
+    insert_arena arena { *this };
+    stdex::optional<key_type> staged_separator;
+
+    // Reserve everything along the original root-to-leaf path. Leaf order and
+    // contents are unchanged by top-down internal splits, so this is exactly
+    // the set of full nodes the descent will split.
+    if (!node_policy::values_in_internal_nodes && static_cast<size_type>(loc.node->count) == max_values_per_node) {
+      staged_separator.emplace(node_key_at_<true>(loc.node, min_values_per_node));
+    }
+    std::array<node_base *, insertion_height_capacity> path;
+    size_type path_size = 0;
+    for (node_base *probe = loc.node; probe != nullptr; probe = probe->parent) {
+      assert(path_size < insertion_height_capacity);
+      path[path_size++] = probe;
+    }
+    for (size_type i = path_size; i > 0; --i) {
+      node_base *const probe = path[i - 1];
+      if (static_cast<size_type>(probe->count) == max_values_per_node) {
+        (void) arena.reserve_like(probe);
+        if (probe == root_) (void) arena.reserve_internal(nullptr, 0);
+      }
+    }
+
+    constexpr size_type split_left = min_values_per_node;
+
+    if (static_cast<size_type>(root_->count) == max_values_per_node) {
+      node_base *const old_root = root_;
+      node_base *const right    = arena.take();
+      auto *const new_root      = static_cast<internal_node *>(arena.take());
+      size_type right_count;
+      if constexpr (node_policy::values_in_internal_nodes) {
+        right_count = max_values_per_node - 1 - split_left;
+      } else if (old_root->is_leaf()) {
+        right_count = max_values_per_node - split_left;
+      } else {
+        right_count = max_values_per_node - 1 - split_left;
+      }
+      split_node_(old_root, right, split_left, right_count);
+      link_split_root_(old_root, right, split_left, new_root, staged_separator);
+    }
+
+    node_base *node = root_;
+    while (!node->is_leaf()) {
+      auto *const internal = static_cast<internal_node *>(node);
+      size_type const child_index = node_policy::values_in_internal_nodes
+                                      ? node_lower_bound_<false>(node, routing_key)
+                                      : node_upper_bound_<false>(node, routing_key);
+      node_base *const child = node_policy::child_at(internal, child_index);
+      if (static_cast<size_type>(child->count) == max_values_per_node) {
+        node_base *const right = arena.take();
+        size_type right_count;
+        if constexpr (node_policy::values_in_internal_nodes) {
+          right_count = max_values_per_node - 1 - split_left;
+        } else if (child->is_leaf()) {
+          right_count = max_values_per_node - split_left;
+        } else {
+          right_count = max_values_per_node - 1 - split_left;
+        }
+        split_node_(child, right, split_left, right_count);
+        promote_split_into_parent_(internal, child_index, child, right, split_left, staged_separator);
+        continue;
+      }
+      node = child;
+    }
+
+    assert(static_cast<size_type>(node->count) < max_values_per_node);
+    arena.dismiss();
+
+    size_type const pos   = node_lower_bound_<true>(node, routing_key);
+    size_type const count = static_cast<size_type>(node->count);
+    value_hole_guard guard { *this, node, count, count };
+    open_value_hole_(node, pos, count, guard);
+    if constexpr (std::is_nothrow_move_constructible_v<value_type>) {
+      (void) node_policy::emplace_slot_raw(node_policy::value_slots(node), pos, std::move(staged_value.get()));
+    } else {
+      (void) node_policy::emplace_slot_raw(node_policy::value_slots(node), pos, std::as_const(staged_value.get()));
+    }
+    staged_value.release();
+    guard.dismiss();
+    node->count = static_cast<node_count_type>(count + 1);
+    ++size_;
+    return inserted_result_(insert_cursor { node, pos });
+  }
+
+  // ---- B* redistribution primitives -----------------------------------------
+
+  enum class neighbor_side : std::uint8_t
+  {
+    none,
+    left,
+    right
+  };
+
+  /** @brief Picks a non-full sibling with the most free slots. */
+  [[nodiscard]] constexpr neighbor_side choose_redistribution_sibling_(internal_node const *parent, size_type child_index) const noexcept
+  {
+    size_type const parent_count = static_cast<size_type>(parent->count);
+    bool const can_left  = child_index > 0 && static_cast<size_type>(parent->children[child_index - 1]->count) < max_values_per_node;
+    bool const can_right = child_index < parent_count &&
+                           static_cast<size_type>(parent->children[child_index + 1]->count) < max_values_per_node;
+    if (can_left && can_right) {
+      return static_cast<size_type>(parent->children[child_index - 1]->count) <= static_cast<size_type>(parent->children[child_index + 1]->count)
+               ? neighbor_side::left
+               : neighbor_side::right;
+    }
+    if (can_left) return neighbor_side::left;
+    if (can_right) return neighbor_side::right;
+    return neighbor_side::none;
+  }
+
+  /** @brief Moves one value from `node` into its left sibling through the parent.
+   *
+   * @pre `node->count` is at least 2 and the left sibling has room.
+   */
+  constexpr void rotate_btree_left_(internal_node *parent, size_type child_index, insert_cursor *cursor)
+  {
+    assert(child_index > 0 && child_index <= static_cast<size_type>(parent->count));
+    node_base *const node  = parent->children[child_index];
+    node_base *const left  = parent->children[child_index - 1];
+    size_type const left_count = static_cast<size_type>(left->count);
+    size_type const node_count = static_cast<size_type>(node->count);
+    size_type const parent_index = child_index - 1;
+    assert(left_count < max_values_per_node);
+    assert(node_count >= 2);
+
+    if (cursor != nullptr && cursor->node == node) {
+      if (cursor->position == 0) {
+        cursor->node     = parent;
+        cursor->position = parent_index;
+      } else {
+        --cursor->position;
+      }
+    }
+
+    relocate_value_(left, left_count, parent, parent_index);
+    left->count = static_cast<node_count_type>(left_count + 1);
+    relocate_value_(parent, parent_index, node, 0);
+    close_value_hole_(node, 0, node_count - 1);
+    node->count = static_cast<node_count_type>(node_count - 1);
+
+    if (!node->is_leaf()) {
+      auto *const left_internal = static_cast<internal_node *>(left);
+      auto *const node_internal = static_cast<internal_node *>(node);
+      node_base *const moved    = node_internal->children[0];
+
+      left_internal->children[left_count + 1] = moved;
+
+      moved->parent   = left;
+      moved->position = static_cast<node_count_type>(left_count + 1);
+      for (size_type j = 0; j < node_count; ++j) {
+        node_internal->children[j] = node_internal->children[j + 1];
+      }
+      node_internal->children[node_count] = nullptr;
+      for (size_type j = 0; j < node_count; ++j) {
+        node_base *const child = node_internal->children[j];
+        child->parent          = node;
+        child->position        = static_cast<node_count_type>(j);
+      }
+    }
+  }
+
+  /** @brief Moves one value from `node` into its right sibling through the parent. */
+  constexpr void rotate_btree_right_(internal_node *parent, size_type child_index, insert_cursor *cursor)
+  {
+    assert(child_index < static_cast<size_type>(parent->count));
+    node_base *const node  = parent->children[child_index];
+    node_base *const right = parent->children[child_index + 1];
+    size_type const node_count  = static_cast<size_type>(node->count);
+    size_type const right_count = static_cast<size_type>(right->count);
+    assert(right_count < max_values_per_node);
+    assert(node_count >= 2);
+
+    if (cursor != nullptr && cursor->node == node && cursor->position == node_count - 1) {
+      cursor->node     = parent;
+      cursor->position = child_index;
+    }
+
+    open_value_gap_raw_(right, 0, right_count);
+    relocate_value_(right, 0, parent, child_index);
+    relocate_value_(parent, child_index, node, node_count - 1);
+    right->count = static_cast<node_count_type>(right_count + 1);
+    node->count  = static_cast<node_count_type>(node_count - 1);
+
+    if (!node->is_leaf()) {
+      auto *const node_internal  = static_cast<internal_node *>(node);
+      auto *const right_internal = static_cast<internal_node *>(right);
+      node_base *const moved     = node_internal->children[node_count];
+      for (size_type j = right_count + 1; j > 0; --j) {
+        right_internal->children[j] = right_internal->children[j - 1];
+      }
+      right_internal->children[0] = moved;
+      for (size_type j = 0; j <= right_count + 1; ++j) {
+        node_base *const child = right_internal->children[j];
+        assert(child != nullptr);
+        child->parent   = right;
+        child->position = static_cast<node_count_type>(j);
+      }
+      node_internal->children[node_count] = nullptr;
+    }
+  }
+
+  /** @brief Moves the first value of a B+ leaf into its left sibling. */
+  constexpr void rotate_bplus_leaf_left_(internal_node *parent, size_type child_index,
+                                         stdex::optional<key_type> &staged_separator, insert_cursor *cursor)
+  {
+    assert(!node_policy::values_in_internal_nodes);
+    assert(child_index > 0 && child_index <= static_cast<size_type>(parent->count));
+    node_base *const node = parent->children[child_index];
+    node_base *const left = parent->children[child_index - 1];
+    size_type const left_count = static_cast<size_type>(left->count);
+    size_type const node_count = static_cast<size_type>(node->count);
+    assert(left_count < max_values_per_node);
+    assert(node_count >= 2);
+
+    if (cursor != nullptr && cursor->node == node) {
+      if (cursor->position == 0) {
+        cursor->node     = left;
+        cursor->position = left_count;
+      } else {
+        --cursor->position;
+      }
+    }
+
+    relocate_value_(left, left_count, node, 0);
+    left->count = static_cast<node_count_type>(left_count + 1);
+    close_value_hole_(node, 0, node_count - 1);
+    node->count = static_cast<node_count_type>(node_count - 1);
+    assert(staged_separator.has_value());
+    replace_staged_key_(parent, child_index - 1, *staged_separator);
+  }
+
+  /** @brief Moves the last value of a B+ leaf into its right sibling. */
+  constexpr void rotate_bplus_leaf_right_(internal_node *parent, size_type child_index,
+                                          stdex::optional<key_type> &staged_separator, insert_cursor *cursor)
+  {
+    assert(!node_policy::values_in_internal_nodes);
+    assert(child_index < static_cast<size_type>(parent->count));
+    node_base *const node  = parent->children[child_index];
+    node_base *const right = parent->children[child_index + 1];
+    size_type const node_count  = static_cast<size_type>(node->count);
+    size_type const right_count = static_cast<size_type>(right->count);
+    assert(right_count < max_values_per_node);
+    assert(node_count >= 2);
+
+    if (cursor != nullptr && cursor->node == node && cursor->position == node_count - 1) {
+      cursor->node     = right;
+      cursor->position = 0;
+    }
+
+    open_value_gap_raw_(right, 0, right_count);
+    relocate_value_(right, 0, node, node_count - 1);
+    right->count = static_cast<node_count_type>(right_count + 1);
+    node->count  = static_cast<node_count_type>(node_count - 1);
+    assert(staged_separator.has_value());
+    replace_staged_key_(parent, child_index, *staged_separator);
+  }
+
+  /** @brief Moves one separator key from a B+ internal child into its left sibling. */
+  constexpr void rotate_bplus_internal_left_(internal_node *parent, size_type child_index)
+  {
+    assert(!node_policy::values_in_internal_nodes);
+    assert(child_index > 0 && child_index <= static_cast<size_type>(parent->count));
+    auto *const node = static_cast<internal_node *>(parent->children[child_index]);
+    auto *const left = static_cast<internal_node *>(parent->children[child_index - 1]);
+    size_type const left_count = static_cast<size_type>(left->count);
+    size_type const node_count = static_cast<size_type>(node->count);
+    size_type const parent_index = child_index - 1;
+    assert(left_count < max_values_per_node);
+    assert(node_count >= 2);
+
+    relocate_key_slots_(left, left_count, parent, parent_index);
+    left->count = static_cast<node_count_type>(left_count + 1);
+    relocate_key_slots_(parent, parent_index, node, 0);
+    close_key_hole_(node, 0, node_count - 1);
+    node->count = static_cast<node_count_type>(node_count - 1);
+
+    node_base *const moved = node->children[0];
+    left->children[left_count + 1] = moved;
+    moved->parent                  = left;
+    moved->position                = static_cast<node_count_type>(left_count + 1);
+    for (size_type j = 0; j < node_count; ++j) node->children[j] = node->children[j + 1];
+    node->children[node_count] = nullptr;
+    for (size_type j = 0; j < node_count; ++j) {
+      node_base *const child = node->children[j];
+      child->parent          = node;
+      child->position        = static_cast<node_count_type>(j);
+    }
+  }
+
+  /** @brief Moves one separator key from a B+ internal child into its right sibling. */
+  constexpr void rotate_bplus_internal_right_(internal_node *parent, size_type child_index)
+  {
+    assert(!node_policy::values_in_internal_nodes);
+    assert(child_index < static_cast<size_type>(parent->count));
+    auto *const node  = static_cast<internal_node *>(parent->children[child_index]);
+    auto *const right = static_cast<internal_node *>(parent->children[child_index + 1]);
+    size_type const node_count  = static_cast<size_type>(node->count);
+    size_type const right_count = static_cast<size_type>(right->count);
+    assert(right_count < max_values_per_node);
+    assert(node_count >= 2);
+
+    open_key_gap_raw_(right, 0, right_count);
+    relocate_key_slots_(right, 0, parent, child_index);
+    relocate_key_slots_(parent, child_index, node, node_count - 1);
+    right->count = static_cast<node_count_type>(right_count + 1);
+    node->count  = static_cast<node_count_type>(node_count - 1);
+
+    node_base *const moved = node->children[node_count];
+    for (size_type j = right_count + 1; j > 0; --j) right->children[j] = right->children[j - 1];
+    right->children[0] = moved;
+    for (size_type j = 0; j <= right_count + 1; ++j) {
+      node_base *const child = right->children[j];
+      assert(child != nullptr);
+      child->parent   = right;
+      child->position = static_cast<node_count_type>(j);
+    }
+    node->children[node_count] = nullptr;
+  }
+
+  constexpr void rotate_node_(internal_node *parent, size_type child_index, neighbor_side side,
+                              stdex::optional<key_type> &staged_separator, insert_cursor *cursor)
+  {
+    bool const sibling_on_left = side == neighbor_side::left;
+    if constexpr (node_policy::values_in_internal_nodes) {
+      if (sibling_on_left) rotate_btree_left_(parent, child_index, cursor);
+      else rotate_btree_right_(parent, child_index, cursor);
+    } else if (parent->children[child_index]->is_leaf()) {
+      if (sibling_on_left) rotate_bplus_leaf_left_(parent, child_index, staged_separator, cursor);
+      else rotate_bplus_leaf_right_(parent, child_index, staged_separator, cursor);
+    } else {
+      if (sibling_on_left) rotate_bplus_internal_left_(parent, child_index);
+      else rotate_bplus_internal_right_(parent, child_index);
+    }
+  }
+
+  // ---- Slot-position permutation for 2->3 redistribution --------------------
+
+  struct slot_position
+  {
+    node_base *node;
+    size_type index;
+  };
+
+  constexpr void move_value_slot_position_(slot_position const &dst, slot_position const &src)
+  {
+    relocate_value_slots_(node_policy::value_slots(dst.node), dst.index, node_policy::value_slots(src.node), src.index);
+  }
+
+  template <bool BPlusOnly = !node_policy::values_in_internal_nodes>
+  requires BPlusOnly
+  constexpr void move_key_slot_position_(slot_position const &dst, slot_position const &src)
+  {
+    relocate_key_slots_(static_cast<internal_node *>(dst.node), dst.index,
+                        static_cast<internal_node *>(src.node), src.index);
+  }
+
+  /** @brief Permutes live slots `cur[p] -> tgt[p]` using one empty scratch slot. */
+  template <bool KeySlots>
+  constexpr void permute_slot_positions_(slot_position const *cur, slot_position const *tgt,
+                                         size_type count, slot_position scratch)
+  {
+    constexpr size_type max_count = 2 * fanout + 2;
+    constexpr size_type max_slots = 4 * fanout + 6;
+    assert(count <= max_count);
+    std::array<slot_position, max_slots> unique;
+    std::array<size_type, max_count> cur_id;
+    std::array<size_type, max_count> tgt_id;
+    std::array<bool, max_slots> occupied {};
+    std::array<bool, max_count> moved;
+    size_type unique_count = 0;
+    auto get_id = [&](slot_position addr) constexpr -> size_type {
+      for (size_type i = 0; i < unique_count; ++i) {
+        if (unique[i].node == addr.node && unique[i].index == addr.index) return i;
+      }
+      assert(unique_count < max_slots);
+      unique[unique_count] = addr;
+      return unique_count++;
+    };
+    auto move_slot = [&](slot_position dst, slot_position src) constexpr {
+      if constexpr (KeySlots) move_key_slot_position_(dst, src);
+      else move_value_slot_position_(dst, src);
+    };
+
+    for (size_type p = 0; p < count; ++p) {
+      cur_id[p] = get_id(cur[p]);
+      tgt_id[p] = get_id(tgt[p]);
+    }
+    for (size_type p = 0; p < count; ++p) occupied[cur_id[p]] = true;
+    size_type remaining = 0;
+    for (size_type p = 0; p < count; ++p) {
+      moved[p] = cur_id[p] == tgt_id[p];
+      if (!moved[p]) ++remaining;
+    }
+    if (remaining == 0) return;
+
+    size_type const scratch_id = get_id(scratch);
+    assert(!occupied[scratch_id]);
+    while (remaining > 0) {
+      bool progressed = false;
+      for (size_type p = 0; p < count; ++p) {
+        if (moved[p] || occupied[tgt_id[p]]) continue;
+        move_slot(tgt[p], cur[p]);
+        occupied[cur_id[p]] = false;
+        occupied[tgt_id[p]] = true;
+        moved[p]            = true;
+        --remaining;
+        progressed = true;
+      }
+      if (progressed) continue;
+
+      size_type p0 = 0;
+      while (p0 < count && moved[p0]) ++p0;
+      assert(p0 < count);
+      assert(!occupied[scratch_id]);
+      move_slot(scratch, cur[p0]);
+      occupied[cur_id[p0]] = false;
+      occupied[scratch_id] = true;
+      size_type dead_id    = cur_id[p0];
+      while (true) {
+        size_type q = count;
+        for (size_type i = 0; i < count; ++i) {
+          if (!moved[i] && tgt_id[i] == dead_id) {
+            q = i;
+            break;
+          }
+        }
+        assert(q < count);
+        if (q == p0) {
+          move_slot(tgt[p0], scratch);
+          occupied[scratch_id] = false;
+          occupied[tgt_id[p0]] = true;
+          moved[p0]            = true;
+          --remaining;
+          break;
+        }
+        move_slot(unique[dead_id], cur[q]);
+        occupied[cur_id[q]] = false;
+        occupied[dead_id]   = true;
+        moved[q]            = true;
+        --remaining;
+        dead_id = cur_id[q];
+      }
+    }
+  }
+
+  // ---- Pair redistribution (2 nodes + parent pivot -> 3 nodes) --------------
+
+  /** @brief Adjusts the inserted-element cursor across a B-tree value pair. */
+  constexpr void adjust_cursor_after_btree_pair_(insert_cursor &cursor, node_base *left, node_base *right,
+                                                 node_base *middle, internal_node *parent, size_type left_index,
+                                                 size_type a, size_type s0, size_type s1) const noexcept
+  {
+    size_type p;
+    if (cursor.node == left) {
+      p = cursor.position;
+    } else if (cursor.node == right) {
+      p = a + 1 + cursor.position;
+    } else {
+      return;
+    }
+    if (p < s0) {
+      cursor.node     = left;
+      cursor.position = p;
+    } else if (p == s0) {
+      cursor.node     = parent;
+      cursor.position = left_index;
+    } else if (p <= s0 + s1) {
+      cursor.node     = middle;
+      cursor.position = p - s0 - 1;
+    } else if (p == s0 + s1 + 1) {
+      cursor.node     = parent;
+      cursor.position = left_index + 1;
+    } else {
+      cursor.node     = right;
+      cursor.position = p - s0 - s1 - 2;
+    }
+  }
+
+  /** @brief B-tree/B+ internal 2->3 redistribution through the parent pivot. */
+  template <bool KeySlots>
+  constexpr void pair_redistribute_values_(internal_node *parent, size_type left_index, node_base *middle,
+                                           insert_cursor *cursor)
+  {
+    node_base *const left  = parent->children[left_index];
+    node_base *const right = parent->children[left_index + 1];
+    size_type const a  = static_cast<size_type>(left->count);
+    size_type const b  = static_cast<size_type>(right->count);
+    size_type const pc = static_cast<size_type>(parent->count);
+    size_type const total_values = a + b + 1;
+    size_type const nonprom      = total_values - 2;
+    size_type const base         = nonprom / 3;
+    size_type const rem          = nonprom % 3;
+    size_type const s0           = base + (rem > 0 ? 1 : 0);
+    size_type const s1           = base + (rem > 1 ? 1 : 0);
+    size_type const s2           = base;
+    assert(s0 + s1 + s2 + 2 == total_values);
+    assert(s0 <= fanout && s1 < fanout && s2 <= fanout);
+    assert(pc < fanout);
+
+    std::array<node_base *, 2 * fanout + 2> child_seq;
+    size_type child_seq_count = 0;
+    if (!left->is_leaf()) {
+      auto *const left_internal  = static_cast<internal_node *>(left);
+      auto *const right_internal = static_cast<internal_node *>(right);
+      for (size_type j = 0; j <= a; ++j) child_seq[child_seq_count++] = left_internal->children[j];
+      for (size_type j = 0; j <= b; ++j) child_seq[child_seq_count++] = right_internal->children[j];
+      assert(child_seq_count == a + b + 2);
+    }
+
+    if constexpr (KeySlots) {
+      for (size_type i = pc; i > left_index + 1; --i) {
+        relocate_key_slots_(parent, i, parent, i - 1);
+      }
+    } else {
+      for (size_type i = pc; i > left_index + 1; --i) {
+        relocate_value_(parent, i, parent, i - 1);
+      }
+    }
+
+    std::array<slot_position, 2 * fanout + 2> cur_slots;
+    std::array<slot_position, 2 * fanout + 2> tgt_slots;
+    for (size_type p = 0; p < total_values; ++p) {
+      if (p < a) {
+        cur_slots[p] = slot_position { left, p };
+      } else if (p == a) {
+        cur_slots[p] = slot_position { parent, left_index };
+      } else {
+        cur_slots[p] = slot_position { right, p - a - 1 };
+      }
+      if (p < s0) {
+        tgt_slots[p] = slot_position { left, p };
+      } else if (p == s0) {
+        tgt_slots[p] = slot_position { parent, left_index };
+      } else if (p <= s0 + s1) {
+        tgt_slots[p] = slot_position { middle, p - s0 - 1 };
+      } else if (p == s0 + s1 + 1) {
+        tgt_slots[p] = slot_position { parent, left_index + 1 };
+      } else {
+        tgt_slots[p] = slot_position { right, p - s0 - s1 - 2 };
+      }
+    }
+    permute_slot_positions_<KeySlots>(cur_slots.data(), tgt_slots.data(), total_values, slot_position { middle, fanout - 1 });
+
+    if (!left->is_leaf()) {
+      auto *const left_internal   = static_cast<internal_node *>(left);
+      auto *const middle_internal = static_cast<internal_node *>(middle);
+      auto *const right_internal  = static_cast<internal_node *>(right);
+      size_type idx = 0;
+      for (size_type j = 0; j <= s0; ++j) {
+        node_base *const child = child_seq[idx++];
+        left_internal->children[j] = child;
+        child->parent              = left;
+        child->position            = static_cast<node_count_type>(j);
+      }
+      for (size_type j = 0; j <= s1; ++j) {
+        node_base *const child = child_seq[idx++];
+        middle_internal->children[j] = child;
+        child->parent                = middle;
+        child->position              = static_cast<node_count_type>(j);
+      }
+      for (size_type j = 0; j <= s2; ++j) {
+        node_base *const child = child_seq[idx++];
+        right_internal->children[j] = child;
+        child->parent               = right;
+        child->position             = static_cast<node_count_type>(j);
+      }
+      assert(idx == a + b + 2);
+      for (size_type j = s0 + 1; j <= fanout; ++j) left_internal->children[j] = nullptr;
+      for (size_type j = s1 + 1; j <= fanout; ++j) middle_internal->children[j] = nullptr;
+      for (size_type j = s2 + 1; j <= fanout; ++j) right_internal->children[j] = nullptr;
+    }
+    insert_child_(parent, left_index + 1, middle, pc + 1);
+
+    left->count   = static_cast<node_count_type>(s0);
+    middle->count = static_cast<node_count_type>(s1);
+    right->count  = static_cast<node_count_type>(s2);
+    parent->count = static_cast<node_count_type>(pc + 1);
+    if (cursor != nullptr && !KeySlots) {
+      adjust_cursor_after_btree_pair_(*cursor, left, right, middle, parent, left_index, a, s0, s1);
+    }
+  }
+
+  /** @brief Adjusts the inserted-element cursor across a B+ leaf value pair. */
+  constexpr void adjust_cursor_after_bplus_leaf_pair_(insert_cursor &cursor, node_base *left, node_base *right,
+                                                      node_base *middle, size_type a, size_type s0,
+                                                      size_type s1) const noexcept
+  {
+    size_type p;
+    if (cursor.node == left) {
+      p = cursor.position;
+    } else if (cursor.node == right) {
+      p = a + cursor.position;
+    } else {
+      return;
+    }
+    if (p < s0) {
+      cursor.node     = left;
+      cursor.position = p;
+    } else if (p < s0 + s1) {
+      cursor.node     = middle;
+      cursor.position = p - s0;
+    } else {
+      cursor.node     = right;
+      cursor.position = p - s0 - s1;
+    }
+  }
+
+  /** @brief Redistributes two B+ leaves into three leaves with two new separators. */
+  constexpr void pair_redistribute_bplus_leaves_(internal_node *parent, size_type left_index, leaf_node *middle,
+                                                 stdex::optional<key_type> &sep_middle,
+                                                 stdex::optional<key_type> &sep_right, insert_cursor *cursor)
+  {
+    assert(!node_policy::values_in_internal_nodes);
+    auto *const left  = static_cast<leaf_node *>(parent->children[left_index]);
+    auto *const right = static_cast<leaf_node *>(parent->children[left_index + 1]);
+    size_type const a  = static_cast<size_type>(left->count);
+    size_type const b  = static_cast<size_type>(right->count);
+    size_type const pc = static_cast<size_type>(parent->count);
+    size_type const total = a + b;
+    size_type const base  = total / 3;
+    size_type const rem   = total % 3;
+    size_type const s0    = base + (rem > 0 ? 1 : 0);
+    size_type const s1    = base + (rem > 1 ? 1 : 0);
+    size_type const s2    = base;
+    assert(s0 + s1 + s2 == total);
+    assert(s0 <= a && s2 <= b);
+    assert(s1 < fanout);
+    assert(pc < fanout);
+
+    for (size_type i = pc; i > left_index + 1; --i) {
+      relocate_key_slots_(parent, i, parent, i - 1);
+    }
+    node_policy::destroy_key_raw(parent, left_index);
+
+    std::array<slot_position, 2 * fanout + 2> cur_slots;
+    std::array<slot_position, 2 * fanout + 2> tgt_slots;
+    for (size_type p = 0; p < total; ++p) {
+      cur_slots[p] = p < a ? slot_position { left, p } : slot_position { right, p - a };
+      if (p < s0) {
+        tgt_slots[p] = slot_position { left, p };
+      } else if (p < s0 + s1) {
+        tgt_slots[p] = slot_position { middle, p - s0 };
+      } else {
+        tgt_slots[p] = slot_position { right, p - s0 - s1 };
+      }
+    }
+    permute_slot_positions_<false>(cur_slots.data(), tgt_slots.data(), total,
+                                   slot_position { middle, fanout - 1 });
+
+    assert(sep_middle.has_value() && sep_right.has_value());
+    emplace_staged_key_(parent, left_index, *sep_middle);
+    emplace_staged_key_(parent, left_index + 1, *sep_right);
+
+    insert_child_(parent, left_index + 1, middle, pc + 1);
+    left->count   = static_cast<node_count_type>(s0);
+    middle->count = static_cast<node_count_type>(s1);
+    right->count  = static_cast<node_count_type>(s2);
+    parent->count = static_cast<node_count_type>(pc + 1);
+    left->next_leaf   = middle;
+    middle->prev_leaf = left;
+    middle->next_leaf = right;
+    right->prev_leaf  = middle;
+    if (cursor != nullptr) {
+      adjust_cursor_after_bplus_leaf_pair_(*cursor, left, right, middle, a, s0, s1);
+    }
+  }
+
+  /** @brief Dispatches a pair redistribution for any B-tree or B+ node kind. */
+  constexpr void pair_redistribute_node_(internal_node *parent, size_type left_index, node_base *middle,
+                                         stdex::optional<key_type> &sep_middle,
+                                         stdex::optional<key_type> &sep_right, insert_cursor *cursor)
+  {
+    node_base *const left = parent->children[left_index];
+    if constexpr (node_policy::values_in_internal_nodes) {
+      pair_redistribute_values_<false>(parent, left_index, middle, cursor);
+    } else if (left->is_leaf()) {
+      pair_redistribute_bplus_leaves_(parent, left_index, static_cast<leaf_node *>(middle),
+                                      sep_middle, sep_right, cursor);
+    } else {
+      pair_redistribute_values_<true>(parent, left_index, middle, nullptr);
+    }
+  }
+
+  // ---- Bottom-up B* insertion -----------------------------------------------
+
+  template <class... Args>
+  [[nodiscard]] constexpr insert_result_type insert_bottom_up_bstar_(location const &loc, Args &&...args)
+  {
+    insert_arena arena { *this };
+
+    // Simulate the upward pair propagation on counts to reserve the exact
+    // spare nodes before the leaf is modified.
+    for (node_base *cur = loc.node;;) {
+      if (cur == root_) {
+        (void) arena.reserve_like(cur);
+        (void) arena.reserve_internal(nullptr, 0);
+        break;
+      }
+      auto *const parent       = static_cast<internal_node *>(cur->parent);
+      size_type const idx      = static_cast<size_type>(cur->position);
+      neighbor_side const side = choose_redistribution_sibling_(parent, idx);
+      if (side != neighbor_side::none) break;
+      (void) arena.reserve_like(cur);
+      if (static_cast<size_type>(parent->count) != max_values_per_node) break;
+      cur = parent;
+    }
+
+    size_type const old_count = static_cast<size_type>(loc.node->count);
+    size_type const index     = static_cast<size_type>(loc.position);
+    insert_value_at_(loc.node, index, old_count, std::forward<Args>(args)...);
+    loc.node->count = static_cast<node_count_type>(old_count + 1);
+
+    value_rollback_guard rollback { *this, loc.node, index };
+
+    stdex::optional<key_type> staged_rotate;
+    stdex::optional<key_type> staged_mid;
+    stdex::optional<key_type> staged_right;
+
+    if constexpr (node_policy::leaf_linked) {
+      if (loc.node == root_) {
+        size_type const lc = fanout / 2;
+        staged_rotate.emplace(node_key_at_<true>(loc.node, lc));
+      } else {
+        auto *const parent       = static_cast<internal_node *>(loc.node->parent);
+        size_type const idx      = static_cast<size_type>(loc.node->position);
+        neighbor_side const side = choose_redistribution_sibling_(parent, idx);
+        if (side == neighbor_side::left) {
+          staged_rotate.emplace(node_key_at_<true>(loc.node, 1));
+        } else if (side == neighbor_side::right) {
+          staged_rotate.emplace(node_key_at_<true>(loc.node, fanout - 1));
+        } else {
+          size_type const left_index = idx > 0 ? idx - 1 : idx;
+          node_base *const left      = parent->children[left_index];
+          node_base *const right     = parent->children[left_index + 1];
+          size_type const a          = static_cast<size_type>(left->count);
+          size_type const total      = a + static_cast<size_type>(right->count);
+          size_type const base       = total / 3;
+          size_type const rem        = total % 3;
+          size_type const s0         = base + (rem > 0 ? 1 : 0);
+          size_type const s1         = base + (rem > 1 ? 1 : 0);
+          size_type const second     = s0 + s1;
+          auto combined_key = [&](size_type global_index) -> key_type const & {
+            if (global_index < a) return node_key_at_<true>(left, global_index);
+            return node_key_at_<true>(right, global_index - a);
+          };
+          staged_mid.emplace(combined_key(s0));
+          staged_right.emplace(combined_key(second));
+        }
+      }
+    }
+
+    rollback.dismiss();
+
+    insert_cursor cursor { loc.node, index };
+    node_base *current = loc.node;
+    while (static_cast<size_type>(current->count) == fanout) {
+      if (current == root_) {
+        node_base *const right = arena.take();
+        auto *const new_root   = static_cast<internal_node *>(arena.take());
+        size_type const lc     = fanout / 2;
+        size_type right_count;
+        if constexpr (node_policy::values_in_internal_nodes) {
+          right_count = fanout - 1 - lc;
+        } else if (current->is_leaf()) {
+          right_count = fanout - lc;
+        } else {
+          right_count = fanout - 1 - lc;
+        }
+        split_node_(current, right, lc, right_count);
+        adjust_cursor_after_root_split_(cursor, current, right, lc, new_root);
+        link_split_root_(current, right, lc, new_root, staged_rotate);
+        break;
+      }
+
+      auto *const parent       = static_cast<internal_node *>(current->parent);
+      size_type const idx      = static_cast<size_type>(current->position);
+      neighbor_side const side = choose_redistribution_sibling_(parent, idx);
+      if (side != neighbor_side::none) {
+        rotate_node_(parent, idx, side, staged_rotate, &cursor);
+        break;
+      }
+
+      size_type const pair_index = idx > 0 ? idx - 1 : idx;
+      node_base *const middle    = arena.take();
+      pair_redistribute_node_(parent, pair_index, middle, staged_mid, staged_right, &cursor);
+      current = parent;
+    }
+
+    arena.dismiss();
+    ++size_;
+    return inserted_result_(cursor);
+  }
+
+  // ---- Top-down B* planning -------------------------------------------------
+
+  enum class prep_op_kind : std::uint8_t
+  {
+    root_split,
+    rotate,
+    pair
+  };
+
+  struct prep_op_record
+  {
+    prep_op_kind kind;
+    neighbor_side side;
+    node_base *parent;
+    node_base *middle;
+    node_base *right;
+    internal_node *new_root;
+    size_type index;
+    size_type right_count;
+    size_type stage1;
+    size_type stage2;
+  };
+
+  /** @brief Mutable virtual view of one node used to plan top-down B* moves.
+   *
+   * Keys are non-owning pointers into the unmodified tree (or the input key),
+   * so planning every rotation/2->3 before structural commit needs neither
+   * key copies nor tree mutation.
+   */
+  struct sim_node
+  {
+    node_base *real = nullptr;
+    size_type count = 0;
+    std::array<key_type const *, fanout> keys {};
+    std::array<node_base *, fanout + 1> children {};
+  };
+
+  [[nodiscard]] constexpr sim_node sim_snapshot_(node_base const *node) const noexcept
+  {
+    sim_node model {};
+    model.real  = const_cast<node_base *>(node);
+    model.count = static_cast<size_type>(node->count);
+    if (node->is_leaf()) {
+      auto const *const leaf = static_cast<leaf_node const *>(node);
+      for (size_type i = 0; i < model.count; ++i) {
+        model.keys[i] = std::addressof(node_policy::key_at(leaf, i));
+      }
+    } else {
+      auto const *const internal = static_cast<internal_node const *>(node);
+      for (size_type i = 0; i < model.count; ++i) {
+        model.keys[i] = std::addressof(node_policy::key_at(internal, i));
+      }
+      for (size_type i = 0; i <= model.count; ++i) {
+        model.children[i] = const_cast<node_base *>(node_policy::child_at(internal, i));
+      }
+    }
+    return model;
+  }
+
+  /** @brief Routes through a planned internal node exactly like the live helpers. */
+  [[nodiscard]] constexpr size_type sim_route_(sim_node const &node, key_type const &key) const noexcept
+  {
+    if constexpr (use_linear_search) {
+      size_type pos = 0;
+      if constexpr (node_policy::values_in_internal_nodes) {
+        // Unique B-tree internal values are compared with lower_bound.
+        while (pos < node.count && comp_(*node.keys[pos], key)) ++pos;
+      } else {
+        // B+ separators are minimum of the right subtree, so routing uses upper_bound.
+        while (pos < node.count && !comp_(key, *node.keys[pos])) ++pos;
+      }
+      return pos;
+    } else {
+      size_type lo = 0;
+      size_type hi = node.count;
+      if constexpr (node_policy::values_in_internal_nodes) {
+        while (lo < hi) {
+          size_type const mid = lo + (hi - lo) / 2;
+          if (comp_(*node.keys[mid], key)) {
+            lo = mid + 1;
+          } else {
+            hi = mid;
+          }
+        }
+      } else {
+        while (lo < hi) {
+          size_type const mid = lo + (hi - lo) / 2;
+          if (!comp_(key, *node.keys[mid])) {
+            lo = mid + 1;
+          } else {
+            hi = mid;
+          }
+        }
+      }
+      return lo;
+    }
+  }
+
+  [[nodiscard]] constexpr neighbor_side sim_choose_sibling_(sim_node const &parent, size_type child_index) const noexcept
+  {
+    bool const can_left  = child_index > 0 && static_cast<size_type>(parent.children[child_index - 1]->count) < max_values_per_node;
+    bool const can_right = child_index < parent.count &&
+                           static_cast<size_type>(parent.children[child_index + 1]->count) < max_values_per_node;
+    if (can_left && can_right) {
+      return static_cast<size_type>(parent.children[child_index - 1]->count) <= static_cast<size_type>(parent.children[child_index + 1]->count)
+               ? neighbor_side::left
+               : neighbor_side::right;
+    }
+    if (can_left) return neighbor_side::left;
+    if (can_right) return neighbor_side::right;
+    return neighbor_side::none;
+  }
+
+  /** @brief Mirrors one rotation on the virtual node views. */
+  constexpr void sim_apply_rotation_(sim_node &parent, size_type child_index, neighbor_side side,
+                                     sim_node &target, sim_node &sibling) const noexcept
+  {
+    size_type const target_count = target.count;
+    bool const sibling_on_left    = side == neighbor_side::left;
+    if constexpr (!node_policy::values_in_internal_nodes) {
+      if (target.real->is_leaf()) {
+        if (sibling_on_left) {
+          size_type const sibling_count = sibling.count;
+          assert(target_count >= 2);
+          sibling.keys[sibling_count] = target.keys[0];
+          sibling.count                = sibling_count + 1;
+          parent.keys[child_index - 1] = target.keys[1];
+          for (size_type i = 0; i + 1 < target_count; ++i) target.keys[i] = target.keys[i + 1];
+          target.count = target_count - 1;
+        } else {
+          size_type const sibling_count = sibling.count;
+          assert(target_count >= 1);
+          key_type const *const moved = target.keys[target_count - 1];
+          for (size_type i = sibling_count; i > 0; --i) sibling.keys[i] = sibling.keys[i - 1];
+          sibling.keys[0]         = moved;
+          sibling.count           = sibling_count + 1;
+          parent.keys[child_index] = moved;
+          target.count            = target_count - 1;
+        }
+        return;
+      }
+    }
+
+    if (sibling_on_left) {
+      size_type const sibling_count = sibling.count;
+      size_type const parent_index  = child_index - 1;
+      sibling.keys[sibling_count]   = parent.keys[parent_index];
+      sibling.count                 = sibling_count + 1;
+      parent.keys[parent_index]     = target.keys[0];
+      for (size_type i = 0; i + 1 < target_count; ++i) target.keys[i] = target.keys[i + 1];
+      target.count = target_count - 1;
+      if (!target.real->is_leaf()) {
+        sibling.children[sibling_count + 1] = target.children[0];
+        for (size_type i = 0; i < target_count; ++i) target.children[i] = target.children[i + 1];
+        target.children[target_count] = nullptr;
+      }
+    } else {
+      size_type const sibling_count = sibling.count;
+      for (size_type i = sibling_count; i > 0; --i) sibling.keys[i] = sibling.keys[i - 1];
+      sibling.keys[0]             = parent.keys[child_index];
+      sibling.count               = sibling_count + 1;
+      parent.keys[child_index]    = target.keys[target_count - 1];
+      target.count                = target_count - 1;
+      if (!target.real->is_leaf()) {
+        for (size_type i = sibling_count + 1; i > 0; --i) sibling.children[i] = sibling.children[i - 1];
+        sibling.children[0]             = target.children[target_count];
+        target.children[target_count]   = nullptr;
+      }
+    }
+  }
+
+  /** @brief Mirrors a 2->3 redistribution on the virtual node views. */
+  constexpr void sim_apply_pair_(sim_node &parent, size_type left_index, sim_node &left, sim_node &right,
+                                 sim_node &middle) const noexcept
+  {
+    size_type const a  = left.count;
+    size_type const b  = right.count;
+    size_type const pc = parent.count;
+    bool const bplus_leaf = !node_policy::values_in_internal_nodes && left.real->is_leaf();
+
+    std::array<key_type const *, 2 * fanout + 2> seq {};
+    size_type total;
+    size_type s0;
+    size_type s1;
+    size_type s2;
+    if (bplus_leaf) {
+      total = a + b;
+      size_type const base = total / 3;
+      size_type const rem  = total % 3;
+      s0                   = base + (rem > 0 ? 1 : 0);
+      s1                   = base + (rem > 1 ? 1 : 0);
+      s2                   = base;
+      for (size_type i = 0; i < a; ++i) seq[i] = left.keys[i];
+      for (size_type i = 0; i < b; ++i) seq[a + i] = right.keys[i];
+      assert(s0 + s1 + s2 == total);
+    } else {
+      total                  = a + b + 1;
+      size_type const nonprom = total - 2;
+      size_type const base    = nonprom / 3;
+      size_type const rem     = nonprom % 3;
+      s0                      = base + (rem > 0 ? 1 : 0);
+      s1                      = base + (rem > 1 ? 1 : 0);
+      s2                      = base;
+      for (size_type i = 0; i < a; ++i) seq[i] = left.keys[i];
+      seq[a] = parent.keys[left_index];
+      for (size_type i = 0; i < b; ++i) seq[a + 1 + i] = right.keys[i];
+      assert(s0 + s1 + s2 + 2 == total);
+    }
+
+    if (!left.real->is_leaf()) {
+      std::array<node_base *, 2 * fanout + 2> child_seq {};
+      size_type child_pos = 0;
+      for (size_type i = 0; i <= a; ++i) child_seq[child_pos++] = left.children[i];
+      for (size_type i = 0; i <= b; ++i) child_seq[child_pos++] = right.children[i];
+      assert(child_pos == a + b + 2);
+
+      size_type idx = 0;
+      for (size_type i = 0; i <= s0; ++i) left.children[i] = child_seq[idx++];
+      for (size_type i = 0; i <= s1; ++i) middle.children[i] = child_seq[idx++];
+      for (size_type i = 0; i <= s2; ++i) right.children[i] = child_seq[idx++];
+      assert(idx == child_pos);
+      for (size_type i = s0 + 1; i <= fanout; ++i) left.children[i] = nullptr;
+      for (size_type i = s1 + 1; i <= fanout; ++i) middle.children[i] = nullptr;
+      for (size_type i = s2 + 1; i <= fanout; ++i) right.children[i] = nullptr;
+    }
+
+    for (size_type i = pc; i > left_index + 1; --i) parent.keys[i] = parent.keys[i - 1];
+    if (bplus_leaf) {
+      for (size_type i = 0; i < s0; ++i) left.keys[i] = seq[i];
+      for (size_type i = 0; i < s1; ++i) middle.keys[i] = seq[s0 + i];
+      for (size_type i = 0; i < s2; ++i) right.keys[i] = seq[s0 + s1 + i];
+      parent.keys[left_index]     = seq[s0];
+      parent.keys[left_index + 1] = seq[s0 + s1];
+    } else {
+      for (size_type i = 0; i < s0; ++i) left.keys[i] = seq[i];
+      for (size_type i = 0; i < s1; ++i) middle.keys[i] = seq[s0 + 1 + i];
+      for (size_type i = 0; i < s2; ++i) right.keys[i] = seq[s0 + s1 + 2 + i];
+      parent.keys[left_index]     = seq[s0];
+      parent.keys[left_index + 1] = seq[s0 + s1 + 1];
+    }
+    left.count   = s0;
+    middle.count = s1;
+    right.count  = s2;
+    parent.count = pc + 1;
+
+    for (size_type i = pc + 1; i > left_index + 1; --i) parent.children[i] = parent.children[i - 1];
+    parent.children[left_index + 1] = middle.real;
+  }
+
+  /** @brief Plans every top-down B* structural move without mutating the tree.
+   *
+   * Returns the leaf node that receives the new element, allocates all spare
+   * nodes in `arena`, and records staged-key pointers in `stage_ptrs`.
+   */
+  [[nodiscard]] constexpr node_base *plan_top_down_bstar_(key_type const &key, prep_op_record *ops,
+                                                          size_type &op_count, key_type const **stage_ptrs,
+                                                          size_type &stage_count,
+                                                          insert_arena &arena)
+  {
+    auto add_op = [&]() -> prep_op_record & {
+      assert(op_count < insertion_op_capacity);
+      if (op_count >= insertion_op_capacity) [[unlikely]] {
+        throw std::logic_error("btree: insertion plan capacity exceeded");
+      }
+      ops[op_count] = prep_op_record {};
+      return ops[op_count++];
+    };
+    auto add_stage = [&](key_type const *staged_key) -> size_type {
+      assert(stage_count < staged_key_capacity);
+      if (stage_count >= staged_key_capacity) [[unlikely]] {
+        throw std::logic_error("btree: staged separator capacity exceeded");
+      }
+      stage_ptrs[stage_count] = staged_key;
+      return stage_count++;
+    };
+
+    sim_node current {};
+    if (static_cast<size_type>(root_->count) == max_values_per_node) {
+      node_base *const old_root  = root_;
+      bool const old_leaf        = old_root->is_leaf();
+      sim_node const old_model   = sim_snapshot_(old_root);
+      node_base *const right     = arena.allocate_like(old_root);
+      internal_node *const new_root = arena.allocate_internal();
+      size_type const lc         = min_values_per_node;
+      size_type rc;
+      if constexpr (node_policy::values_in_internal_nodes) {
+        rc = max_values_per_node - 1 - lc;
+      } else if (old_leaf) {
+        rc = max_values_per_node - lc;
+      } else {
+        rc = max_values_per_node - 1 - lc;
+      }
+
+      sim_node left {};
+      sim_node right_model {};
+      left.real         = old_root;
+      left.count        = lc;
+      right_model.real  = right;
+      right_model.count = rc;
+
+      key_type const *pivot = nullptr;
+      size_type root_stage  = no_prep_stage;
+      if constexpr (node_policy::values_in_internal_nodes) {
+        pivot = old_model.keys[lc];
+        for (size_type i = 0; i < lc; ++i) left.keys[i] = old_model.keys[i];
+        for (size_type i = 0; i < rc; ++i) right_model.keys[i] = old_model.keys[lc + 1 + i];
+        if (!old_leaf) {
+          for (size_type i = 0; i <= lc; ++i) left.children[i] = old_model.children[i];
+          for (size_type i = 0; i <= rc; ++i) right_model.children[i] = old_model.children[lc + 1 + i];
+          for (size_type i = lc + 1; i <= fanout; ++i) left.children[i] = nullptr;
+          for (size_type i = rc + 1; i <= fanout; ++i) right_model.children[i] = nullptr;
+        }
+      } else if (old_leaf) {
+        pivot      = old_model.keys[lc];
+        root_stage = add_stage(pivot);
+        for (size_type i = 0; i < lc; ++i) left.keys[i] = old_model.keys[i];
+        for (size_type i = 0; i < rc; ++i) right_model.keys[i] = old_model.keys[lc + i];
+      } else {
+        pivot = old_model.keys[lc];
+        for (size_type i = 0; i < lc; ++i) left.keys[i] = old_model.keys[i];
+        for (size_type i = 0; i < rc; ++i) right_model.keys[i] = old_model.keys[lc + 1 + i];
+        for (size_type i = 0; i <= lc; ++i) left.children[i] = old_model.children[i];
+        for (size_type i = 0; i <= rc; ++i) right_model.children[i] = old_model.children[lc + 1 + i];
+        for (size_type i = lc + 1; i <= fanout; ++i) left.children[i] = nullptr;
+        for (size_type i = rc + 1; i <= fanout; ++i) right_model.children[i] = nullptr;
+      }
+
+      prep_op_record &op = add_op();
+      op.kind            = prep_op_kind::root_split;
+      op.parent          = old_root;
+      op.right           = right;
+      op.new_root        = new_root;
+      op.index           = lc;
+      op.right_count     = rc;
+      op.stage1          = root_stage;
+
+      // A freshly split root is never full and both halves have room, so the
+      // descent immediately enters one half without an operation at this level.
+      bool const go_right = comp_(*pivot, key);
+      current             = go_right ? right_model : left;
+    } else {
+      current = sim_snapshot_(root_);
+    }
+
+    while (!current.real->is_leaf()) {
+      size_type const child_index = sim_route_(current, key);
+      node_base *const child_real = current.children[child_index];
+      size_type const child_count = static_cast<size_type>(child_real->count);
+      if (child_count < max_values_per_node) {
+        if (child_real->is_leaf()) return child_real;
+        current = sim_snapshot_(child_real);
+        continue;
+      }
+
+      neighbor_side const side = sim_choose_sibling_(current, child_index);
+      if (side != neighbor_side::none) {
+        sim_node target  = sim_snapshot_(child_real);
+        size_type const sibling_index = side == neighbor_side::left ? child_index - 1 : child_index + 1;
+        sim_node sibling = sim_snapshot_(current.children[sibling_index]);
+
+        size_type stage1 = no_prep_stage;
+        if constexpr (!node_policy::values_in_internal_nodes) {
+          if (target.real->is_leaf()) {
+            if (side == neighbor_side::left) {
+              assert(target.count >= 2);
+              stage1 = add_stage(target.keys[1]);
+            } else {
+              assert(target.count >= 1);
+              stage1 = add_stage(target.keys[target.count - 1]);
+            }
+          }
+        }
+        prep_op_record &op = add_op();
+        op.kind            = prep_op_kind::rotate;
+        op.side            = side;
+        op.parent          = current.real;
+        op.index           = child_index;
+        op.stage1          = stage1;
+
+        sim_apply_rotation_(current, child_index, side, target, sibling);
+
+        size_type const rerouted = sim_route_(current, key);
+        sim_node next {};
+        if (rerouted == child_index) {
+          next = target;
+        } else if (rerouted == sibling_index) {
+          next = sibling;
+        } else {
+          next = sim_snapshot_(current.children[rerouted]);
+        }
+
+        if (next.count == max_values_per_node) {
+          size_type const pair_index = rerouted < child_index ? rerouted : child_index;
+          sim_node pair_left {};
+          sim_node pair_right {};
+          if (pair_index == sibling_index) {
+            pair_left  = sibling;
+            pair_right = target;
+          } else {
+            pair_left  = target;
+            pair_right = sibling;
+          }
+          node_base *const middle_real = arena.allocate_like(pair_left.real);
+          sim_node middle {};
+          middle.real = middle_real;
+          size_type sep1 = no_prep_stage;
+          size_type sep2 = no_prep_stage;
+          if constexpr (!node_policy::values_in_internal_nodes) {
+            if (pair_left.real->is_leaf()) {
+              size_type const a     = pair_left.count;
+              size_type const b     = pair_right.count;
+              size_type const total = a + b;
+              size_type const base  = total / 3;
+              size_type const rem   = total % 3;
+              size_type const s0    = base + (rem > 0 ? 1 : 0);
+              size_type const s1    = base + (rem > 1 ? 1 : 0);
+              auto combined_at      = [&](size_type index) -> key_type const * {
+                return index < a ? pair_left.keys[index] : pair_right.keys[index - a];
+              };
+              sep1 = add_stage(combined_at(s0));
+              sep2 = add_stage(combined_at(s0 + s1));
+            }
+          }
+          prep_op_record &pair_op = add_op();
+          pair_op.kind            = prep_op_kind::pair;
+          pair_op.parent          = current.real;
+          pair_op.middle          = middle_real;
+          pair_op.index           = pair_index;
+          pair_op.stage1          = sep1;
+          pair_op.stage2          = sep2;
+
+          sim_apply_pair_(current, pair_index, pair_left, pair_right, middle);
+          size_type const final_index = sim_route_(current, key);
+          sim_node final_model {};
+          if (final_index == pair_index) {
+            final_model = pair_left;
+          } else if (final_index == pair_index + 1) {
+            final_model = middle;
+          } else if (final_index == pair_index + 2) {
+            final_model = pair_right;
+          } else {
+            final_model = sim_snapshot_(current.children[final_index]);
+          }
+          if (final_model.real->is_leaf()) return final_model.real;
+          current = final_model;
+          continue;
+        }
+
+        if (next.real->is_leaf()) return next.real;
+        current = next;
+        continue;
+      }
+
+      size_type const pair_index = child_index > 0 ? child_index - 1 : child_index;
+      sim_node pair_left         = sim_snapshot_(current.children[pair_index]);
+      sim_node pair_right        = sim_snapshot_(current.children[pair_index + 1]);
+      node_base *const middle_real = arena.allocate_like(pair_left.real);
+      sim_node middle {};
+      middle.real = middle_real;
+      size_type sep1 = no_prep_stage;
+      size_type sep2 = no_prep_stage;
+      if constexpr (!node_policy::values_in_internal_nodes) {
+        if (pair_left.real->is_leaf()) {
+          size_type const a     = pair_left.count;
+          size_type const b     = pair_right.count;
+          size_type const total = a + b;
+          size_type const base  = total / 3;
+          size_type const rem   = total % 3;
+          size_type const s0    = base + (rem > 0 ? 1 : 0);
+          size_type const s1    = base + (rem > 1 ? 1 : 0);
+          auto combined_at      = [&](size_type index) -> key_type const * {
+            return index < a ? pair_left.keys[index] : pair_right.keys[index - a];
+          };
+          sep1 = add_stage(combined_at(s0));
+          sep2 = add_stage(combined_at(s0 + s1));
+        }
+      }
+      prep_op_record &pair_op = add_op();
+      pair_op.kind            = prep_op_kind::pair;
+      pair_op.parent          = current.real;
+      pair_op.middle          = middle_real;
+      pair_op.index           = pair_index;
+      pair_op.stage1          = sep1;
+      pair_op.stage2          = sep2;
+
+      sim_apply_pair_(current, pair_index, pair_left, pair_right, middle);
+      size_type const final_index = sim_route_(current, key);
+      sim_node final_model {};
+      if (final_index == pair_index) {
+        final_model = pair_left;
+      } else if (final_index == pair_index + 1) {
+        final_model = middle;
+      } else if (final_index == pair_index + 2) {
+        final_model = pair_right;
+      } else {
+        final_model = sim_snapshot_(current.children[final_index]);
+      }
+      if (final_model.real->is_leaf()) return final_model.real;
+      current = final_model;
+    }
+
+    return current.real;
+  }
+
+  template <class... Args>
+  [[nodiscard]] constexpr insert_result_type insert_top_down_bstar_(location const &, key_type const &key, Args &&...args)
+  {
+    // Constructing the staged value may move the key out of the caller's
+    // argument (or out of the local value built by insert_value_), so keep the
+    // routing key stable before the structural plan starts.
+    key_type const routing_key(key);
+    staged_value_slot staged_value { *this, std::forward<Args>(args)... };
+
+    insert_arena arena { *this };
+    std::array<prep_op_record, insertion_op_capacity> ops;
+    size_type op_count = 0;
+    std::array<key_type const *, staged_key_capacity> stage_ptrs;
+    size_type stage_count = 0;
+
+    node_base *const leaf = plan_top_down_bstar_(routing_key, ops.data(), op_count, stage_ptrs.data(), stage_count, arena);
+
+    std::array<stdex::optional<key_type>, staged_array_capacity> staged;
+    for (size_type i = 0; i < stage_count; ++i) staged[i].emplace(*stage_ptrs[i]);
+
+    stdex::optional<key_type> dummy;
+    for (size_type i = 0; i < op_count; ++i) {
+      prep_op_record const &op = ops[i];
+      switch (op.kind) {
+      case prep_op_kind::root_split: {
+        split_node_(op.parent, op.right, op.index, op.right_count);
+        if constexpr (!node_policy::values_in_internal_nodes) {
+          if (op.parent->is_leaf()) {
+            assert(op.stage1 != no_prep_stage);
+            link_split_root_(op.parent, op.right, op.index, op.new_root, staged[op.stage1]);
+          } else {
+            link_split_root_(op.parent, op.right, op.index, op.new_root, dummy);
+          }
+        } else {
+          link_split_root_(op.parent, op.right, op.index, op.new_root, dummy);
+        }
+        break;
+      }
+      case prep_op_kind::rotate: {
+        auto *const parent = static_cast<internal_node *>(op.parent);
+        if constexpr (!node_policy::values_in_internal_nodes) {
+          if (parent->children[op.index]->is_leaf()) {
+            assert(op.stage1 != no_prep_stage);
+            rotate_node_(parent, op.index, op.side, staged[op.stage1], nullptr);
+            break;
+          }
+        }
+        rotate_node_(parent, op.index, op.side, dummy, nullptr);
+        break;
+      }
+      case prep_op_kind::pair: {
+        auto *const parent = static_cast<internal_node *>(op.parent);
+        if constexpr (!node_policy::values_in_internal_nodes) {
+          if (parent->children[op.index]->is_leaf()) {
+            assert(op.stage1 != no_prep_stage && op.stage2 != no_prep_stage);
+            pair_redistribute_node_(parent, op.index, op.middle, staged[op.stage1], staged[op.stage2], nullptr);
+            break;
+          }
+        }
+        pair_redistribute_node_(parent, op.index, op.middle, dummy, dummy, nullptr);
+        break;
+      }
+      }
+    }
+    arena.dismiss();
+
+    size_type const count = static_cast<size_type>(leaf->count);
+    assert(count < max_values_per_node);
+    size_type const pos = node_lower_bound_<true>(leaf, routing_key);
+    value_hole_guard guard { *this, leaf, count, count };
+    open_value_hole_(leaf, pos, count, guard);
+    if constexpr (std::is_nothrow_move_constructible_v<value_type>) {
+      (void) node_policy::emplace_slot_raw(node_policy::value_slots(leaf), pos, std::move(staged_value.get()));
+    } else {
+      (void) node_policy::emplace_slot_raw(node_policy::value_slots(leaf), pos, std::as_const(staged_value.get()));
+    }
+    staged_value.release();
+    guard.dismiss();
+    leaf->count = static_cast<node_count_type>(count + 1);
+    ++size_;
+    return inserted_result_(insert_cursor { leaf, pos });
+  }
+
+  // ---- Shared entry dispatch ------------------------------------------------
+
+  template <class... Args>
+  [[nodiscard]] constexpr insert_result_type insert_at_location_(location const &loc, key_type const &key, Args &&...args)
+  {
+    if (static_cast<size_type>(loc.node->count) < max_values_per_node) [[likely]] {
+      return insert_leaf_fast_(loc, std::forward<Args>(args)...);
+    }
+    if constexpr (rebalance_direction == btree_rebalance_direction::bottom_up) {
+      (void) key;
+      if constexpr (insert_overflow_action == btree_insert_overflow_action::median_split) {
+        return insert_bottom_up_median_(loc, std::forward<Args>(args)...);
+      } else {
+        return insert_bottom_up_bstar_(loc, std::forward<Args>(args)...);
+      }
+    } else {
+      if constexpr (insert_overflow_action == btree_insert_overflow_action::median_split) {
+        return insert_top_down_median_(loc, key, std::forward<Args>(args)...);
+      } else {
+        return insert_top_down_bstar_(loc, key, std::forward<Args>(args)...);
+      }
+    }
+  }
+
+  template <class... Args>
+  [[nodiscard]] constexpr insert_result_type insert_with_key_(key_type const &key, Args &&...args)
+  {
+    if (root_ == nullptr) [[unlikely]] return insert_empty_(std::forward<Args>(args)...);
+
+    location const loc = descend_insert_(key);
+    if (loc.found) return existing_result_(loc);
+    return insert_at_location_(loc, key, std::forward<Args>(args)...);
+  }
+
+  template <class... Args>
+  [[nodiscard]] constexpr iterator insert_with_key_hint_(const_iterator hint, key_type const &key, Args &&...args)
+  {
+    if (root_ == nullptr) [[unlikely]] {
+      auto result = insert_empty_(std::forward<Args>(args)...);
+      if constexpr (is_multi) {
+        return result;
+      } else {
+        return result.first;
+      }
+    }
+
+    location loc;
+    if constexpr (is_multi) {
+      (void) hint;
+      // Multi inserts must land after every equivalent key; a key at least as
+      // large as the rightmost element (the common sorted/duplicate range
+      // insert) belongs at the very end and needs no descent.
+      size_type const last_pos = static_cast<size_type>(rightmost_->count) - 1;
+      key_type const &last_key = node_key_at_<true>(rightmost_, last_pos);
+      if (!comp_(key, last_key)) {
+        loc = location { rightmost_, static_cast<node_count_type>(rightmost_->count), false };
+      } else {
+        loc = descend_insert_(key);
+      }
+    } else {
+      loc = locate_with_hint_(hint, key);
+      if (loc.found) return make_iter_(loc);
+    }
+
+    if constexpr (is_multi) {
+      return insert_at_location_(loc, key, std::forward<Args>(args)...);
+    } else {
+      return insert_at_location_(loc, key, std::forward<Args>(args)...).first;
+    }
+  }
+
+  template <class... Args>
+  [[nodiscard]] constexpr insert_result_type insert_value_(Args &&...args)
+  {
+    value_type value(std::forward<Args>(args)...);
+    key_type const &key = traits_type::key_of(value);
+    return insert_with_key_(key, std::move(value));
+  }
+
+  template <class... Args>
+  [[nodiscard]] constexpr insert_result_type emplace_impl_(Args &&...args)
+  {
+    return containers_detail::try_key_extraction<key_type>(
+        [this](key_type const &key, Args &&...rest) constexpr -> insert_result_type
+        { return insert_with_key_(key, std::forward<Args>(rest)...); },
+        [this](Args &&...rest) constexpr -> insert_result_type
+        { return insert_value_(std::forward<Args>(rest)...); },
+        std::forward<Args>(args)...);
+  }
+
+  template <class... Args>
+  [[nodiscard]] constexpr iterator emplace_hint_impl_(const_iterator hint, Args &&...args)
+  {
+    return containers_detail::try_key_extraction<key_type>(
+        [this, hint](key_type const &key, Args &&...rest) constexpr -> iterator
+        { return insert_with_key_hint_(hint, key, std::forward<Args>(rest)...); },
+        [this, hint](Args &&...rest) constexpr -> iterator
+        {
+          value_type tmp(std::forward<Args>(rest)...);
+          key_type const &key = traits_type::key_of(tmp);
+          return insert_with_key_hint_(hint, key, std::move(tmp));
+        },
+        std::forward<Args>(args)...);
+  }
 
   // ---------------------------------------------------------------------------
   // Erasure details
