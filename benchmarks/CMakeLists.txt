@@ -27,11 +27,15 @@ if(VCPKG_ROOT AND (EXISTS "${VCPKG_STATIC_PATH}" OR EXISTS "${VCPKG_DYNAMIC_PATH
 endif()
 if(_stdex_have_vcpkg_tree)
     FindVcpkgPackage(boost_unordered LINKAGE STATIC CONFIG QUIET)
+    FindVcpkgPackage(boost_container LINKAGE STATIC CONFIG QUIET)
     FindVcpkgPackage(absl LINKAGE STATIC CONFIG QUIET)
     FindVcpkgPackage(frozen LINKAGE STATIC CONFIG QUIET)
 endif()
 if(NOT TARGET Boost::unordered)
     find_package(boost_unordered CONFIG QUIET)
+endif()
+if(NOT TARGET Boost::container)
+    find_package(boost_container CONFIG QUIET)
 endif()
 if(NOT TARGET absl::flat_hash_map)
     find_package(absl CONFIG QUIET)
@@ -45,6 +49,11 @@ endif()
 if(NOT TARGET Boost::unordered OR NOT TARGET absl::flat_hash_map)
     message(WARNING
         "Skipping bench_hash_table: Boost.Unordered or Abseil was not found.")
+endif()
+
+if(NOT TARGET Boost::container OR NOT TARGET absl::btree)
+    message(WARNING
+        "Skipping bench_btree: Boost.Container or Abseil btree was not found.")
 endif()
 
 function(stdex_add_bench target source)
@@ -103,6 +112,12 @@ if(TARGET Boost::unordered AND TARGET absl::flat_hash_map)
     stdex_add_bench(bench_hash_table bench_hash_table.cpp
         INCLUDES "${CMAKE_SOURCE_DIR}/include/unordered_flat_detail"
         LIBS Boost::unordered absl::flat_hash_map
+    )
+endif()
+
+if(TARGET Boost::container AND TARGET absl::btree)
+    stdex_add_bench(bench_btree bench_btree.cpp
+        LIBS Boost::container absl::btree
     )
 endif()
 

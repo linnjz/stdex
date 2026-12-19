@@ -8,7 +8,7 @@ All public library headers live under `include/` in namespace `stdex` (shared co
 
 - C++ standard: the project builds with **C++23** (`CMAKE_CXX_STANDARD 23`, `tests` / `benchmarks` targets request `cxx_std_23`). Individual headers declare a lower minimum — **C++20** for most (see the header tables below) — and some wrap optional C++23 features (e.g. `std::from_range` constructors gated by `__cpp_lib_containers_ranges`). C++23 builds exercise the full surface; **C++20** builds also work and pass the suite, but the C++23-only paths are compiled out there and thus go untested. `field_variant.hpp` and `enums.hpp` require **C++26** static reflection (P2996 `<meta>`); `field_variant.hpp` is currently parked until toolchains provide it.
 - Compilers tested: MSVC 19.51 (VS 2026, `cl` / `clang-cl`), Clang 22, GCC 16. SIMD paths use SSE2 on x86-64 and NEON on ARM (little-endian); scalar fallbacks are provided.
-- Build: CMake >= 3.30, Ninja recommended. `cmake-scaffold` is vendored as a git submodule and supplies the shared CMake modules and tool configuration; initialize it before configuring. Optional vcpkg packages for benchmarks: `boost-unordered`, `absl`, `benchmark`, `frozen`.
+- Build: CMake >= 3.30, Ninja recommended. `cmake-scaffold` is vendored as a git submodule and supplies the shared CMake modules and tool configuration; initialize it before configuring. Optional vcpkg packages for benchmarks: `boost-unordered`, `boost-container`, `absl`, `benchmark`, `frozen`.
 
 ## Layout
 
@@ -315,7 +315,7 @@ Replace `msvc_x64_debug` with another configured preset as needed.
 
 ### vcpkg
 
-Benchmarks need vcpkg packages for `benchmark`, `boost-unordered`, `absl`, and `frozen`. Point CMake at the vcpkg toolchain in `CMakePresets.json` or `CMakeUserPresets.json` (recommended):
+Benchmarks need vcpkg packages for `benchmark`, `boost-unordered`, `boost-container`, `absl`, and `frozen`. Point CMake at the vcpkg toolchain in `CMakePresets.json` or `CMakeUserPresets.json` (recommended):
 
 ```json
 "cacheVariables": {
@@ -331,7 +331,7 @@ Benchmarks need vcpkg packages for `benchmark`, `boost-unordered`, `absl`, and `
 Install the benchmark dependencies:
 
 ```powershell
-E:\Development\vcpkg\vcpkg.exe install boost-unordered absl benchmark frozen --triplet x64-windows-static-md
+E:\Development\vcpkg\vcpkg.exe install boost-unordered boost-container absl benchmark frozen --triplet x64-windows-static-md
 ```
 
 After configuring, verify that CMake reports the root and both triplet paths:
@@ -342,7 +342,7 @@ After configuring, verify that CMake reports the root and both triplet paths:
 -- Vcpkg dynamic path: E:/Development/vcpkg/installed/x64-windows
 ```
 
-Benchmarks (`benchmarks/`): `bench_radix_sort`, `bench_inlined_bitset`, `bench_int128`, `bench_hash`, `bench_minimal_perfect_hash`, and `bench_hash_table` (the latter links `Boost::unordered`, `absl::flat_hash_map`, `benchmark::benchmark` via vcpkg; `bench_minimal_perfect_hash` links the header-only `frozen` target; `bench_int128` also compares against a local MSVC-STL-style two-word baseline and adds native `__int128` / `absl::uint128` when available; `bench_hash` compares `stdex::hash` with `std::hash`). Benchmarks are skipped with a warning when vcpkg or Google Benchmark is unavailable; `bench_hash_table` alone is skipped when Boost/Abseil is missing, and `bench_minimal_perfect_hash` alone is skipped when `frozen` is missing.
+Benchmarks (`benchmarks/`): `bench_radix_sort`, `bench_inlined_bitset`, `bench_int128`, `bench_hash`, `bench_minimal_perfect_hash`, `bench_hash_table`, and `bench_btree` (`bench_hash_table` links `Boost::unordered`, `absl::flat_hash_map`, `benchmark::benchmark` via vcpkg; `bench_btree` links `Boost::container` and `absl::btree`; `bench_minimal_perfect_hash` links the header-only `frozen` target; `bench_int128` also compares against a local MSVC-STL-style two-word baseline and adds native `__int128` / `absl::uint128` when available; `bench_hash` compares `stdex::hash` with `std::hash`). Benchmarks are skipped with a warning when vcpkg or Google Benchmark is unavailable; `bench_hash_table` alone is skipped when Boost/Abseil is missing, `bench_btree` alone is skipped when Boost.Container/Abseil is missing, and `bench_minimal_perfect_hash` alone is skipped when `frozen` is missing.
 
 ## Design references
 

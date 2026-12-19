@@ -1542,6 +1542,26 @@ private:
 // ---------------------------------------------------------------------------
 // Engine
 // ---------------------------------------------------------------------------
+
+/**
+ * @brief Shared ordered B-tree engine and common container surface.
+ *
+ * @details
+ * This class contains only the operations shared by `*_map` / `*_set`.
+ *
+ * `Traits::flavor` selects the node policy at compile time. The engine is a
+ * single skeleton: the iterator, node lifetime, and every flavor-sensitive
+ * helper branch on the policy's static flags with `if constexpr`, so neither
+ * flavor exists as dead code in the other. Splitting, rotation, redistribution,
+ * borrow/merge, and B+ separator maintenance follow the same policy-driven
+ * pattern.
+ *
+ * @tparam Traits    Traits type; fixes the value model and tree flavor.
+ * @tparam N         Maximum fanout; must be even and >= 4. Defaults to the
+ *                   larger-node-budget computation in `btree_detail`.
+ * @tparam Compare   Key comparator.
+ * @tparam Allocator Allocator; its `value_type` must be `Traits::value_type`.
+ */
 template <btree_traits Traits, std::size_t N = btree_default_fanout<Traits>,
           class Compare = std::less<typename Traits::key_type>, class Allocator = std::allocator<typename Traits::value_type>>
 class btree
@@ -1702,10 +1722,23 @@ private:
   static constexpr bool value_slot_byte_relocatable = slot_byte_relocatable_<value_slot_type, value_type>();
   static constexpr bool key_slot_byte_relocatable   = slot_byte_relocatable_<key_slot_type, key_type>();
 
-  ///< Linear search beats binary search only while a node is small.
-  static constexpr std::size_t linear_search_max_values = 8;
-  ///< Use linear search when a node holds no more than this many values.
-  static constexpr bool use_linear_search = max_values_per_node <= linear_search_max_values;
+  ///< Presence of the comparator's `is_linear_search_preferred` alias enables
+  ///< linear search, like `is_transparent`; any type is accepted.
+  template <class T, class = void>
+  struct has_linear_search_preference : std::false_type
+  {
+  };
+  template <class T>
+  struct has_linear_search_preference<T, std::void_t<typename T::is_linear_search_preferred>> : std::true_type
+  {
+  };
+
+  ///< Linear search for small nodes with arithmetic keys and default comparators.
+  static constexpr std::size_t linear_search_max_values = 32;
+  static constexpr bool use_linear_search =
+      has_linear_search_preference<key_compare>::value ||
+      (max_values_per_node <= linear_search_max_values && std::is_arithmetic_v<key_type> &&
+       (std::is_same_v<std::less<key_type>, key_compare> || std::is_same_v<std::greater<key_type>, key_compare>));
 
   static constexpr bool is_pocca_v        = allocator_traits::propagate_on_container_copy_assignment::value;
   static constexpr bool is_pocma_v        = allocator_traits::propagate_on_container_move_assignment::value;
@@ -2306,37 +2339,64 @@ private:
   /**
    * @brief First element not less than `key` in a B-tree subtree.
    *
-   * Unlike the unique-only shortcut, the descent enters `child[pos]` before
-   * accepting an equal internal value so the leftmost equivalent element in a
-   * multi container is still found. For unique containers the strict internal
-   * shortcut avoids that extra descent.
+   * Multi containers descend first and accept an internal ancestor only after
+   * the left subtree has no candidate, preserving the leftmost equivalent
+   * element. Unique containers stop at the first equal internal value while
+   * descending and otherwise locate the in-order successor from the leaf's
+   * parent chain without unwinding the search path.
    */
   template <class K>
   [[nodiscard]] constexpr location lower_bound_subtree_(node_base const *node, K const &key) const
   {
     static_assert(node_policy::values_in_internal_nodes, "subtree search is a B-tree helper; B+ trees use leaf_lower_bound_");
     if (node == nullptr) return { nullptr, 0, false };
-    if (node->is_leaf()) {
-      size_type const pos = node_lower_bound_<true>(node, key);
+    if constexpr (!is_multi) {
+      node_base const *cur = node;
+      for (;;) {
+        if (cur->is_leaf()) {
+          size_type const pos = node_lower_bound_<true>(cur, key);
+          if (pos < static_cast<size_type>(cur->count)) {
+            return { const_cast<node_base *>(cur), static_cast<node_count_type>(pos),
+                     key_equals_at_lower_bound_<true>(cur, pos, key) };
+          }
+          node_base const *child = cur;
+          for (;;) {
+            node_base const *const parent = child->parent;
+            if (parent == nullptr) return { nullptr, 0, false };
+            size_type const child_index = static_cast<size_type>(child->position);
+            if (child_index < static_cast<size_type>(parent->count)) {
+              return { const_cast<node_base *>(parent), static_cast<node_count_type>(child_index),
+                       key_equals_at_lower_bound_<false>(parent, child_index, key) };
+            }
+            child = parent;
+          }
+        }
+
+        auto const *const internal = static_cast<internal_node const *>(cur);
+        size_type const pos        = node_lower_bound_<false>(cur, key);
+        if (pos < static_cast<size_type>(cur->count) && key_equals_at_lower_bound_<false>(cur, pos, key)) {
+          return { const_cast<node_base *>(cur), static_cast<node_count_type>(pos), true };
+        }
+        cur = node_policy::child_at(internal, pos);
+      }
+    } else {
+      if (node->is_leaf()) {
+        size_type const pos = node_lower_bound_<true>(node, key);
+        if (pos < static_cast<size_type>(node->count)) {
+          return { const_cast<node_base *>(node), static_cast<node_count_type>(pos), key_equals_at_lower_bound_<true>(node, pos, key) };
+        }
+        return { nullptr, 0, false };
+      }
+
+      auto const *const internal = static_cast<internal_node const *>(node);
+      size_type const pos        = node_lower_bound_<false>(node, key);
+      location sub = lower_bound_subtree_(node_policy::child_at(internal, pos), key);
+      if (sub.node != nullptr) return sub;
       if (pos < static_cast<size_type>(node->count)) {
-        return { const_cast<node_base *>(node), static_cast<node_count_type>(pos), key_equals_at_lower_bound_<true>(node, pos, key) };
+        return { const_cast<node_base *>(node), static_cast<node_count_type>(pos), key_equals_at_lower_bound_<false>(node, pos, key) };
       }
       return { nullptr, 0, false };
     }
-
-    auto const *const internal = static_cast<internal_node const *>(node);
-    size_type const pos        = node_lower_bound_<false>(node, key);
-    if constexpr (!is_multi) {
-      if (pos < static_cast<size_type>(node->count) && key_equals_at_lower_bound_<false>(node, pos, key)) {
-        return { const_cast<node_base *>(node), static_cast<node_count_type>(pos), true };
-      }
-    }
-    location sub = lower_bound_subtree_(node_policy::child_at(internal, pos), key);
-    if (sub.node != nullptr) return sub;
-    if (pos < static_cast<size_type>(node->count)) {
-      return { const_cast<node_base *>(node), static_cast<node_count_type>(pos), key_equals_at_lower_bound_<false>(node, pos, key) };
-    }
-    return { nullptr, 0, false };
   }
 
   template <class K>
@@ -2992,16 +3052,34 @@ private:
     if (root_ == nullptr) [[unlikely]] return { nullptr, 0, false };
     node_base *node = root_;
     if constexpr (node_policy::values_in_internal_nodes) {
-      while (!node->is_leaf()) {
-        if constexpr (is_multi) {
+      if constexpr (is_multi) {
+        while (!node->is_leaf()) {
           size_type const pos = node_upper_bound_<false>(node, key);
           node                = node_policy::child_at(static_cast<internal_node *>(node), pos);
-        } else {
+        }
+        size_type const pos = node_upper_bound_<true>(node, key);
+        return { node, static_cast<node_count_type>(pos), false };
+      } else {
+        while (!node->is_leaf()) {
           size_type const pos = node_lower_bound_<false>(node, key);
-          if (pos < static_cast<size_type>(node->count) && key_equals_at_lower_bound_<false>(node, pos, key)) {
-            return { node, static_cast<node_count_type>(pos), true };
+          node                = node_policy::child_at(static_cast<internal_node *>(node), pos);
+        }
+        size_type const pos = node_lower_bound_<true>(node, key);
+        if (pos < static_cast<size_type>(node->count)) {
+          return { node, static_cast<node_count_type>(pos), key_equals_at_lower_bound_<true>(node, pos, key) };
+        }
+        node_base *child = node;
+        for (;;) {
+          node_base *const parent = child->parent;
+          if (parent == nullptr) return { node, static_cast<node_count_type>(pos), false };
+          size_type const child_index = static_cast<size_type>(child->position);
+          if (child_index < static_cast<size_type>(parent->count)) {
+            if (key_equals_at_lower_bound_<false>(parent, child_index, key)) {
+              return { parent, static_cast<node_count_type>(child_index), true };
+            }
+            return { node, static_cast<node_count_type>(pos), false };
           }
-          node = node_policy::child_at(static_cast<internal_node *>(node), pos);
+          child = parent;
         }
       }
     } else {
@@ -3009,13 +3087,16 @@ private:
         size_type const pos = node_upper_bound_<false>(node, key);
         node                = node_policy::child_at(static_cast<internal_node *>(node), pos);
       }
+      if constexpr (is_multi) {
+        size_type const pos = node_upper_bound_<true>(node, key);
+        return { node, static_cast<node_count_type>(pos), false };
+      } else {
+        size_type const pos = node_lower_bound_<true>(node, key);
+        bool const found    = pos < static_cast<size_type>(node->count) &&
+                              key_equals_at_lower_bound_<true>(node, pos, key);
+        return { node, static_cast<node_count_type>(pos), found };
+      }
     }
-    size_type const pos = is_multi ? node_upper_bound_<true>(node, key) : node_lower_bound_<true>(node, key);
-    bool found          = false;
-    if constexpr (!is_multi) {
-      found = pos < static_cast<size_type>(node->count) && key_equals_at_lower_bound_<true>(node, pos, key);
-    }
-    return { node, static_cast<node_count_type>(pos), found };
   }
 
   [[nodiscard]] constexpr key_type const &iterator_key_at_(const_iterator const &it) const noexcept
@@ -3407,64 +3488,72 @@ private:
     }
 
     constexpr size_type split_left = min_values_per_node;
+    node_base *final_leaf        = loc.node;
 
     if (static_cast<size_type>(root_->count) == max_values_per_node) {
       node_base *const old_root = root_;
+      bool const root_was_leaf  = old_root->is_leaf();
       node_base *const right    = arena.take();
       auto *const new_root      = static_cast<internal_node *>(arena.take());
       size_type right_count;
       if constexpr (node_policy::values_in_internal_nodes) {
         right_count = max_values_per_node - 1 - split_left;
-      } else if (old_root->is_leaf()) {
+      } else if (root_was_leaf) {
         right_count = max_values_per_node - split_left;
       } else {
         right_count = max_values_per_node - 1 - split_left;
       }
       split_node_(old_root, right, split_left, right_count);
       link_split_root_(old_root, right, split_left, new_root, staged_separator);
-    }
-
-    node_base *node = root_;
-    while (!node->is_leaf()) {
-      auto *const internal = static_cast<internal_node *>(node);
-      size_type const child_index = node_policy::values_in_internal_nodes
-                                      ? node_lower_bound_<false>(node, routing_key)
-                                      : node_upper_bound_<false>(node, routing_key);
-      node_base *const child = node_policy::child_at(internal, child_index);
-      if (static_cast<size_type>(child->count) == max_values_per_node) {
-        node_base *const right = arena.take();
-        size_type right_count;
-        if constexpr (node_policy::values_in_internal_nodes) {
-          right_count = max_values_per_node - 1 - split_left;
-        } else if (child->is_leaf()) {
-          right_count = max_values_per_node - split_left;
-        } else {
-          right_count = max_values_per_node - 1 - split_left;
-        }
-        split_node_(child, right, split_left, right_count);
-        promote_split_into_parent_(internal, child_index, child, right, split_left, staged_separator);
-        continue;
+      if (root_was_leaf) {
+        key_type const &pivot = node_key_at_<false>(new_root, 0);
+        final_leaf            = comp_(routing_key, pivot) ? old_root : right;
       }
-      node = child;
     }
 
-    assert(static_cast<size_type>(node->count) < max_values_per_node);
+    // Pre-splitting only changes which child owns the routing key; every node
+    // on the original path that needs a split is known before any mutation.
+    for (size_type remaining = path_size - 1; remaining > 0; --remaining) {
+      node_base *const probe = path[remaining - 1];
+      if (static_cast<size_type>(probe->count) != max_values_per_node) continue;
+
+      auto *const parent        = static_cast<internal_node *>(probe->parent);
+      size_type const child_idx = static_cast<size_type>(probe->position);
+      node_base *const right    = arena.take();
+      size_type right_count;
+      if constexpr (node_policy::values_in_internal_nodes) {
+        right_count = max_values_per_node - 1 - split_left;
+      } else if (probe->is_leaf()) {
+        right_count = max_values_per_node - split_left;
+      } else {
+        right_count = max_values_per_node - 1 - split_left;
+      }
+      split_node_(probe, right, split_left, right_count);
+      promote_split_into_parent_(parent, child_idx, probe, right, split_left, staged_separator);
+      if (probe->is_leaf()) {
+        key_type const &pivot = node_key_at_<false>(parent, child_idx);
+        final_leaf            = comp_(routing_key, pivot) ? probe : right;
+      }
+    }
+
+    assert(final_leaf != nullptr);
+    assert(static_cast<size_type>(final_leaf->count) < max_values_per_node);
     arena.dismiss();
 
-    size_type const pos   = node_lower_bound_<true>(node, routing_key);
-    size_type const count = static_cast<size_type>(node->count);
-    value_hole_guard guard { *this, node, count, count };
-    open_value_hole_(node, pos, count, guard);
+    size_type const pos   = node_lower_bound_<true>(final_leaf, routing_key);
+    size_type const count = static_cast<size_type>(final_leaf->count);
+    value_hole_guard guard { *this, final_leaf, count, count };
+    open_value_hole_(final_leaf, pos, count, guard);
     if constexpr (std::is_nothrow_move_constructible_v<value_type>) {
-      (void) node_policy::emplace_slot_raw(node_policy::value_slots(node), pos, std::move(staged_value.get()));
+      (void) node_policy::emplace_slot_raw(node_policy::value_slots(final_leaf), pos, std::move(staged_value.get()));
     } else {
-      (void) node_policy::emplace_slot_raw(node_policy::value_slots(node), pos, std::as_const(staged_value.get()));
+      (void) node_policy::emplace_slot_raw(node_policy::value_slots(final_leaf), pos, std::as_const(staged_value.get()));
     }
     staged_value.release();
     guard.dismiss();
-    node->count = static_cast<node_count_type>(count + 1);
+    final_leaf->count = static_cast<node_count_type>(count + 1);
     ++size_;
-    return inserted_result_(insert_cursor { node, pos });
+    return inserted_result_(insert_cursor { final_leaf, pos });
   }
 
   // ---- B* redistribution primitives -----------------------------------------
@@ -4207,15 +4296,14 @@ private:
    */
   struct sim_node
   {
-    node_base *real = nullptr;
-    size_type count = 0;
-    std::array<key_type const *, fanout> keys {};
-    std::array<node_base *, fanout + 1> children {};
+    node_base *real;
+    size_type count;
+    std::array<key_type const *, fanout> keys;
+    std::array<node_base *, fanout + 1> children;
   };
 
-  [[nodiscard]] constexpr sim_node sim_snapshot_(node_base const *node) const noexcept
+  constexpr void sim_snapshot_(sim_node &model, node_base const *node) const noexcept
   {
-    sim_node model {};
     model.real  = const_cast<node_base *>(node);
     model.count = static_cast<size_type>(node->count);
     if (node->is_leaf()) {
@@ -4232,7 +4320,17 @@ private:
         model.children[i] = const_cast<node_base *>(node_policy::child_at(internal, i));
       }
     }
-    return model;
+  }
+
+  constexpr void sim_copy_(sim_node &dst, sim_node const &src) const noexcept
+  {
+    if (&dst == &src) return;
+    dst.real  = src.real;
+    dst.count = src.count;
+    for (size_type i = 0; i < src.count; ++i) dst.keys[i] = src.keys[i];
+    if (!src.real->is_leaf()) {
+      for (size_type i = 0; i <= src.count; ++i) dst.children[i] = src.children[i];
+    }
   }
 
   /** @brief Routes through a planned internal node exactly like the live helpers. */
@@ -4330,7 +4428,6 @@ private:
       if (!target.real->is_leaf()) {
         sibling.children[sibling_count + 1] = target.children[0];
         for (size_type i = 0; i < target_count; ++i) target.children[i] = target.children[i + 1];
-        target.children[target_count] = nullptr;
       }
     } else {
       size_type const sibling_count = sibling.count;
@@ -4341,8 +4438,7 @@ private:
       target.count                = target_count - 1;
       if (!target.real->is_leaf()) {
         for (size_type i = sibling_count + 1; i > 0; --i) sibling.children[i] = sibling.children[i - 1];
-        sibling.children[0]             = target.children[target_count];
-        target.children[target_count]   = nullptr;
+        sibling.children[0] = target.children[target_count];
       }
     }
   }
@@ -4356,7 +4452,7 @@ private:
     size_type const pc = parent.count;
     bool const bplus_leaf = !node_policy::values_in_internal_nodes && left.real->is_leaf();
 
-    std::array<key_type const *, 2 * fanout + 2> seq {};
+    std::array<key_type const *, 2 * fanout + 2> seq;
     size_type total;
     size_type s0;
     size_type s1;
@@ -4386,7 +4482,7 @@ private:
     }
 
     if (!left.real->is_leaf()) {
-      std::array<node_base *, 2 * fanout + 2> child_seq {};
+      std::array<node_base *, 2 * fanout + 2> child_seq;
       size_type child_pos = 0;
       for (size_type i = 0; i <= a; ++i) child_seq[child_pos++] = left.children[i];
       for (size_type i = 0; i <= b; ++i) child_seq[child_pos++] = right.children[i];
@@ -4397,9 +4493,6 @@ private:
       for (size_type i = 0; i <= s1; ++i) middle.children[i] = child_seq[idx++];
       for (size_type i = 0; i <= s2; ++i) right.children[i] = child_seq[idx++];
       assert(idx == child_pos);
-      for (size_type i = s0 + 1; i <= fanout; ++i) left.children[i] = nullptr;
-      for (size_type i = s1 + 1; i <= fanout; ++i) middle.children[i] = nullptr;
-      for (size_type i = s2 + 1; i <= fanout; ++i) right.children[i] = nullptr;
     }
 
     for (size_type i = pc; i > left_index + 1; --i) parent.keys[i] = parent.keys[i - 1];
@@ -4432,8 +4525,8 @@ private:
    */
   [[nodiscard]] constexpr node_base *plan_top_down_bstar_(key_type const &key, prep_op_record *ops,
                                                           size_type &op_count, key_type const **stage_ptrs,
-                                                          size_type &stage_count,
-                                                          insert_arena &arena)
+                                                          size_type &stage_count, insert_arena &arena,
+                                                          node_base *const *path, size_type path_size)
   {
     auto add_op = [&]() -> prep_op_record & {
       assert(op_count < insertion_op_capacity);
@@ -4452,11 +4545,14 @@ private:
       return stage_count++;
     };
 
-    sim_node current {};
+    sim_node current;
+    size_type prefetched_child_index = 0;
+    bool has_prefetched_child_index  = false;
     if (static_cast<size_type>(root_->count) == max_values_per_node) {
       node_base *const old_root  = root_;
       bool const old_leaf        = old_root->is_leaf();
-      sim_node const old_model   = sim_snapshot_(old_root);
+      sim_node old_model;
+      sim_snapshot_(old_model, old_root);
       node_base *const right     = arena.allocate_like(old_root);
       internal_node *const new_root = arena.allocate_internal();
       size_type const lc         = min_values_per_node;
@@ -4469,8 +4565,8 @@ private:
         rc = max_values_per_node - 1 - lc;
       }
 
-      sim_node left {};
-      sim_node right_model {};
+      sim_node left;
+      sim_node right_model;
       left.real         = old_root;
       left.count        = lc;
       right_model.real  = right;
@@ -4485,8 +4581,6 @@ private:
         if (!old_leaf) {
           for (size_type i = 0; i <= lc; ++i) left.children[i] = old_model.children[i];
           for (size_type i = 0; i <= rc; ++i) right_model.children[i] = old_model.children[lc + 1 + i];
-          for (size_type i = lc + 1; i <= fanout; ++i) left.children[i] = nullptr;
-          for (size_type i = rc + 1; i <= fanout; ++i) right_model.children[i] = nullptr;
         }
       } else if (old_leaf) {
         pivot      = old_model.keys[lc];
@@ -4499,8 +4593,6 @@ private:
         for (size_type i = 0; i < rc; ++i) right_model.keys[i] = old_model.keys[lc + 1 + i];
         for (size_type i = 0; i <= lc; ++i) left.children[i] = old_model.children[i];
         for (size_type i = 0; i <= rc; ++i) right_model.children[i] = old_model.children[lc + 1 + i];
-        for (size_type i = lc + 1; i <= fanout; ++i) left.children[i] = nullptr;
-        for (size_type i = rc + 1; i <= fanout; ++i) right_model.children[i] = nullptr;
       }
 
       prep_op_record &op = add_op();
@@ -4515,26 +4607,51 @@ private:
       // A freshly split root is never full and both halves have room, so the
       // descent immediately enters one half without an operation at this level.
       bool const go_right = comp_(*pivot, key);
-      current             = go_right ? right_model : left;
+      sim_copy_(current, go_right ? right_model : left);
     } else {
-      current = sim_snapshot_(root_);
+      // Until the first structural move, the original descent's child
+      // positions still route exactly the same keys; only snapshot the node
+      // where a rotation or pair is actually needed.
+      assert(path_size > 1 && path[path_size - 1] == root_);
+      for (size_type level = path_size - 1; level > 0; --level) {
+        node_base *const real = path[level];
+        node_base *const child = path[level - 1];
+        size_type const idx    = static_cast<size_type>(child->position);
+        assert(node_policy::child_at(static_cast<internal_node *>(real), idx) == child);
+        if (static_cast<size_type>(child->count) == max_values_per_node) {
+          sim_snapshot_(current, real);
+          prefetched_child_index     = idx;
+          has_prefetched_child_index = true;
+          break;
+        }
+        if (child->is_leaf()) return child;
+      }
+      assert(has_prefetched_child_index);
     }
 
     while (!current.real->is_leaf()) {
-      size_type const child_index = sim_route_(current, key);
+      size_type child_index;
+      if (has_prefetched_child_index) {
+        child_index                = prefetched_child_index;
+        has_prefetched_child_index = false;
+      } else {
+        child_index = sim_route_(current, key);
+      }
       node_base *const child_real = current.children[child_index];
       size_type const child_count = static_cast<size_type>(child_real->count);
       if (child_count < max_values_per_node) {
         if (child_real->is_leaf()) return child_real;
-        current = sim_snapshot_(child_real);
+        sim_snapshot_(current, child_real);
         continue;
       }
 
       neighbor_side const side = sim_choose_sibling_(current, child_index);
       if (side != neighbor_side::none) {
-        sim_node target  = sim_snapshot_(child_real);
+        sim_node target;
+        sim_node sibling;
+        sim_snapshot_(target, child_real);
         size_type const sibling_index = side == neighbor_side::left ? child_index - 1 : child_index + 1;
-        sim_node sibling = sim_snapshot_(current.children[sibling_index]);
+        sim_snapshot_(sibling, current.children[sibling_index]);
 
         size_type stage1 = no_prep_stage;
         if constexpr (!node_policy::values_in_internal_nodes) {
@@ -4557,30 +4674,36 @@ private:
 
         sim_apply_rotation_(current, child_index, side, target, sibling);
 
-        size_type const rerouted = sim_route_(current, key);
-        sim_node next {};
-        if (rerouted == child_index) {
-          next = target;
-        } else if (rerouted == sibling_index) {
-          next = sibling;
+        size_type rerouted;
+        if (side == neighbor_side::left) {
+          rerouted = comp_(key, *current.keys[child_index - 1]) ? child_index - 1 : child_index;
         } else {
-          next = sim_snapshot_(current.children[rerouted]);
+          rerouted = comp_(key, *current.keys[child_index]) ? child_index : child_index + 1;
+        }
+        sim_node next;
+        if (rerouted == child_index) {
+          sim_copy_(next, target);
+        } else if (rerouted == sibling_index) {
+          sim_copy_(next, sibling);
+        } else {
+          sim_snapshot_(next, current.children[rerouted]);
         }
 
         if (next.count == max_values_per_node) {
           size_type const pair_index = rerouted < child_index ? rerouted : child_index;
-          sim_node pair_left {};
-          sim_node pair_right {};
+          sim_node pair_left;
+          sim_node pair_right;
           if (pair_index == sibling_index) {
-            pair_left  = sibling;
-            pair_right = target;
+            sim_copy_(pair_left, sibling);
+            sim_copy_(pair_right, target);
           } else {
-            pair_left  = target;
-            pair_right = sibling;
+            sim_copy_(pair_left, target);
+            sim_copy_(pair_right, sibling);
           }
           node_base *const middle_real = arena.allocate_like(pair_left.real);
-          sim_node middle {};
-          middle.real = middle_real;
+          sim_node middle;
+          middle.real  = middle_real;
+          middle.count = 0;
           size_type sep1 = no_prep_stage;
           size_type sep2 = no_prep_stage;
           if constexpr (!node_policy::values_in_internal_nodes) {
@@ -4608,33 +4731,43 @@ private:
           pair_op.stage2          = sep2;
 
           sim_apply_pair_(current, pair_index, pair_left, pair_right, middle);
-          size_type const final_index = sim_route_(current, key);
-          sim_node final_model {};
-          if (final_index == pair_index) {
-            final_model = pair_left;
-          } else if (final_index == pair_index + 1) {
-            final_model = middle;
-          } else if (final_index == pair_index + 2) {
-            final_model = pair_right;
+          size_type final_index;
+          if (comp_(key, *current.keys[pair_index])) {
+            final_index = pair_index;
+          } else if (comp_(key, *current.keys[pair_index + 1])) {
+            final_index = pair_index + 1;
           } else {
-            final_model = sim_snapshot_(current.children[final_index]);
+            final_index = pair_index + 2;
+          }
+          sim_node final_model;
+          if (final_index == pair_index) {
+            sim_copy_(final_model, pair_left);
+          } else if (final_index == pair_index + 1) {
+            sim_copy_(final_model, middle);
+          } else if (final_index == pair_index + 2) {
+            sim_copy_(final_model, pair_right);
+          } else {
+            sim_snapshot_(final_model, current.children[final_index]);
           }
           if (final_model.real->is_leaf()) return final_model.real;
-          current = final_model;
+          sim_copy_(current, final_model);
           continue;
         }
 
         if (next.real->is_leaf()) return next.real;
-        current = next;
+        sim_copy_(current, next);
         continue;
       }
 
       size_type const pair_index = child_index > 0 ? child_index - 1 : child_index;
-      sim_node pair_left         = sim_snapshot_(current.children[pair_index]);
-      sim_node pair_right        = sim_snapshot_(current.children[pair_index + 1]);
+      sim_node pair_left;
+      sim_node pair_right;
+      sim_snapshot_(pair_left, current.children[pair_index]);
+      sim_snapshot_(pair_right, current.children[pair_index + 1]);
       node_base *const middle_real = arena.allocate_like(pair_left.real);
-      sim_node middle {};
-      middle.real = middle_real;
+      sim_node middle;
+      middle.real  = middle_real;
+      middle.count = 0;
       size_type sep1 = no_prep_stage;
       size_type sep2 = no_prep_stage;
       if constexpr (!node_policy::values_in_internal_nodes) {
@@ -4662,26 +4795,33 @@ private:
       pair_op.stage2          = sep2;
 
       sim_apply_pair_(current, pair_index, pair_left, pair_right, middle);
-      size_type const final_index = sim_route_(current, key);
-      sim_node final_model {};
-      if (final_index == pair_index) {
-        final_model = pair_left;
-      } else if (final_index == pair_index + 1) {
-        final_model = middle;
-      } else if (final_index == pair_index + 2) {
-        final_model = pair_right;
+      size_type final_index;
+      if (comp_(key, *current.keys[pair_index])) {
+        final_index = pair_index;
+      } else if (comp_(key, *current.keys[pair_index + 1])) {
+        final_index = pair_index + 1;
       } else {
-        final_model = sim_snapshot_(current.children[final_index]);
+        final_index = pair_index + 2;
+      }
+      sim_node final_model;
+      if (final_index == pair_index) {
+        sim_copy_(final_model, pair_left);
+      } else if (final_index == pair_index + 1) {
+        sim_copy_(final_model, middle);
+      } else if (final_index == pair_index + 2) {
+        sim_copy_(final_model, pair_right);
+      } else {
+        sim_snapshot_(final_model, current.children[final_index]);
       }
       if (final_model.real->is_leaf()) return final_model.real;
-      current = final_model;
+      sim_copy_(current, final_model);
     }
 
     return current.real;
   }
 
   template <class... Args>
-  [[nodiscard]] constexpr insert_result_type insert_top_down_bstar_(location const &, key_type const &key, Args &&...args)
+  [[nodiscard]] constexpr insert_result_type insert_top_down_bstar_(location const &loc, key_type const &key, Args &&...args)
   {
     // Constructing the staged value may move the key out of the caller's
     // argument (or out of the local value built by insert_value_), so keep the
@@ -4694,8 +4834,15 @@ private:
     size_type op_count = 0;
     std::array<key_type const *, staged_key_capacity> stage_ptrs;
     size_type stage_count = 0;
+    std::array<node_base *, insertion_height_capacity> path;
+    size_type path_size = 0;
+    for (node_base *probe = loc.node; probe != nullptr; probe = probe->parent) {
+      assert(path_size < insertion_height_capacity);
+      path[path_size++] = probe;
+    }
 
-    node_base *const leaf = plan_top_down_bstar_(routing_key, ops.data(), op_count, stage_ptrs.data(), stage_count, arena);
+    node_base *const leaf = plan_top_down_bstar_(routing_key, ops.data(), op_count, stage_ptrs.data(),
+                                                 stage_count, arena, path.data(), path_size);
 
     std::array<stdex::optional<key_type>, staged_array_capacity> staged;
     for (size_type i = 0; i < stage_count; ++i) staged[i].emplace(*stage_ptrs[i]);
@@ -4710,12 +4857,10 @@ private:
           if (op.parent->is_leaf()) {
             assert(op.stage1 != no_prep_stage);
             link_split_root_(op.parent, op.right, op.index, op.new_root, staged[op.stage1]);
-          } else {
-            link_split_root_(op.parent, op.right, op.index, op.new_root, dummy);
+            break;
           }
-        } else {
-          link_split_root_(op.parent, op.right, op.index, op.new_root, dummy);
         }
+        link_split_root_(op.parent, op.right, op.index, op.new_root, dummy);
         break;
       }
       case prep_op_kind::rotate: {
