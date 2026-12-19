@@ -19,12 +19,12 @@
 // Acceptance tests for the ordered B-tree family. This file covers the node
 // layer, empty containers, the verify() invariant checker, iterator
 // conformance, height(), the full lookup surface (find/count/contains, ordered
-// bounds, equal_range, heterogeneous lookup, map at/lookup), and the insertion
+// bounds, equal_range, heterogeneous lookup, map at/lookup), the insertion
 // engine (fast path, hints, ranges, median/B* overflow handling in both
-// directions, exception safety, and B+ separator maintenance).
-//
-// Erasure is deliberately not exercised here yet: its engine implementation is
-// still being ported.
+// directions, exception safety, and B+ separator maintenance), and the erasure
+// engine (successor handling, range/key erase, the flavor/underflow/direction/
+// multiplicity matrix, allocator lifecycle, and B+ separator/leaf-chain
+// maintenance).
 
 #include <algorithm>
 #include <array>
@@ -3045,6 +3045,1441 @@ void test_insert_exception_safety()
                                                btree_rebalance_direction::top_down>, 4>("bp bstar td scoped");
 }
 
+// -----------------------------------------------------------------------------
+// Erasure.
+// -----------------------------------------------------------------------------
+
+template <class Base, btree_flavor Flavor, btree_erase_underflow_action Underflow,
+          btree_rebalance_direction Direction, btree_key_multiplicity Multiplicity>
+struct erase_test_traits : Base
+{
+  static constexpr auto flavor                 = Flavor;
+  static constexpr auto erase_underflow_action = Underflow;
+  static constexpr auto rebalance_direction    = Direction;
+  static constexpr auto key_multiplicity       = Multiplicity;
+};
+
+template <class Tree, class It>
+int erase_iter_key(It const &it)
+{
+  if constexpr (Tree::traits_type::is_map) return static_cast<int>((*it).first);
+  else return static_cast<int>(*it);
+}
+
+template <class Tree, class It>
+int erase_iter_mapped(It const &it)
+{
+  if constexpr (Tree::traits_type::is_map) return static_cast<int>((*it).second);
+  else {
+    (void) it;
+    return 0;
+  }
+}
+
+template <class Traits>
+using erase_reference_type = std::conditional_t<
+    Traits::is_map,
+    std::conditional_t<Traits::key_multiplicity == btree_key_multiplicity::unique,
+                       std::map<int, int>, std::multimap<int, int>>,
+    std::conditional_t<Traits::key_multiplicity == btree_key_multiplicity::unique,
+                       std::set<int>, std::multiset<int>>>;
+
+template <class Tree, class Ref>
+bool erase_matches_reference(Tree const &t, Ref const &ref)
+{
+  if (t.size() != ref.size()) return false;
+  auto it  = t.begin();
+  auto rit = ref.begin();
+  while (it != t.end() && rit != ref.end()) {
+    if constexpr (Tree::traits_type::is_map) {
+      if (erase_iter_key<Tree>(it) != static_cast<int>(rit->first) ||
+          erase_iter_mapped<Tree>(it) != static_cast<int>(rit->second)) {
+        return false;
+      }
+    } else {
+      if (erase_iter_key<Tree>(it) != static_cast<int>(*rit)) return false;
+    }
+    ++it;
+    ++rit;
+  }
+  return it == t.end() && rit == ref.end();
+}
+
+template <class Traits, std::size_t N>
+void run_erase_differential_case(char const *name, int seed, int steps)
+{
+  using Tree   = engine<Traits, N>;
+  using Access = btree_detail::btree_access<Tree>;
+  using Ref    = erase_reference_type<Traits>;
+  constexpr bool is_map = Traits::is_map;
+  constexpr bool unique = Traits::key_multiplicity == btree_key_multiplicity::unique;
+
+  Tree t;
+  Ref ref;
+  std::mt19937 rng(static_cast<unsigned>(seed * 104729 + 31));
+  std::uniform_int_distribution<int> key_dist(0, 71);
+  std::uniform_int_distribution<int> op_dist(0, 99);
+  int seq = 0;
+
+  for (int step = 0; step < steps; ++step) {
+    int const op = op_dist(rng);
+    if (op < 40) {
+      int const key    = key_dist(rng);
+      int const mapped = key * 100 + (seq++ % 97);
+      if constexpr (is_map) {
+        if constexpr (unique) {
+          auto tr = t.emplace(key, mapped);
+          auto rr = ref.emplace(key, mapped);
+          CHECK(tr.second == rr.second);
+        } else {
+          auto tr = t.emplace(key, mapped);
+          auto rr = ref.emplace(key, mapped);
+          CHECK(tr != t.end() && erase_iter_key<Tree>(tr) == key);
+          CHECK(rr != ref.end() && rr->first == key);
+        }
+      } else {
+        if constexpr (unique) {
+          auto tr = t.emplace(key);
+          auto rr = ref.emplace(key);
+          CHECK(tr.second == rr.second);
+        } else {
+          auto tr = t.emplace(key);
+          auto rr = ref.emplace(key);
+          CHECK(tr != t.end() && *tr == key);
+          CHECK(rr != ref.end() && *rr == key);
+        }
+      }
+    } else if (op < 55) {
+      int const key = key_dist(rng);
+      auto const expected = ref.erase(key);
+      auto const got      = t.erase(key);
+      CHECK(got == expected);
+    } else if (op < 80) {
+      if (t.empty()) {
+        CHECK(t.erase(t.cend()) == t.end());
+      } else {
+        std::size_t const pos = static_cast<std::size_t>(rng()) % t.size();
+        auto it = t.begin();
+        std::advance(it, static_cast<std::ptrdiff_t>(pos));
+        auto rit = ref.begin();
+        std::advance(rit, static_cast<std::ptrdiff_t>(pos));
+        auto next = it;
+        ++next;
+        bool const had_next   = next != t.end();
+        int const next_key    = had_next ? erase_iter_key<Tree>(next) : -1;
+        int const next_mapped = had_next ? erase_iter_mapped<Tree>(next) : 0;
+        auto ret              = t.erase(it);
+        ref.erase(rit);
+        CHECK((ret == t.end()) == !had_next);
+        if (had_next) {
+          CHECK(ret != t.end() && erase_iter_key<Tree>(ret) == next_key &&
+                erase_iter_mapped<Tree>(ret) == next_mapped);
+        }
+      }
+    } else if (op < 92) {
+      std::size_t const sz = t.size();
+      std::size_t a        = sz == 0 ? 0 : static_cast<std::size_t>(rng()) % (sz + 1);
+      std::size_t b        = sz == 0 ? 0 : static_cast<std::size_t>(rng()) % (sz + 1);
+      if (a > b) std::swap(a, b);
+      auto first = t.begin();
+      std::advance(first, static_cast<std::ptrdiff_t>(a));
+      auto last = t.begin();
+      std::advance(last, static_cast<std::ptrdiff_t>(b));
+      auto rfirst = ref.begin();
+      std::advance(rfirst, static_cast<std::ptrdiff_t>(a));
+      auto rlast = ref.begin();
+      std::advance(rlast, static_cast<std::ptrdiff_t>(b));
+      bool const had_next   = last != t.end();
+      int const next_key    = had_next ? erase_iter_key<Tree>(last) : -1;
+      int const next_mapped = had_next ? erase_iter_mapped<Tree>(last) : 0;
+      auto ret              = t.erase(first, last);
+      ref.erase(rfirst, rlast);
+      CHECK((ret == t.end()) == !had_next);
+      if (had_next) {
+        CHECK(ret != t.end() && erase_iter_key<Tree>(ret) == next_key &&
+              erase_iter_mapped<Tree>(ret) == next_mapped);
+      }
+    } else {
+      int const missing = 1000 + static_cast<int>(rng()) % 17;
+      CHECK(ref.erase(missing) == 0);
+      CHECK(t.erase(missing) == 0);
+      if (!t.empty()) {
+        auto pos = t.begin();
+        std::size_t const adv = static_cast<std::size_t>(rng()) % t.size();
+        std::advance(pos, static_cast<std::ptrdiff_t>(adv));
+        auto const same = t.erase(pos, pos);
+        CHECK(same == pos);
+      }
+    }
+    CHECK_NOTHROW(Access::verify(t));
+    CHECK(erase_matches_reference(t, ref));
+  }
+
+  while (!t.empty()) {
+    auto it  = t.begin();
+    auto next = it;
+    ++next;
+    bool const had_next   = next != t.end();
+    int const next_key    = had_next ? erase_iter_key<Tree>(next) : -1;
+    int const next_mapped = had_next ? erase_iter_mapped<Tree>(next) : 0;
+    auto ret              = t.erase(it);
+    ref.erase(ref.begin());
+    CHECK((ret == t.end()) == !had_next);
+    if (had_next) {
+      CHECK(ret != t.end() && erase_iter_key<Tree>(ret) == next_key &&
+            erase_iter_mapped<Tree>(ret) == next_mapped);
+    }
+  }
+  CHECK_NOTHROW(Access::verify(t));
+  CHECK(erase_matches_reference(t, ref));
+  (void) name;
+}
+
+template <class Base, std::size_t N>
+void run_erase_axis_matrix(char const *name, int seed_base)
+{
+  constexpr auto bt  = btree_flavor::b_tree;
+  constexpr auto bp  = btree_flavor::b_plus_tree;
+  constexpr auto bm  = btree_erase_underflow_action::borrow_or_merge;
+  constexpr auto rm  = btree_erase_underflow_action::redistribute_then_merge;
+  constexpr auto bu  = btree_rebalance_direction::bottom_up;
+  constexpr auto td  = btree_rebalance_direction::top_down;
+  constexpr auto uq  = btree_key_multiplicity::unique;
+  constexpr auto mu  = btree_key_multiplicity::multi;
+  int const steps    = N == 4 ? 180 : 130;
+
+#define RUN_ERASE_AXIS(F, U, D, M, I) \
+  run_erase_differential_case<erase_test_traits<Base, F, U, D, M>, N>(name, seed_base + (I), steps)
+
+  RUN_ERASE_AXIS(bt, bm, bu, uq, 1);
+  RUN_ERASE_AXIS(bt, bm, bu, mu, 2);
+  RUN_ERASE_AXIS(bt, bm, td, uq, 3);
+  RUN_ERASE_AXIS(bt, bm, td, mu, 4);
+  RUN_ERASE_AXIS(bt, rm, bu, uq, 5);
+  RUN_ERASE_AXIS(bt, rm, bu, mu, 6);
+  RUN_ERASE_AXIS(bt, rm, td, uq, 7);
+  RUN_ERASE_AXIS(bt, rm, td, mu, 8);
+  RUN_ERASE_AXIS(bp, bm, bu, uq, 9);
+  RUN_ERASE_AXIS(bp, bm, bu, mu, 10);
+  RUN_ERASE_AXIS(bp, bm, td, uq, 11);
+  RUN_ERASE_AXIS(bp, bm, td, mu, 12);
+  RUN_ERASE_AXIS(bp, rm, bu, uq, 13);
+  RUN_ERASE_AXIS(bp, rm, bu, mu, 14);
+  RUN_ERASE_AXIS(bp, rm, td, uq, 15);
+  RUN_ERASE_AXIS(bp, rm, td, mu, 16);
+#undef RUN_ERASE_AXIS
+}
+
+void test_erase_matrix()
+{
+  SECTION("erase: flavor x underflow x direction x multiplicity matrix");
+
+  using set_traits = btree_set_traits<int>;
+  using map_traits = btree_map_traits<int, int>;
+  using flat_traits = btree_map_traits<int, int, btree_map_value_type_kind::std_flat_map>;
+
+  run_erase_axis_matrix<set_traits, 4>("set n4", 100);
+  run_erase_axis_matrix<set_traits, 6>("set n6", 200);
+  run_erase_axis_matrix<map_traits, 4>("map n4", 300);
+  run_erase_axis_matrix<map_traits, 6>("map n6", 400);
+  run_erase_axis_matrix<flat_traits, 4>("flat map n4", 500);
+  run_erase_axis_matrix<flat_traits, 6>("flat map n6", 600);
+}
+
+void test_erase_empty_and_api()
+{
+  SECTION("erase: empty/end overloads, facades, erase_if");
+
+  {
+    btree_map<int, int, 4> m;
+    CHECK(m.erase(m.end()) == m.end());
+    CHECK(m.erase(m.cend()) == m.end());
+    CHECK(m.erase(m.begin()) == m.end());
+    CHECK(m.erase(42) == 0);
+    CHECK(m.erase(m.begin(), m.end()) == m.end());
+    CHECK(m.erase(m.begin(), m.begin()) == m.end());
+    CHECK_NOTHROW(verify_tree(m));
+
+    for (int key = 0; key < 8; ++key) CHECK(m.emplace(key, key * 10).second);
+    auto it = m.find(3);
+    CHECK(it != m.end());
+    auto ret = m.erase(it);
+    CHECK(ret != m.end() && ret->first == 4);
+    CHECK(m.erase(m.cbegin()) == m.begin());
+    CHECK(m.size() == 6);
+    CHECK_NOTHROW(verify_tree(m));
+  }
+
+  {
+    bplus_tree_set<int, 4> s;
+    CHECK(s.erase(s.end()) == s.end());
+    CHECK(s.erase(s.begin()) == s.end());
+    CHECK(s.erase(9) == 0);
+    for (int key = 0; key < 12; ++key) CHECK(s.insert(key).second);
+    auto ret = s.erase(s.begin(), s.end());
+    CHECK(ret == s.end());
+    CHECK(s.empty());
+    CHECK_NOTHROW(verify_tree(s));
+  }
+
+  {
+    btree_map<int, int, 4> m;
+    for (int key = 0; key < 60; ++key) CHECK(m.emplace(key, key * 10).second);
+    auto const removed = stdex::erase_if(m, [](auto const &value) { return value.first % 3 == 0; });
+    CHECK(removed == 20);
+    CHECK(m.size() == 40);
+    for (auto const &value : m) CHECK(value.first % 3 != 0);
+    CHECK_NOTHROW(verify_tree(m));
+  }
+
+  {
+    bplus_tree_multimap<int, int, 4> mm;
+    int const total = 85;
+    int expected_even = 0;
+    for (int i = 0; i < total; ++i) {
+      int const key = i % 17;
+      (void) mm.emplace(key, i);
+      if (key % 2 == 0) ++expected_even;
+    }
+    auto const removed = stdex::erase_if(mm, [](auto const &value) { return value.first % 2 == 0; });
+    CHECK(removed == static_cast<std::size_t>(expected_even));
+    CHECK(mm.size() == static_cast<std::size_t>(total - expected_even));
+    for (auto const &value : mm) CHECK(value.first % 2 != 0);
+    CHECK_NOTHROW(verify_tree(mm));
+  }
+}
+
+template <class Traits, std::size_t N>
+void run_multi_key_erase_case(char const *name)
+{
+  using Tree   = engine<Traits, N>;
+  using Access = btree_detail::btree_access<Tree>;
+  Tree t;
+  std::multimap<int, int> ref;
+  for (int i = 0; i < 90; ++i) {
+    int const key = (i * 13 + 7) % 11;
+    (void) t.emplace(key, i);
+    ref.emplace(key, i);
+  }
+  CHECK_NOTHROW(Access::verify(t));
+
+  auto const expected = ref.erase(7);
+  auto const got      = t.erase(7);
+  CHECK(got == expected);
+  CHECK(got > 1);
+  CHECK(t.count(7) == 0);
+  CHECK_NOTHROW(Access::verify(t));
+  CHECK(erase_matches_reference(t, ref));
+
+  auto first = t.begin();
+  std::advance(first, 10);
+  auto last = t.begin();
+  std::advance(last, 38);
+  auto rfirst = ref.begin();
+  std::advance(rfirst, 10);
+  auto rlast = ref.begin();
+  std::advance(rlast, 38);
+  bool const had_next   = last != t.end();
+  int const next_key    = had_next ? erase_iter_key<Tree>(last) : -1;
+  int const next_mapped = had_next ? erase_iter_mapped<Tree>(last) : 0;
+  auto ret              = t.erase(first, last);
+  ref.erase(rfirst, rlast);
+  CHECK((ret == t.end()) == !had_next);
+  if (had_next) {
+    CHECK(ret != t.end() && erase_iter_key<Tree>(ret) == next_key &&
+          erase_iter_mapped<Tree>(ret) == next_mapped);
+  }
+  CHECK(t.erase(999) == 0);
+  CHECK_NOTHROW(Access::verify(t));
+  CHECK(erase_matches_reference(t, ref));
+  (void) name;
+}
+
+void test_erase_key_and_ranges()
+{
+  SECTION("erase: multi erase(key), range erase, successor cursor");
+
+  using bt_map_traits = btree_map_traits<int, int>;
+  using bp_map_traits = bplus_tree_map_traits<int, int>;
+  constexpr auto bt = btree_flavor::b_tree;
+  constexpr auto bp = btree_flavor::b_plus_tree;
+  constexpr auto rm = btree_erase_underflow_action::redistribute_then_merge;
+  constexpr auto td = btree_rebalance_direction::top_down;
+  constexpr auto mu = btree_key_multiplicity::multi;
+
+  run_multi_key_erase_case<erase_test_traits<bt_map_traits, bt, rm, td, mu>, 4>("bt bstar td multi");
+  run_multi_key_erase_case<erase_test_traits<bp_map_traits, bp, rm, td, mu>, 4>("bp bstar td multi");
+
+  bplus_tree_map<int, int, 4> m;
+  std::map<int, int> ref;
+  for (int key = 0; key < 45; ++key) {
+    CHECK(m.emplace(key, key * 10).second);
+    ref.emplace(key, key * 10);
+  }
+
+  auto prefix_end = m.find(10);
+  int const prefix_key = prefix_end->first;
+  auto ret = m.erase(m.begin(), prefix_end);
+  ref.erase(ref.begin(), ref.find(10));
+  CHECK(ret != m.end() && ret->first == prefix_key);
+  CHECK(erase_matches_reference(m, ref));
+  CHECK_NOTHROW(verify_tree(m));
+
+  auto same = m.lower_bound(25);
+  auto same_ret = m.erase(same, same);
+  CHECK(same_ret == same);
+  CHECK(erase_matches_reference(m, ref));
+
+  auto suffix_begin = m.find(30);
+  ret = m.erase(suffix_begin, m.end());
+  ref.erase(ref.find(30), ref.end());
+  CHECK(ret == m.end());
+  CHECK(erase_matches_reference(m, ref));
+  CHECK_NOTHROW(verify_tree(m));
+
+  auto whole = m.erase(m.begin(), m.end());
+  ref.clear();
+  CHECK(whole == m.end());
+  CHECK(m.empty());
+  CHECK_NOTHROW(verify_tree(m));
+}
+
+void test_erase_structural_edges()
+{
+  SECTION("erase: B-tree internal reduction, B+ separators/chain, root shrink");
+
+  {
+    map_engine t;
+    std::vector<int> expected = build_unique_fixture(t);
+    CHECK(t.erase(20) == 1);
+    expected.erase(std::find(expected.begin(), expected.end(), 20));
+    CHECK_NOTHROW(verify_tree(t));
+    CHECK(collect_insert_keys(t) == expected);
+    auto const *root = static_cast<acc_map::internal_node const *>(acc_map::root(t));
+    CHECK(root->count == 2 && acc_map::policy::key_at(root, 0) == 15 &&
+          acc_map::policy::key_at(root, 1) == 50);
+
+    CHECK(t.erase(50) == 1);
+    expected.erase(std::find(expected.begin(), expected.end(), 50));
+    CHECK_NOTHROW(verify_tree(t));
+    CHECK(collect_insert_keys(t) == expected);
+    root = static_cast<acc_map::internal_node const *>(acc_map::root(t));
+    CHECK(root->count == 2 && acc_map::policy::key_at(root, 0) == 15 &&
+          acc_map::policy::key_at(root, 1) == 35);
+
+    CHECK(t.erase(15) == 1);
+    expected.erase(std::find(expected.begin(), expected.end(), 15));
+    CHECK_NOTHROW(verify_tree(t));
+    CHECK(collect_insert_keys(t) == expected);
+    root = static_cast<acc_map::internal_node const *>(acc_map::root(t));
+    CHECK(root->count == 2 && acc_map::policy::key_at(root, 0) == 10 &&
+          acc_map::policy::key_at(root, 1) == 35);
+  }
+
+  {
+    bpmap_engine t;
+    std::vector<int> expected = build_unique_fixture(t);
+    auto root_keys = [&]() {
+      std::vector<int> keys;
+      auto const *root = acc_bpmap::root(t);
+      if (root != nullptr && !root->is_leaf()) {
+        auto const *in = static_cast<acc_bpmap::internal_node const *>(root);
+        for (std::size_t i = 0; i < static_cast<std::size_t>(in->count); ++i) {
+          keys.push_back(acc_bpmap::policy::key_at(in, i));
+        }
+      }
+      return keys;
+    };
+    auto remove_expected = [&](int key) {
+      auto const pos = std::find(expected.begin(), expected.end(), key);
+      CHECK(pos != expected.end());
+      if (pos != expected.end()) expected.erase(pos);
+    };
+
+    CHECK_NOTHROW(verify_tree(t));
+    CHECK(root_keys() == std::vector<int> { 20, 50 });
+
+    CHECK(t.erase(20) == 1);
+    remove_expected(20);
+    CHECK_NOTHROW(verify_tree(t));
+    CHECK(collect_insert_keys(t) == expected);
+    CHECK(root_keys() == std::vector<int> { 25, 50 });
+
+    CHECK(t.erase(5) == 1);
+    remove_expected(5);
+    CHECK_NOTHROW(verify_tree(t));
+    CHECK(root_keys() == std::vector<int> { 25, 50 });
+
+    CHECK(t.erase(50) == 1);
+    remove_expected(50);
+    CHECK_NOTHROW(verify_tree(t));
+    CHECK(root_keys() == std::vector<int> { 25, 55 });
+
+    CHECK(t.erase(10) == 1);
+    remove_expected(10);
+    CHECK_NOTHROW(verify_tree(t));
+    CHECK(root_keys() == std::vector<int> { 25, 55 });
+
+    CHECK(t.erase(15) == 1);
+    remove_expected(15);
+    CHECK_NOTHROW(verify_tree(t));
+    CHECK(root_keys() == std::vector<int> { 30, 55 });
+
+    CHECK(t.erase(25) == 1);
+    remove_expected(25);
+    CHECK_NOTHROW(verify_tree(t));
+    CHECK(root_keys() == std::vector<int> { 55 });
+
+    CHECK(t.erase(30) == 1);
+    remove_expected(30);
+    CHECK_NOTHROW(verify_tree(t));
+    CHECK(root_keys() == std::vector<int> { 60 });
+
+    CHECK(t.erase(55) == 1);
+    remove_expected(55);
+    CHECK_NOTHROW(verify_tree(t));
+    CHECK(root_keys().empty());
+    CHECK(acc_bpmap::root(t) != nullptr && acc_bpmap::root(t)->is_leaf());
+
+    CHECK(t.erase(60) == 1);
+    remove_expected(60);
+    CHECK(t.empty());
+    CHECK(expected.empty());
+    CHECK_NOTHROW(verify_tree(t));
+  }
+
+  {
+    bplus_tree_multimap<int, int, 4> t;
+    std::vector<int> expected = build_multi_fixture(t);
+    CHECK(t.erase(20) == 4);
+    expected.erase(std::remove(expected.begin(), expected.end(), 20), expected.end());
+    CHECK(collect_insert_keys(t) == expected);
+    CHECK(collect_insert_keys(t) == std::vector<int> { 10, 25, 30, 30 });
+    CHECK_NOTHROW(verify_tree(t));
+    CHECK(t.erase(30) == 2);
+    expected.erase(std::remove(expected.begin(), expected.end(), 30), expected.end());
+    CHECK(collect_insert_keys(t) == expected);
+    CHECK(collect_insert_keys(t) == std::vector<int> { 10, 25 });
+    CHECK_NOTHROW(verify_tree(t));
+    CHECK(t.erase(10) == 1);
+    expected.erase(std::remove(expected.begin(), expected.end(), 10), expected.end());
+    CHECK(collect_insert_keys(t) == expected);
+    CHECK_NOTHROW(verify_tree(t));
+  }
+
+  {
+    btree_multimap<int, int, 4> t;
+    std::vector<int> expected = build_multi_fixture(t);
+    CHECK(t.erase(20) == 5);
+    expected.erase(std::remove(expected.begin(), expected.end(), 20), expected.end());
+    CHECK(collect_insert_keys(t) == expected);
+    CHECK(collect_insert_keys(t) == std::vector<int> { 10, 25, 30, 30, 35 });
+    CHECK_NOTHROW(verify_tree(t));
+    CHECK(t.erase(30) == 2);
+    expected.erase(std::remove(expected.begin(), expected.end(), 30), expected.end());
+    CHECK(collect_insert_keys(t) == expected);
+    CHECK(collect_insert_keys(t) == std::vector<int> { 10, 25, 35 });
+    CHECK_NOTHROW(verify_tree(t));
+  }
+}
+
+struct erase_move_only_value
+{
+  int value;
+  explicit erase_move_only_value(int v) noexcept
+      : value { v }
+  {
+  }
+  erase_move_only_value(erase_move_only_value const &)             = delete;
+  erase_move_only_value &operator= (erase_move_only_value const &) = delete;
+  erase_move_only_value(erase_move_only_value &&other) noexcept
+      : value { other.value }
+  {
+  }
+  erase_move_only_value &operator= (erase_move_only_value &&other) noexcept
+  {
+    value = other.value;
+    return *this;
+  }
+};
+
+template <class Traits, std::size_t N>
+void run_move_only_value_case(char const *name)
+{
+  using Tree   = engine<Traits, N>;
+  using Access = btree_detail::btree_access<Tree>;
+  Tree t;
+  std::set<int> expected;
+  for (int i = 0; i < 42; ++i) {
+    int const key = (i * 37 + 11) % 97;
+    auto const result = t.emplace(key, erase_move_only_value(key * 10));
+    CHECK(result.second == expected.insert(key).second);
+  }
+  CHECK_NOTHROW(Access::verify(t));
+
+  int const removed_key = *std::next(expected.begin(), 9);
+  expected.erase(removed_key);
+  CHECK(t.erase(removed_key) == 1);
+  CHECK(t.find(removed_key) == t.end());
+  CHECK_NOTHROW(Access::verify(t));
+
+  auto it = t.begin();
+  std::advance(it, static_cast<std::ptrdiff_t>(t.size() / 2));
+  int const erased_key = it->first;
+  auto next = it;
+  ++next;
+  int const next_key = next != t.end() ? next->first : -1;
+  auto ret = t.erase(it);
+  expected.erase(erased_key);
+  if (next_key != -1) CHECK(ret != t.end() && ret->first == next_key);
+  else CHECK(ret == t.end());
+  CHECK_NOTHROW(Access::verify(t));
+
+  auto first = t.begin();
+  auto last = first;
+  for (int i = 0; i < 5 && last != t.end(); ++i) ++last;
+  bool const had_next = last != t.end();
+  int const next_key2 = had_next ? last->first : -1;
+  auto removed_begin = first;
+  for (int i = 0; i < 5 && removed_begin != t.end(); ++i) {
+    expected.erase(removed_begin->first);
+    ++removed_begin;
+  }
+  auto ret2 = t.erase(first, last);
+  if (had_next) CHECK(ret2 != t.end() && ret2->first == next_key2);
+  else CHECK(ret2 == t.end());
+  CHECK_NOTHROW(Access::verify(t));
+
+  std::vector<int> got_keys;
+  std::vector<int> got_values;
+  for (auto const &value : t) {
+    got_keys.push_back(value.first);
+    got_values.push_back(value.second.value);
+  }
+  std::vector<int> expected_keys(expected.begin(), expected.end());
+  std::vector<int> expected_values;
+  for (int key : expected) expected_values.push_back(key * 10);
+  CHECK(got_keys == expected_keys);
+  CHECK(got_values == expected_values);
+  (void) name;
+}
+
+template <class Traits, std::size_t N>
+void run_move_only_key_case(char const *name)
+{
+  using Tree   = engine<Traits, N>;
+  using Access = btree_detail::btree_access<Tree>;
+  constexpr bool unique = Traits::key_multiplicity == btree_key_multiplicity::unique;
+  using Ref = std::conditional_t<unique, std::map<int, int>, std::multimap<int, int>>;
+
+  Tree t;
+  Ref ref;
+  for (int i = 0; i < 84; ++i) {
+    int const key = (i * 13 + 5) % 19;
+    (void) t.emplace(move_only_key(key), i);
+    ref.emplace(key, i);
+  }
+  auto compare_all = [&]() {
+    if (t.size() != ref.size()) return false;
+    auto it  = t.begin();
+    auto rit = ref.begin();
+    while (it != t.end() && rit != ref.end()) {
+      if ((*it).first.value != rit->first || (*it).second != rit->second) return false;
+      ++it;
+      ++rit;
+    }
+    return it == t.end() && rit == ref.end();
+  };
+  CHECK(compare_all());
+  CHECK_NOTHROW(Access::verify(t));
+
+  auto const expected = ref.erase(7);
+  auto const got      = t.erase(move_only_key(7));
+  CHECK(got == expected);
+  CHECK_NOTHROW(Access::verify(t));
+  CHECK(compare_all());
+
+  if (!t.empty()) {
+    std::size_t const pos = t.size() / 2;
+    auto it = t.begin();
+    std::advance(it, static_cast<std::ptrdiff_t>(pos));
+    auto rit = ref.begin();
+    std::advance(rit, static_cast<std::ptrdiff_t>(pos));
+    auto next = it;
+    ++next;
+    bool const had_next   = next != t.end();
+    int const next_key    = had_next ? (*next).first.value : -1;
+    int const next_mapped = had_next ? (*next).second : -1;
+    auto ret = t.erase(it);
+    ref.erase(rit);
+    CHECK((ret == t.end()) == !had_next);
+    if (had_next) {
+      CHECK(ret != t.end() && (*ret).first.value == next_key && (*ret).second == next_mapped);
+    }
+  }
+
+  if (t.size() >= 14) {
+    auto first = t.begin();
+    std::advance(first, 4);
+    auto last = first;
+    std::advance(last, 9);
+    auto rfirst = ref.begin();
+    std::advance(rfirst, 4);
+    auto rlast = ref.begin();
+    std::advance(rlast, 13);
+    bool const had_next   = last != t.end();
+    int const next_key    = had_next ? (*last).first.value : -1;
+    int const next_mapped = had_next ? (*last).second : -1;
+    auto ret = t.erase(first, last);
+    ref.erase(rfirst, rlast);
+    CHECK((ret == t.end()) == !had_next);
+    if (had_next) {
+      CHECK(ret != t.end() && (*ret).first.value == next_key && (*ret).second == next_mapped);
+    }
+  }
+  CHECK_NOTHROW(Access::verify(t));
+  CHECK(compare_all());
+  (void) name;
+}
+
+void test_erase_value_models()
+{
+  SECTION("erase: heterogeneous keys, move-only keys/values");
+
+  {
+    unique_bstar_tree_map m;
+    for (int i = 0; i < 30; ++i) CHECK(m.emplace(i, i * 10).second);
+    CHECK(m.erase(12L) == 1);
+    CHECK(m.find(12) == m.end());
+    CHECK(m.erase(12L) == 0);
+    CHECK_NOTHROW(verify_tree(m));
+
+    multi_bplus_tree_map mm;
+    for (int i = 0; i < 20; ++i) {
+      int const key = i % 8;
+      (void) mm.emplace(key, i);
+    }
+    CHECK(mm.erase(7L) == 2);
+    CHECK(mm.count(7) == 0);
+    CHECK(mm.erase(7L) == 0);
+    CHECK_NOTHROW(verify_tree(mm));
+  }
+
+  {
+    using map_traits = btree_map_traits<int, erase_move_only_value>;
+    constexpr auto bt = btree_flavor::b_tree;
+    constexpr auto bp = btree_flavor::b_plus_tree;
+    constexpr auto bm = btree_erase_underflow_action::borrow_or_merge;
+    constexpr auto rm = btree_erase_underflow_action::redistribute_then_merge;
+    constexpr auto bu = btree_rebalance_direction::bottom_up;
+    constexpr auto td = btree_rebalance_direction::top_down;
+    constexpr auto uq = btree_key_multiplicity::unique;
+    run_move_only_value_case<erase_test_traits<map_traits, bt, bm, bu, uq>, 4>("bt move value");
+    run_move_only_value_case<erase_test_traits<map_traits, bp, rm, td, uq>, 4>("bp move value");
+  }
+
+  {
+    using flat_unique = btree_map_traits<move_only_key, int, btree_map_value_type_kind::std_flat_map>;
+    using flat_multi  = btree_map_traits<move_only_key, int, btree_map_value_type_kind::std_flat_map>;
+    constexpr auto bt = btree_flavor::b_tree;
+    constexpr auto rm = btree_erase_underflow_action::redistribute_then_merge;
+    constexpr auto bu = btree_rebalance_direction::bottom_up;
+    constexpr auto uq = btree_key_multiplicity::unique;
+    constexpr auto mu = btree_key_multiplicity::multi;
+    run_move_only_key_case<erase_test_traits<flat_unique, bt, rm, bu, uq>, 4>("bt flat move key");
+    run_move_only_key_case<erase_test_traits<flat_multi, bt, rm, bu, mu>, 4>("bt flat move key multi");
+  }
+}
+
+struct erase_alloc_control
+{
+  static inline std::size_t value_constructs = 0;
+  static inline std::size_t value_destroys   = 0;
+  static inline std::size_t allocations      = 0;
+  static inline std::size_t deallocations    = 0;
+
+  static void reset() noexcept
+  {
+    value_constructs = 0;
+    value_destroys   = 0;
+    allocations      = 0;
+    deallocations    = 0;
+  }
+};
+
+template <class T, bool TrackValue = true>
+struct erase_counting_allocator
+{
+  using value_type = T;
+
+  template <class U>
+  struct rebind
+  {
+    using other = erase_counting_allocator<U, TrackValue && std::is_same_v<U, T>>;
+  };
+
+  erase_counting_allocator() noexcept = default;
+  template <class U, bool OtherTrack>
+  erase_counting_allocator(erase_counting_allocator<U, OtherTrack> const &) noexcept
+  {
+  }
+
+  T *allocate(std::size_t n)
+  {
+    ++erase_alloc_control::allocations;
+    return static_cast<T *>(::operator new(n * sizeof(T)));
+  }
+  void deallocate(T *p, std::size_t) noexcept
+  {
+    ++erase_alloc_control::deallocations;
+    ::operator delete(p);
+  }
+  template <class U, class... Args>
+  void construct(U *p, Args &&...args)
+  {
+    if constexpr (TrackValue) ++erase_alloc_control::value_constructs;
+    std::construct_at(p, std::forward<Args>(args)...);
+  }
+  template <class U>
+  void destroy(U *p) noexcept
+  {
+    if constexpr (TrackValue) ++erase_alloc_control::value_destroys;
+    std::destroy_at(p);
+  }
+  template <class U, bool OtherTrack>
+  bool operator== (erase_counting_allocator<U, OtherTrack> const &) const noexcept
+  {
+    return true;
+  }
+};
+
+template <class Traits, std::size_t N>
+void run_erase_allocator_case(char const *name)
+{
+  using Value  = typename Traits::value_type;
+  using Alloc  = erase_counting_allocator<Value>;
+  using Tree   = btree<Traits, N, std::less<typename Traits::key_type>, Alloc>;
+  using Access = btree_detail::btree_access<Tree>;
+  constexpr bool is_map = Traits::is_map;
+  constexpr bool unique = Traits::key_multiplicity == btree_key_multiplicity::unique;
+
+  erase_alloc_control::reset();
+  {
+    Tree t;
+    std::vector<int> keys;
+    int const total = unique ? 80 : 96;
+    for (int i = 0; i < total; ++i) {
+      int const key = unique ? (i * 37 + 11) % 997 : (i * 13 + 5) % 17;
+      keys.push_back(key);
+      if constexpr (is_map) (void) t.emplace(key, key * 10 + (i % 5));
+      else (void) t.emplace(key);
+    }
+    CHECK(erase_alloc_control::value_constructs == static_cast<std::size_t>(total));
+    CHECK(erase_alloc_control::value_destroys == 0);
+    CHECK_NOTHROW(Access::verify(t));
+
+    int const key_to_erase = keys[5];
+    auto const expected_key_removed = t.count(key_to_erase);
+    std::size_t const before_key = erase_alloc_control::value_destroys;
+    auto const removed_key = t.erase(key_to_erase);
+    CHECK(removed_key == expected_key_removed);
+    CHECK(erase_alloc_control::value_destroys - before_key == removed_key);
+    CHECK_NOTHROW(Access::verify(t));
+
+    {
+      auto it = t.begin();
+      std::advance(it, static_cast<std::ptrdiff_t>(t.size() / 2));
+      std::size_t const before_iter = erase_alloc_control::value_destroys;
+      std::size_t const old_size    = t.size();
+      auto ret = t.erase(it);
+      (void) ret;
+      CHECK(t.size() + 1 == old_size);
+      CHECK(erase_alloc_control::value_destroys - before_iter == 1);
+      CHECK_NOTHROW(Access::verify(t));
+    }
+
+    if (t.size() >= 7) {
+      auto first = t.begin();
+      std::advance(first, static_cast<std::ptrdiff_t>(t.size() / 4));
+      auto last = first;
+      std::advance(last, 5);
+      std::size_t const before_range = erase_alloc_control::value_destroys;
+      std::size_t const old_size     = t.size();
+      auto ret = t.erase(first, last);
+      (void) ret;
+      CHECK(t.size() + 5 == old_size);
+      CHECK(erase_alloc_control::value_destroys - before_range == 5);
+      CHECK_NOTHROW(Access::verify(t));
+    }
+
+    std::size_t const before_clear = erase_alloc_control::value_destroys;
+    std::size_t const remaining    = t.size();
+    t.clear();
+    CHECK(erase_alloc_control::value_destroys - before_clear == remaining);
+    CHECK(t.empty());
+    CHECK_NOTHROW(Access::verify(t));
+  }
+  CHECK(erase_alloc_control::value_constructs == erase_alloc_control::value_destroys);
+  CHECK(erase_alloc_control::allocations == erase_alloc_control::deallocations);
+  CHECK(erase_alloc_control::allocations > 0);
+  (void) name;
+}
+
+template <class Traits, std::size_t N>
+void run_erase_key_copy_throw_case(char const *name)
+{
+  using Tree   = engine<Traits, N>;
+  using Access = btree_detail::btree_access<Tree>;
+  Tree t;
+  for (int i = 0; i < 26; ++i) {
+    auto const result = t.emplace(throw_key(i));
+    CHECK(result.second);
+  }
+  auto collect_values = [&]() {
+    std::vector<int> values;
+    for (auto it = t.begin(); it != t.end(); ++it) values.push_back((*it).value);
+    return values;
+  };
+  std::vector<int> const before = collect_values();
+  CHECK_NOTHROW(Access::verify(t));
+
+  auto const *node = Access::root(t);
+  while (node != nullptr && !node->is_leaf()) {
+    node = Access::policy::child_at(static_cast<typename Access::internal_node const *>(node), 0);
+  }
+  auto const *leaf = static_cast<typename Access::leaf_node const *>(node);
+  CHECK(leaf != nullptr && static_cast<std::size_t>(leaf->count) > 1);
+  int const first_key = Access::policy::key_at(leaf, 0).value;
+
+  throw_key::copy_budget = 0;
+  bool threw = false;
+  try {
+    (void) t.erase(throw_key(first_key));
+  } catch (std::runtime_error const &) {
+    threw = true;
+  }
+  throw_key::copy_budget = -1;
+  CHECK(threw);
+  CHECK(t.size() == before.size());
+  CHECK(collect_values() == before);
+  CHECK_NOTHROW(Access::verify(t));
+
+  CHECK(t.erase(throw_key(first_key)) == 1);
+  CHECK(t.size() + 1 == before.size());
+  CHECK(t.count(throw_key(first_key)) == 0);
+  CHECK_NOTHROW(Access::verify(t));
+  (void) name;
+}
+
+template <class Tree>
+std::vector<int> collect_erase_throw_values(Tree const &t)
+{
+  std::vector<int> values;
+  for (auto it = t.begin(); it != t.end(); ++it) values.push_back((*it).value);
+  return values;
+}
+
+// Rebuilds a two-level B+ tree of throw_key leaves; used to target repair
+// staging points that random insertion rarely reaches.
+template <class Tree>
+void build_erase_bplus_fixture(Tree &t, std::initializer_list<std::initializer_list<int>> leaves)
+{
+  using Access = btree_detail::btree_access<Tree>;
+  using Leaf   = typename Access::leaf_node;
+  using Internal = typename Access::internal_node;
+  throw_key::copy_budget = -1;
+
+  auto *const root = Access::make_internal_node(t, nullptr, 0);
+  std::vector<typename Access::node_base *> nodes;
+  std::vector<int> firsts;
+  std::size_t leaf_index = 0;
+  std::size_t total      = 0;
+  for (auto const &keys : leaves) {
+    auto *const leaf = static_cast<Leaf *>(Access::make_leaf_node(t, root, leaf_index));
+    std::size_t index = 0;
+    for (int key : keys) {
+      Access::emplace_value(t, leaf, index++, throw_key(key));
+      ++total;
+    }
+    Access::set_count(leaf, index);
+    nodes.push_back(leaf);
+    firsts.push_back(*keys.begin());
+    ++leaf_index;
+  }
+  for (std::size_t i = 1; i < nodes.size(); ++i) Access::emplace_key(t, root, i - 1, throw_key(firsts[i]));
+  Access::set_count(root, nodes.size() - 1);
+  for (std::size_t i = 0; i < nodes.size(); ++i) Access::set_child(static_cast<Internal *>(root), i, nodes[i]);
+  for (std::size_t i = 0; i < nodes.size(); ++i) {
+    Access::set_leaf_links(nodes[i], i == 0 ? nullptr : nodes[i - 1], i + 1 == nodes.size() ? nullptr : nodes[i + 1]);
+  }
+  Access::set_tree(t, root, nodes.front(), nodes.back(), total);
+  CHECK_NOTHROW(Access::verify(t));
+}
+
+// Exhaustively injects key-copy failures for one target slot: every budget
+// below the real copy count must leave the tree and target iterator untouched.
+template <class Tree, class Build>
+void run_erase_key_copy_budget_case(char const *name, Build build, std::size_t target_index, bool erase_by_key)
+{
+  using Access = btree_detail::btree_access<Tree>;
+  auto const extract_values = [](Tree const &tree) { return collect_erase_throw_values(tree); };
+
+  int needed = 0;
+  {
+    Tree t;
+    build(t);
+    auto const before = extract_values(t);
+    CHECK(target_index < before.size());
+    throw_key::copy_budget = 128;
+    if (erase_by_key) {
+      CHECK(t.erase(throw_key(before[target_index])) == 1);
+    } else {
+      auto it = t.begin();
+      std::advance(it, static_cast<std::ptrdiff_t>(target_index));
+      (void) t.erase(it);
+    }
+    CHECK(throw_key::copy_budget >= 0);
+    needed = 128 - throw_key::copy_budget;
+    throw_key::copy_budget = -1;
+    auto expected = before;
+    expected.erase(expected.begin() + static_cast<std::ptrdiff_t>(target_index));
+    CHECK(extract_values(t) == expected);
+    CHECK_NOTHROW(Access::verify(t));
+  }
+
+  for (int budget = 0; budget <= needed; ++budget) {
+    Tree t;
+    build(t);
+    auto const before = extract_values(t);
+    int const target  = before[target_index];
+    auto it           = t.begin();
+    std::advance(it, static_cast<std::ptrdiff_t>(target_index));
+    throw_key::copy_budget = budget;
+    bool threw             = false;
+    try {
+      if (erase_by_key) CHECK(t.erase(throw_key(target)) == 1);
+      else (void) t.erase(it);
+    } catch (std::runtime_error const &) {
+      threw = true;
+    }
+    bool const expect_throw = budget < needed;
+    CHECK(threw == expect_throw);
+    throw_key::copy_budget = -1;
+
+    auto /*const*/ expected = before;
+    expected.erase(expected.begin() + static_cast<std::ptrdiff_t>(target_index));
+    if (threw) {
+      CHECK(t.size() == before.size());
+      CHECK(extract_values(t) == before);
+      CHECK_NOTHROW(Access::verify(t));
+      if (!erase_by_key) {
+        CHECK((*it).value == target);
+        (void) t.erase(it);
+      } else {
+        CHECK(t.erase(throw_key(target)) == 1);
+      }
+    }
+    CHECK(t.size() + 1 == before.size());
+    CHECK(extract_values(t) == expected);
+    CHECK_NOTHROW(Access::verify(t));
+  }
+  (void) name;
+}
+
+template <class Traits, std::size_t N>
+void run_erase_bplus_copy_throw_matrix(char const *name)
+{
+  using Tree = engine<Traits, N>;
+  constexpr bool is_multi = Traits::key_multiplicity == btree_key_multiplicity::multi;
+  std::size_t const total = N == 4 ? 22 : 36;
+  auto build = [](Tree &t) {
+    throw_key::copy_budget = -1;
+    for (std::size_t i = 0; i < total; ++i) {
+      int const key = is_multi ? static_cast<int>(i / 2 + 1) : static_cast<int>(i + 1);
+      (void) t.emplace(throw_key(key));
+    }
+  };
+
+  if constexpr (N == 4) {
+    for (std::size_t index = 0; index < total; ++index) {
+      bool const by_key = !is_multi && (index % 5 == 0);
+      run_erase_key_copy_budget_case<Tree>(name, build, index, by_key);
+    }
+  } else {
+    std::size_t const indices[] = { 0, 1, 2, 5, total / 3, total / 2, total - 3, total - 2, total - 1 };
+    for (std::size_t index : indices) {
+      bool const by_key = !is_multi && (index % 2 == 0);
+      run_erase_key_copy_budget_case<Tree>(name, build, index, by_key);
+    }
+  }
+}
+
+void test_erase_bplus_strong_exception_safety()
+{
+  SECTION("erase: B+ repair/prebalance key-copy throw keeps tree and iterators intact");
+  constexpr auto bp = btree_flavor::b_plus_tree;
+  constexpr auto bm = btree_erase_underflow_action::borrow_or_merge;
+  constexpr auto rm = btree_erase_underflow_action::redistribute_then_merge;
+  constexpr auto bu = btree_rebalance_direction::bottom_up;
+  constexpr auto td = btree_rebalance_direction::top_down;
+  constexpr auto uq = btree_key_multiplicity::unique;
+  constexpr auto mu = btree_key_multiplicity::multi;
+
+  using set_base = btree_set_traits<throw_key>;
+  {
+    using Tree = engine<erase_test_traits<set_base, bp, bm, bu, uq>, 4>;
+    auto build = [](Tree &t) { build_erase_bplus_fixture(t, { { 1 }, { 2 }, { 3, 4 } }); };
+    run_erase_key_copy_budget_case<Tree>("bp bm bu empty-right borrow", build, 1, false);
+    run_erase_key_copy_budget_case<Tree>("bp bm bu empty-right borrow key", build, 1, true);
+  }
+  {
+    using Tree = engine<erase_test_traits<set_base, bp, bm, bu, uq>, 4>;
+    auto build = [](Tree &t) { build_erase_bplus_fixture(t, { { 1 }, { 2 } }); };
+    run_erase_key_copy_budget_case<Tree>("bp bm bu empty-left merge", build, 0, false);
+  }
+  {
+    using Tree = engine<erase_test_traits<set_base, bp, rm, td, uq>, 6>;
+    auto build = [](Tree &t) { build_erase_bplus_fixture(t, { { 1, 2 }, { 3, 4 }, { 5, 6 } }); };
+    run_erase_key_copy_budget_case<Tree>("bp rm td 3->2 balance", build, 2, false);
+    run_erase_key_copy_budget_case<Tree>("bp rm td 3->2 balance key", build, 2, true);
+  }
+  {
+    using Tree = engine<erase_test_traits<set_base, bp, rm, td, mu>, 12>;
+    auto build = [](Tree &t) {
+      build_erase_bplus_fixture(t, { { 1, 2, 3, 4, 5 }, { 6, 7, 8, 9, 10 }, { 11, 12, 13, 14, 15 } });
+    };
+    run_erase_key_copy_budget_case<Tree>("bp rm td repeated borrow", build, 5, false);
+  }
+
+#define RUN_BP_THROW_MATRIX(U, D, M, I) \
+  run_erase_bplus_copy_throw_matrix<erase_test_traits<set_base, bp, U, D, M>, 4>("bp n4 " #U #D #M)
+#define RUN_BP_THROW_MATRIX6(U, D, M, I) \
+  run_erase_bplus_copy_throw_matrix<erase_test_traits<set_base, bp, U, D, M>, 6>("bp n6 " #U #D #M)
+
+  RUN_BP_THROW_MATRIX(bm, bu, uq, 1);
+  RUN_BP_THROW_MATRIX(bm, bu, mu, 2);
+  RUN_BP_THROW_MATRIX(bm, td, uq, 3);
+  RUN_BP_THROW_MATRIX(bm, td, mu, 4);
+  RUN_BP_THROW_MATRIX(rm, bu, uq, 5);
+  RUN_BP_THROW_MATRIX(rm, bu, mu, 6);
+  RUN_BP_THROW_MATRIX(rm, td, uq, 7);
+  RUN_BP_THROW_MATRIX(rm, td, mu, 8);
+  RUN_BP_THROW_MATRIX6(bm, bu, uq, 9);
+  RUN_BP_THROW_MATRIX6(bm, bu, mu, 10);
+  RUN_BP_THROW_MATRIX6(bm, td, uq, 11);
+  RUN_BP_THROW_MATRIX6(bm, td, mu, 12);
+  RUN_BP_THROW_MATRIX6(rm, bu, uq, 13);
+  RUN_BP_THROW_MATRIX6(rm, bu, mu, 14);
+  RUN_BP_THROW_MATRIX6(rm, td, uq, 15);
+  RUN_BP_THROW_MATRIX6(rm, td, mu, 16);
+#undef RUN_BP_THROW_MATRIX
+#undef RUN_BP_THROW_MATRIX6
+}
+
+struct erase_stateful_alloc_stats
+{
+  static inline int cross_type_copies = 0;
+  static inline int allocations       = 0;
+  static inline int deallocations     = 0;
+
+  static void reset() noexcept { cross_type_copies = allocations = deallocations = 0; }
+};
+
+template <class T>
+struct erase_stateful_allocator
+{
+  using value_type = T;
+  int state        = 0;
+
+  erase_stateful_allocator() noexcept = default;
+  explicit erase_stateful_allocator(int s) noexcept
+      : state { s }
+  {
+  }
+  erase_stateful_allocator(erase_stateful_allocator const &) noexcept = default;
+  template <class U>
+  erase_stateful_allocator(erase_stateful_allocator<U> const &other) noexcept
+      : state { other.state }
+  {
+    ++erase_stateful_alloc_stats::cross_type_copies;
+  }
+
+  T *allocate(std::size_t n)
+  {
+    ++erase_stateful_alloc_stats::allocations;
+    return static_cast<T *>(::operator new(n * sizeof(T)));
+  }
+  void deallocate(T *p, std::size_t) noexcept
+  {
+    ++erase_stateful_alloc_stats::deallocations;
+    ::operator delete(p);
+  }
+  template <class U>
+  struct rebind
+  {
+    using other = erase_stateful_allocator<U>;
+  };
+  template <class U>
+  friend bool operator== (erase_stateful_allocator const &a, erase_stateful_allocator<U> const &b) noexcept
+  {
+    return a.state == b.state;
+  }
+};
+
+void run_stateful_allocator_erase_case()
+{
+  using Tree   = btree<btree_set_traits<int>, 4, std::less<int>, erase_stateful_allocator<int>>;
+  using Access = btree_detail::btree_access<Tree>;
+
+  erase_stateful_alloc_stats::reset();
+  {
+    Tree t { erase_stateful_allocator<int>(42) };
+    CHECK(t.get_allocator().state == 42);
+    CHECK(erase_stateful_alloc_stats::cross_type_copies == 0);
+    for (int i = 0; i < 48; ++i) CHECK(t.emplace((i * 13 + 7) % 97).second);
+    CHECK_NOTHROW(Access::verify(t));
+    CHECK(t.get_allocator().state == 42);
+    CHECK(erase_stateful_alloc_stats::cross_type_copies > 0);
+
+    for (int i = 0; i < 48; i += 2) {
+      int const key = (i * 13 + 7) % 97;
+      CHECK(t.erase(key) == 1);
+    }
+    CHECK(t.size() == 24);
+    CHECK_NOTHROW(Access::verify(t));
+    CHECK(t.get_allocator().state == 42);
+
+    while (!t.empty()) (void) t.erase(t.begin());
+    CHECK_NOTHROW(Access::verify(t));
+    CHECK(t.get_allocator().state == 42);
+  }
+  CHECK(erase_stateful_alloc_stats::allocations == erase_stateful_alloc_stats::deallocations);
+  CHECK(erase_stateful_alloc_stats::allocations >= 2);
+}
+
+// A fancy pointer carrying a non-reconstructible allocation tag ensures erase
+// deallocates through the exact pointer returned by allocate().
+template <class T>
+struct erase_fancy_ptr
+{
+  using element_type    = T;
+  using difference_type = std::ptrdiff_t;
+  template <class U>
+  using rebind = erase_fancy_ptr<U>;
+
+  static constexpr std::uintptr_t allocation_tag = 0x5A11u;
+
+  T *pointer = nullptr;
+  std::uintptr_t tag = 0;
+
+  erase_fancy_ptr() noexcept = default;
+  erase_fancy_ptr(T *p, std::uintptr_t t) noexcept
+      : pointer { p }
+      , tag { t }
+  {
+  }
+  template <class U>
+  erase_fancy_ptr(erase_fancy_ptr<U> const &other) noexcept
+      : pointer { other.pointer }
+      , tag { other.tag }
+  {
+  }
+
+  T *operator-> () const noexcept { return pointer; }
+  T &operator* () const noexcept { return *pointer; }
+  static erase_fancy_ptr pointer_to(T &ref) noexcept { return erase_fancy_ptr { std::addressof(ref), 0 }; }
+
+  friend bool operator== (erase_fancy_ptr const &a, erase_fancy_ptr const &b) noexcept
+  {
+    return a.pointer == b.pointer;
+  }
+};
+
+struct erase_fancy_stats
+{
+  static inline int allocations     = 0;
+  static inline int deallocations   = 0;
+  static inline int bad_deallocations = 0;
+
+  static void reset() noexcept { allocations = deallocations = bad_deallocations = 0; }
+};
+
+template <class T>
+struct erase_fancy_allocator
+{
+  using value_type = T;
+  using pointer    = erase_fancy_ptr<T>;
+
+  erase_fancy_allocator() noexcept = default;
+  template <class U>
+  erase_fancy_allocator(erase_fancy_allocator<U> const &) noexcept
+  {
+  }
+
+  pointer allocate(std::size_t n)
+  {
+    ++erase_fancy_stats::allocations;
+    return pointer { static_cast<T *>(::operator new(n * sizeof(T))), pointer::allocation_tag };
+  }
+  void deallocate(pointer p, std::size_t) noexcept
+  {
+    ++erase_fancy_stats::deallocations;
+    if (p.tag != pointer::allocation_tag) ++erase_fancy_stats::bad_deallocations;
+    ::operator delete(p.pointer);
+  }
+  template <class U>
+  struct rebind
+  {
+    using other = erase_fancy_allocator<U>;
+  };
+  template <class U>
+  friend bool operator== (erase_fancy_allocator const &, erase_fancy_allocator<U> const &) noexcept
+  {
+    return true;
+  }
+};
+
+void run_fancy_pointer_erase_case()
+{
+  using Tree   = btree<btree_set_traits<int>, 4, std::less<int>, erase_fancy_allocator<int>>;
+  using Access = btree_detail::btree_access<Tree>;
+
+  erase_fancy_stats::reset();
+  {
+    Tree t;
+    auto *root = Access::make_internal_node(t, nullptr, 0);
+    auto *l0   = Access::make_leaf_node(t, root, 0);
+    auto *l1   = Access::make_leaf_node(t, root, 1);
+    Access::emplace_value(t, l0, 0, 1);
+    Access::set_count(l0, 1);
+    Access::emplace_value(t, l1, 0, 10);
+    Access::set_count(l1, 1);
+    Access::emplace_value(t, root, 0, 5);
+    Access::set_count(root, 1);
+    Access::set_child(static_cast<typename Access::internal_node *>(root), 0, l0);
+    Access::set_child(static_cast<typename Access::internal_node *>(root), 1, l1);
+    Access::set_tree(t, root, l0, l1, 3);
+    CHECK_NOTHROW(Access::verify(t));
+    CHECK(erase_fancy_stats::allocations == 3);
+
+    CHECK(t.erase(5) == 1);
+    CHECK(t.size() == 2);
+    CHECK(t.count(1) == 1 && t.count(10) == 1);
+    CHECK_NOTHROW(Access::verify(t));
+    CHECK(erase_fancy_stats::allocations == 3);
+    CHECK(erase_fancy_stats::deallocations == 2);
+    CHECK(erase_fancy_stats::bad_deallocations == 0);
+  }
+  CHECK(erase_fancy_stats::allocations == erase_fancy_stats::deallocations);
+  CHECK(erase_fancy_stats::bad_deallocations == 0);
+}
+
+void test_erase_allocator_and_exceptions()
+{
+  SECTION("erase: allocator lifecycle, fancy/stateful allocators, key-copy throw boundary");
+
+  using map_traits = btree_map_traits<int, int>;
+  constexpr auto bt = btree_flavor::b_tree;
+  constexpr auto bp = btree_flavor::b_plus_tree;
+  constexpr auto bm = btree_erase_underflow_action::borrow_or_merge;
+  constexpr auto rm = btree_erase_underflow_action::redistribute_then_merge;
+  constexpr auto bu = btree_rebalance_direction::bottom_up;
+  constexpr auto td = btree_rebalance_direction::top_down;
+  constexpr auto uq = btree_key_multiplicity::unique;
+  constexpr auto mu = btree_key_multiplicity::multi;
+
+  run_erase_allocator_case<erase_test_traits<map_traits, bt, bm, bu, uq>, 4>("bt bm bu");
+  run_erase_allocator_case<erase_test_traits<map_traits, bt, bm, td, uq>, 4>("bt bm td");
+  run_erase_allocator_case<erase_test_traits<map_traits, bt, rm, bu, uq>, 4>("bt rm bu");
+  run_erase_allocator_case<erase_test_traits<map_traits, bt, rm, td, uq>, 4>("bt rm td");
+  run_erase_allocator_case<erase_test_traits<map_traits, bp, bm, bu, uq>, 4>("bp bm bu");
+  run_erase_allocator_case<erase_test_traits<map_traits, bp, bm, td, uq>, 4>("bp bm td");
+  run_erase_allocator_case<erase_test_traits<map_traits, bp, rm, bu, uq>, 4>("bp rm bu");
+  run_erase_allocator_case<erase_test_traits<map_traits, bp, rm, td, uq>, 4>("bp rm td");
+  run_erase_allocator_case<erase_test_traits<map_traits, bt, bm, td, mu>, 4>("bt bm td multi");
+  run_erase_allocator_case<erase_test_traits<map_traits, bp, rm, td, mu>, 4>("bp rm td multi");
+
+  run_stateful_allocator_erase_case();
+  run_fancy_pointer_erase_case();
+
+  using throw_traits = erase_test_traits<btree_set_traits<throw_key>, bp, bm, bu, uq>;
+  run_erase_key_copy_throw_case<throw_traits, 4>("bp key-copy throw");
+}
+
+template <class Tree, class It>
+constexpr int constexpr_erase_key(It const &it)
+{
+  if constexpr (Tree::traits_type::is_map) return it->first;
+  else return *it;
+}
+
+template <btree_traits Traits>
+consteval bool constexpr_erase_smoke()
+{
+  using Tree = btree<Traits, 4>;
+  constexpr bool is_map = Traits::is_map;
+  Tree t;
+  for (int i = 0; i < 24; ++i) {
+    int const key = (i * 7 + 3) % 13;
+    if constexpr (is_map) (void) t.emplace(key, i);
+    else (void) t.emplace(key);
+  }
+
+  auto const expected = t.count(5);
+  if (t.erase(5) != expected || t.count(5) != 0) return false;
+
+  if (t.size() >= 5) {
+    auto first = t.begin();
+    auto last  = first;
+    for (int i = 0; i < 4; ++i) ++last;
+    int const next_key = constexpr_erase_key<Tree>(last);
+    auto ret           = t.erase(first, last);
+    if (ret == t.end()) return false;
+    if (constexpr_erase_key<Tree>(ret) != next_key) return false;
+  }
+
+  if (!t.empty()) {
+    auto first = t.begin();
+    auto next  = first;
+    ++next;
+    bool const had_next = next != t.end();
+    int const next_key  = had_next ? constexpr_erase_key<Tree>(next) : -1;
+    auto ret            = t.erase(first);
+    if (had_next) {
+      if (ret == t.end()) return false;
+      if (constexpr_erase_key<Tree>(ret) != next_key) return false;
+    } else if (ret != t.end()) {
+      return false;
+    }
+  }
+
+  while (!t.empty()) (void) t.erase(t.cbegin());
+  return t.empty() && t.size() == 0 && t.begin() == t.cend();
+}
+
+static_assert(constexpr_erase_smoke<btree_set_traits<int>>());
+static_assert(constexpr_erase_smoke<bplus_tree_set_traits<int>>());
+static_assert(constexpr_erase_smoke<btree_multiset_traits<int>>());
+static_assert(constexpr_erase_smoke<bplus_tree_multiset_traits<int>>());
+static_assert(constexpr_erase_smoke<btree_map_traits<int, int>>());
+static_assert(constexpr_erase_smoke<bplus_tree_map_traits<int, int>>());
+static_assert(constexpr_erase_smoke<erase_test_traits<btree_map_traits<int, int>,
+                                                      btree_flavor::b_tree,
+                                                      btree_erase_underflow_action::redistribute_then_merge,
+                                                      btree_rebalance_direction::top_down,
+                                                      btree_key_multiplicity::multi>>());
+static_assert(constexpr_erase_smoke<erase_test_traits<bplus_tree_map_traits<int, int>,
+                                                      btree_flavor::b_plus_tree,
+                                                      btree_erase_underflow_action::redistribute_then_merge,
+                                                      btree_rebalance_direction::top_down,
+                                                      btree_key_multiplicity::multi>>());
+
+void test_erase_constexpr()
+{
+  SECTION("erase: constexpr");
+  CHECK(true);
+}
+
 } // namespace
 
 int main()
@@ -3081,6 +4516,15 @@ int main()
   test_insert_hints();
   test_insert_alias_and_value_models();
   test_insert_exception_safety();
+
+  test_erase_empty_and_api();
+  test_erase_key_and_ranges();
+  test_erase_structural_edges();
+  test_erase_value_models();
+  test_erase_allocator_and_exceptions();
+  test_erase_bplus_strong_exception_safety();
+  test_erase_matrix();
+  test_erase_constexpr();
 
   std::printf("\n===============================\n");
   std::printf("PASS: %d   FAIL: %d\n", g_pass, g_fail);
