@@ -222,6 +222,14 @@ struct Registrar
     register_benchmarks<stdex::bplus_tree_map<int, int>>("Map", "StdexBPlus");
     register_benchmarks<stdex::bstar_tree_map<int, int>>("Map", "StdexBStar");
     register_benchmarks<stdex::bstarplus_tree_map<int, int>>("Map", "StdexBStarPlus");
+    register_benchmarks<stdex::btree_map<int, int,
+                                        stdex::btree_leaf_fanout<stdex::btree_map_traits<int, int>>>>("Map", "StdexBTreeLeaf");
+    register_benchmarks<stdex::bplus_tree_map<int, int,
+                                               stdex::btree_leaf_fanout<stdex::bplus_tree_map_traits<int, int>>>>("Map", "StdexBPlusLeaf");
+    register_benchmarks<stdex::bstar_tree_map<int, int,
+                                               stdex::btree_leaf_fanout<stdex::bstar_tree_map_traits<int, int>>>>("Map", "StdexBStarLeaf");
+    register_benchmarks<stdex::bstarplus_tree_map<int, int,
+                                                   stdex::btree_leaf_fanout<stdex::bstarplus_tree_map_traits<int, int>>>>("Map", "StdexBStarPlusLeaf");
 
     using namespace stdex;
     register_benchmarks<top_down_map<btree_flavor::b_tree,
@@ -243,6 +251,14 @@ struct Registrar
     register_benchmarks<stdex::bplus_tree_set<int>>("Set", "StdexBPlus");
     register_benchmarks<stdex::bstar_tree_set<int>>("Set", "StdexBStar");
     register_benchmarks<stdex::bstarplus_tree_set<int>>("Set", "StdexBStarPlus");
+    register_benchmarks<stdex::btree_set<int,
+                                        stdex::btree_leaf_fanout<stdex::btree_set_traits<int>>>>("Set", "StdexBTreeLeaf");
+    register_benchmarks<stdex::bplus_tree_set<int,
+                                               stdex::btree_leaf_fanout<stdex::bplus_tree_set_traits<int>>>>("Set", "StdexBPlusLeaf");
+    register_benchmarks<stdex::bstar_tree_set<int,
+                                               stdex::btree_leaf_fanout<stdex::bstar_tree_set_traits<int>>>>("Set", "StdexBStarLeaf");
+    register_benchmarks<stdex::bstarplus_tree_set<int,
+                                                   stdex::btree_leaf_fanout<stdex::bstarplus_tree_set_traits<int>>>>("Set", "StdexBStarPlusLeaf");
     register_benchmarks<top_down_set<btree_flavor::b_tree,
                                      btree_insert_overflow_action::median_split,
                                      btree_rebalance_direction::top_down>>("Set", "StdexBTreeTopDown");

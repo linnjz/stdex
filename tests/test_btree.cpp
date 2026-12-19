@@ -691,6 +691,30 @@ void test_bplus_separator_and_chain()
 // -----------------------------------------------------------------------------
 // Constructor fanout sanity (compile-time).
 // -----------------------------------------------------------------------------
+template <btree_traits Traits, std::size_t N = 4>
+consteval std::size_t largest_even_fanout_within_1024()
+{
+  if constexpr (N + 2 <= 254 &&
+                btree_leaf_node_size<Traits, N + 2> <= 1024 &&
+                btree_internal_node_size<Traits, N + 2> <= 1024) {
+    return largest_even_fanout_within_1024<Traits, N + 2>();
+  } else {
+    return N;
+  }
+}
+
+template <class Traits>
+struct fixed_fanout
+{
+  static constexpr std::size_t value = 4;
+};
+
+template <class Traits>
+struct leaf_fanout
+{
+  static constexpr std::size_t value = btree_leaf_fanout<Traits>;
+};
+
 void test_fanout_static()
 {
   SECTION("fanout static asserts");
@@ -704,13 +728,93 @@ void test_fanout_static()
   static_assert(map_default >= 4 && map_default % 2 == 0);
   static_assert(btree_detail::btree_node_size<map_traits, map_default> <= 256,
                 "default fanout keeps both node kinds within the budget");
+  static_assert(btree_leaf_node_size<map_traits, map_default> <= 256);
+  static_assert(btree_internal_node_size<map_traits, map_default> <= 256);
 
   using bp_traits = bplus_tree_map_traits<int, int>;
   constexpr std::size_t bp_default = btree_default_fanout<bp_traits>;
   static_assert(bp_default >= 4 && bp_default % 2 == 0);
   static_assert(btree_detail::btree_node_size<bp_traits, bp_default> <= 256,
                 "B+ default fanout keeps both node kinds within the budget");
+  static_assert(btree_leaf_node_size<bp_traits, bp_default> <= 256);
+  static_assert(btree_internal_node_size<bp_traits, bp_default> <= 256);
+
+  // Abseil-style strategy: leaves honor the 256-byte budget, internal nodes
+  // are allowed to grow past it because the shared fanout is larger.
+  constexpr std::size_t map_leaf = btree_leaf_fanout<map_traits>;
+  static_assert(map_leaf >= map_default && map_leaf % 2 == 0);
+  static_assert(btree_leaf_node_size<map_traits, map_leaf> <= 256);
+  static_assert(btree_leaf_node_size<map_traits, map_leaf + 2> > 256,
+                "leaf fanout is the largest even fanout fitting the leaf budget");
+  static_assert(btree_internal_node_size<map_traits, map_leaf> > 256,
+                "leaf-derived fanout intentionally lets internal nodes exceed 256 bytes");
+
+  constexpr std::size_t bp_leaf = btree_leaf_fanout<bp_traits>;
+  static_assert(bp_leaf >= bp_default && bp_leaf % 2 == 0);
+  static_assert(btree_leaf_node_size<bp_traits, bp_leaf> <= 256);
+  static_assert(btree_leaf_node_size<bp_traits, bp_leaf + 2> > 256);
+  static_assert(btree_internal_node_size<bp_traits, bp_leaf> > 256);
+
+  constexpr std::size_t set_leaf = btree_leaf_fanout<btree_set_traits<int>>;
+  constexpr std::size_t bpset_leaf = btree_leaf_fanout<bplus_tree_set_traits<int>>;
+  static_assert(btree_leaf_node_size<btree_set_traits<int>, set_leaf> <= 256);
+  static_assert(btree_leaf_node_size<btree_set_traits<int>, set_leaf + 2> > 256);
+  static_assert(btree_internal_node_size<btree_set_traits<int>, set_leaf> > 256);
+  static_assert(btree_leaf_node_size<bplus_tree_set_traits<int>, bpset_leaf> <= 256);
+  static_assert(btree_leaf_node_size<bplus_tree_set_traits<int>, bpset_leaf + 2> > 256);
+  static_assert(btree_internal_node_size<bplus_tree_set_traits<int>, bpset_leaf> > 256);
+
+  // Users can derive a custom even fanout from the public node-size queries.
+  constexpr std::size_t custom_map_n = largest_even_fanout_within_1024<map_traits>();
+  static_assert(custom_map_n >= map_leaf && custom_map_n % 2 == 0);
+  static_assert(btree_leaf_node_size<map_traits, custom_map_n> <= 1024);
+  static_assert(btree_internal_node_size<map_traits, custom_map_n> <= 1024);
+  static_assert(btree_leaf_node_size<map_traits, custom_map_n + 2> > 1024 ||
+                btree_internal_node_size<map_traits, custom_map_n + 2> > 1024);
   CHECK(true);
+}
+
+template <class Container>
+void check_container_queries(Container &c, std::vector<int> const &keys);
+
+template <class Container>
+void run_leaf_fanout_case()
+{
+  Container c;
+  std::mt19937 rng { 12345 };
+  std::vector<int> keys(2000);
+  std::iota(keys.begin(), keys.end(), 0);
+  std::shuffle(keys.begin(), keys.end(), rng);
+
+  for (int key : keys) {
+    if constexpr (Container::traits_type::is_map) {
+      CHECK(c.emplace(key, key * 10).second);
+    } else {
+      CHECK(c.emplace(key).second);
+    }
+  }
+  CHECK(c.size() == keys.size());
+  std::sort(keys.begin(), keys.end());
+  CHECK_NOTHROW(verify_tree(c));
+  check_container_queries(c, keys);
+}
+
+void test_leaf_fanout_runtime()
+{
+  SECTION("leaf-derived fanout strategy runtime");
+  using map_traits = btree_map_traits<int, int>;
+  constexpr std::size_t custom_n = largest_even_fanout_within_1024<map_traits>();
+  static_assert(custom_n >= 4 && custom_n % 2 == 0);
+
+  run_leaf_fanout_case<btree_map<int, int, btree_leaf_fanout<map_traits>>>();
+  run_leaf_fanout_case<btree_set<int, btree_leaf_fanout<btree_set_traits<int>>>>();
+  run_leaf_fanout_case<bplus_tree_map<int, int, btree_leaf_fanout<bplus_tree_map_traits<int, int>>>>();
+  run_leaf_fanout_case<bplus_tree_set<int, btree_leaf_fanout<bplus_tree_set_traits<int>>>>();
+  run_leaf_fanout_case<bstar_tree_map<int, int, btree_leaf_fanout<bstar_tree_map_traits<int, int>>>>();
+  run_leaf_fanout_case<bstar_tree_set<int, btree_leaf_fanout<bstar_tree_set_traits<int>>>>();
+  run_leaf_fanout_case<bstarplus_tree_map<int, int, btree_leaf_fanout<bstarplus_tree_map_traits<int, int>>>>();
+  run_leaf_fanout_case<bstarplus_tree_set<int, btree_leaf_fanout<bstarplus_tree_set_traits<int>>>>();
+  run_leaf_fanout_case<btree_map<int, int, custom_n>>();
 }
 
 // -----------------------------------------------------------------------------
@@ -1966,92 +2070,64 @@ void test_insert_multi_order()
                                                btree_key_multiplicity::multi>, 6>("bp bstar bu hint n6");
 }
 
+template <class Traits, template <class> class Fanout>
+void run_insert_matrix_entry(char const *name)
+{
+  constexpr std::size_t N = Fanout<Traits>::value;
+  static_assert(N >= 4 && N % 2 == 0);
+  if constexpr (Traits::key_multiplicity == btree_key_multiplicity::multi) {
+    run_multi_insert_matrix<Traits, N>(name);
+  } else {
+    run_unique_insert_matrix<Traits, N>(name);
+  }
+}
+
+template <template <class> class Fanout>
+void run_insert_policy_matrix()
+{
+  using set_traits = btree_set_traits<int>;
+  using map_traits = btree_map_traits<int, int>;
+  constexpr auto multi  = btree_key_multiplicity::multi;
+  constexpr auto bt     = btree_flavor::b_tree;
+  constexpr auto bp     = btree_flavor::b_plus_tree;
+  constexpr auto med    = btree_insert_overflow_action::median_split;
+  constexpr auto bstar  = btree_insert_overflow_action::redistribute_then_split;
+  constexpr auto bu     = btree_rebalance_direction::bottom_up;
+  constexpr auto td     = btree_rebalance_direction::top_down;
+
+  run_insert_matrix_entry<insert_test_traits<set_traits, bt, med, bu>, Fanout>("bt med bu set");
+  run_insert_matrix_entry<insert_test_traits<set_traits, bp, med, bu>, Fanout>("bp med bu set");
+  run_insert_matrix_entry<insert_test_traits<set_traits, bt, bstar, bu>, Fanout>("bt bstar bu set");
+  run_insert_matrix_entry<insert_test_traits<set_traits, bp, bstar, bu>, Fanout>("bp bstar bu set");
+  run_insert_matrix_entry<insert_test_traits<set_traits, bt, med, td>, Fanout>("bt med td set");
+  run_insert_matrix_entry<insert_test_traits<set_traits, bp, med, td>, Fanout>("bp med td set");
+  run_insert_matrix_entry<insert_test_traits<set_traits, bt, bstar, td>, Fanout>("bt bstar td set");
+  run_insert_matrix_entry<insert_test_traits<set_traits, bp, bstar, td>, Fanout>("bp bstar td set");
+
+  run_insert_matrix_entry<insert_test_traits<map_traits, bt, med, bu>, Fanout>("bt med bu map");
+  run_insert_matrix_entry<insert_test_traits<map_traits, bp, med, bu>, Fanout>("bp med bu map");
+  run_insert_matrix_entry<insert_test_traits<map_traits, bt, bstar, bu>, Fanout>("bt bstar bu map");
+  run_insert_matrix_entry<insert_test_traits<map_traits, bp, bstar, bu>, Fanout>("bp bstar bu map");
+  run_insert_matrix_entry<insert_test_traits<map_traits, bt, med, td>, Fanout>("bt med td map");
+  run_insert_matrix_entry<insert_test_traits<map_traits, bp, med, td>, Fanout>("bp med td map");
+  run_insert_matrix_entry<insert_test_traits<map_traits, bt, bstar, td>, Fanout>("bt bstar td map");
+  run_insert_matrix_entry<insert_test_traits<map_traits, bp, bstar, td>, Fanout>("bp bstar td map");
+
+  run_insert_matrix_entry<insert_test_traits<set_traits, bt, med, bu, multi>, Fanout>("bt med bu multi set");
+  run_insert_matrix_entry<insert_test_traits<set_traits, bp, med, bu, multi>, Fanout>("bp med bu multi set");
+  run_insert_matrix_entry<insert_test_traits<set_traits, bt, bstar, bu, multi>, Fanout>("bt bstar bu multi set");
+  run_insert_matrix_entry<insert_test_traits<set_traits, bp, bstar, bu, multi>, Fanout>("bp bstar bu multi set");
+  run_insert_matrix_entry<insert_test_traits<map_traits, bt, med, bu, multi>, Fanout>("bt med bu multi map");
+  run_insert_matrix_entry<insert_test_traits<map_traits, bp, med, bu, multi>, Fanout>("bp med bu multi map");
+  run_insert_matrix_entry<insert_test_traits<map_traits, bt, bstar, bu, multi>, Fanout>("bt bstar bu multi map");
+  run_insert_matrix_entry<insert_test_traits<map_traits, bp, bstar, bu, multi>, Fanout>("bp bstar bu multi map");
+}
+
 void test_insert_matrix()
 {
   SECTION("insert: flavor x overflow x direction x multiplicity matrix");
-
-  run_unique_insert_matrix<insert_test_traits<btree_set_traits<int>, btree_flavor::b_tree,
-                                              btree_insert_overflow_action::median_split,
-                                              btree_rebalance_direction::bottom_up>, 4>("bt med bu set");
-  run_unique_insert_matrix<insert_test_traits<btree_set_traits<int>, btree_flavor::b_plus_tree,
-                                              btree_insert_overflow_action::median_split,
-                                              btree_rebalance_direction::bottom_up>, 4>("bp med bu set");
-  run_unique_insert_matrix<insert_test_traits<btree_set_traits<int>, btree_flavor::b_tree,
-                                              btree_insert_overflow_action::redistribute_then_split,
-                                              btree_rebalance_direction::bottom_up>, 4>("bt bstar bu set");
-  run_unique_insert_matrix<insert_test_traits<btree_set_traits<int>, btree_flavor::b_plus_tree,
-                                              btree_insert_overflow_action::redistribute_then_split,
-                                              btree_rebalance_direction::bottom_up>, 4>("bp bstar bu set");
-  run_unique_insert_matrix<insert_test_traits<btree_set_traits<int>, btree_flavor::b_tree,
-                                              btree_insert_overflow_action::median_split,
-                                              btree_rebalance_direction::top_down>, 4>("bt med td set");
-  run_unique_insert_matrix<insert_test_traits<btree_set_traits<int>, btree_flavor::b_plus_tree,
-                                              btree_insert_overflow_action::median_split,
-                                              btree_rebalance_direction::top_down>, 4>("bp med td set");
-  run_unique_insert_matrix<insert_test_traits<btree_set_traits<int>, btree_flavor::b_tree,
-                                              btree_insert_overflow_action::redistribute_then_split,
-                                              btree_rebalance_direction::top_down>, 4>("bt bstar td set");
-  run_unique_insert_matrix<insert_test_traits<btree_set_traits<int>, btree_flavor::b_plus_tree,
-                                              btree_insert_overflow_action::redistribute_then_split,
-                                              btree_rebalance_direction::top_down>, 4>("bp bstar td set");
-
-  run_unique_insert_matrix<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_tree,
-                                              btree_insert_overflow_action::median_split,
-                                              btree_rebalance_direction::bottom_up>, 4>("bt med bu map");
-  run_unique_insert_matrix<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_plus_tree,
-                                              btree_insert_overflow_action::median_split,
-                                              btree_rebalance_direction::bottom_up>, 4>("bp med bu map");
-  run_unique_insert_matrix<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_tree,
-                                              btree_insert_overflow_action::redistribute_then_split,
-                                              btree_rebalance_direction::bottom_up>, 4>("bt bstar bu map");
-  run_unique_insert_matrix<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_plus_tree,
-                                              btree_insert_overflow_action::redistribute_then_split,
-                                              btree_rebalance_direction::bottom_up>, 4>("bp bstar bu map");
-  run_unique_insert_matrix<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_tree,
-                                              btree_insert_overflow_action::median_split,
-                                              btree_rebalance_direction::top_down>, 4>("bt med td map");
-  run_unique_insert_matrix<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_plus_tree,
-                                              btree_insert_overflow_action::median_split,
-                                              btree_rebalance_direction::top_down>, 4>("bp med td map");
-  run_unique_insert_matrix<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_tree,
-                                              btree_insert_overflow_action::redistribute_then_split,
-                                              btree_rebalance_direction::top_down>, 4>("bt bstar td map");
-  run_unique_insert_matrix<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_plus_tree,
-                                              btree_insert_overflow_action::redistribute_then_split,
-                                              btree_rebalance_direction::top_down>, 4>("bp bstar td map");
-
-  run_multi_insert_matrix<insert_test_traits<btree_set_traits<int>, btree_flavor::b_tree,
-                                             btree_insert_overflow_action::median_split,
-                                             btree_rebalance_direction::bottom_up,
-                                             btree_key_multiplicity::multi>, 4>("bt med bu multi set");
-  run_multi_insert_matrix<insert_test_traits<btree_set_traits<int>, btree_flavor::b_plus_tree,
-                                             btree_insert_overflow_action::median_split,
-                                             btree_rebalance_direction::bottom_up,
-                                             btree_key_multiplicity::multi>, 4>("bp med bu multi set");
-  run_multi_insert_matrix<insert_test_traits<btree_set_traits<int>, btree_flavor::b_tree,
-                                             btree_insert_overflow_action::redistribute_then_split,
-                                             btree_rebalance_direction::bottom_up,
-                                             btree_key_multiplicity::multi>, 4>("bt bstar bu multi set");
-  run_multi_insert_matrix<insert_test_traits<btree_set_traits<int>, btree_flavor::b_plus_tree,
-                                             btree_insert_overflow_action::redistribute_then_split,
-                                             btree_rebalance_direction::bottom_up,
-                                             btree_key_multiplicity::multi>, 4>("bp bstar bu multi set");
-  run_multi_insert_matrix<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_tree,
-                                             btree_insert_overflow_action::median_split,
-                                             btree_rebalance_direction::bottom_up,
-                                             btree_key_multiplicity::multi>, 4>("bt med bu multi map");
-  run_multi_insert_matrix<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_plus_tree,
-                                             btree_insert_overflow_action::median_split,
-                                             btree_rebalance_direction::bottom_up,
-                                             btree_key_multiplicity::multi>, 4>("bp med bu multi map");
-  run_multi_insert_matrix<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_tree,
-                                             btree_insert_overflow_action::redistribute_then_split,
-                                             btree_rebalance_direction::bottom_up,
-                                             btree_key_multiplicity::multi>, 4>("bt bstar bu multi map");
-  run_multi_insert_matrix<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_plus_tree,
-                                             btree_insert_overflow_action::redistribute_then_split,
-                                             btree_rebalance_direction::bottom_up,
-                                             btree_key_multiplicity::multi>, 4>("bp bstar bu multi map");
+  run_insert_policy_matrix<fixed_fanout>();
+  run_insert_policy_matrix<leaf_fanout>();
 
   run_unique_insert_matrix<insert_test_traits<btree_set_traits<int>, btree_flavor::b_plus_tree,
                                               btree_insert_overflow_action::redistribute_then_split,
@@ -2986,6 +3062,7 @@ int main()
   test_btree_verify_rejects_invalid();
   test_bplus_separator_and_chain();
   test_fanout_static();
+  test_leaf_fanout_runtime();
   test_iterator_conformance();
   test_iterator_bidirectional_runtime();
   test_height();

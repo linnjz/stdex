@@ -1093,7 +1093,7 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// Default fanout
+// Fanout
 // ---------------------------------------------------------------------------
 
 /// @brief `sizeof` the leaf node of `Traits` with fanout `N`.
@@ -1152,10 +1152,62 @@ consteval std::size_t find_btree_fanout()
     return 4;
   }
 }
+
+/// @brief Binary search for the largest even leaf-only fanout index `k`.
+///
+/// Mirrors the Abseil-style strategy: the budget constrains the leaf layout
+/// only, allowing the internal node to grow with the resulting fanout.
+template <btree_traits Traits, std::size_t Low, std::size_t High>
+consteval std::size_t find_btree_leaf_fanout_in_range()
+{
+  if constexpr (Low == High) {
+    return 4 + 2 * Low;
+  } else {
+    constexpr std::size_t mid = Low + (High - Low + 1) / 2;
+    if constexpr (btree_leaf_node_size<Traits, 4 + 2 * mid> <= 256) {
+      return find_btree_leaf_fanout_in_range<Traits, mid, High>();
+    } else {
+      return find_btree_leaf_fanout_in_range<Traits, Low, mid - 1>();
+    }
+  }
+}
+
+/// @brief Largest even fanout whose leaf node fits the 256-byte budget.
+///
+/// Internal nodes use the same fanout and may exceed 256 bytes. If even
+/// `N = 4` does not fit the leaf budget, 4 is returned as the minimum legal
+/// fanout, matching the existing default strategy's behavior.
+template <btree_traits Traits>
+consteval std::size_t find_btree_leaf_fanout()
+{
+  constexpr std::size_t max_even_below_count_limit = 254;
+  constexpr std::size_t max_k = (max_even_below_count_limit - 4) / 2;
+  if constexpr (btree_leaf_node_size<Traits, 4> <= 256) {
+    return find_btree_leaf_fanout_in_range<Traits, 0, max_k>();
+  } else {
+    return 4;
+  }
+}
 } // namespace btree_detail
 
 // ---------------------------------------------------------------------------
-// Default fanout
+// Fanout calculation helper
+// ---------------------------------------------------------------------------
+
+/**
+ * @brief Public node-size queries for custom fanout calculations.
+ */
+template <btree_traits Traits, std::size_t N>
+inline constexpr std::size_t btree_leaf_node_size = btree_detail::btree_leaf_node_size<Traits, N>;
+
+template <btree_traits Traits, std::size_t N>
+inline constexpr std::size_t btree_internal_node_size = btree_detail::btree_internal_node_size<Traits, N>;
+
+template <btree_traits Traits, std::size_t N>
+inline constexpr std::size_t btree_node_size = btree_detail::btree_node_size<Traits, N>;
+
+// ---------------------------------------------------------------------------
+// Fanout strategies
 // ---------------------------------------------------------------------------
 
 /**
@@ -1164,6 +1216,17 @@ consteval std::size_t find_btree_fanout()
  */
 template <btree_traits Traits>
 inline constexpr std::size_t btree_default_fanout = btree_detail::find_btree_fanout<Traits>();
+
+/**
+ * @brief Abseil-style fanout derived from the leaf node footprint alone.
+ *
+ * The leaf node must fit 256 bytes; internal nodes use the same fanout and may
+ * therefore exceed 256 bytes. Users can pass this value as the explicit `N`
+ * template argument while leaving `btree_default_fanout` unchanged, or define
+ * their own consteval calculation with the public `btree_*_node_size` queries.
+ */
+template <btree_traits Traits>
+inline constexpr std::size_t btree_leaf_fanout = btree_detail::find_btree_leaf_fanout<Traits>();
 
 namespace btree_detail
 {
@@ -1733,7 +1796,8 @@ private:
   {
   };
 
-  ///< Linear search for small nodes with arithmetic keys and default comparators.
+  ///< Linear search wins on short nodes, but once nodes hold more than this a
+  ///< miss scans the whole node; keep binary search beyond this value count.
   static constexpr std::size_t linear_search_max_values = 32;
   static constexpr bool use_linear_search =
       has_linear_search_preference<key_compare>::value ||
