@@ -126,128 +126,14 @@ public:
 
   using mapped_type = MappedType;
 
-  // Constructors forward to the engine; the derived class adds no data members.
-  constexpr bplus_tree_map()                                   = default;
-  constexpr ~bplus_tree_map()                                  = default;
-  constexpr bplus_tree_map &operator= (bplus_tree_map const &) = default;
-  constexpr bplus_tree_map &operator= (bplus_tree_map &&)      = default;
-  constexpr bplus_tree_map(bplus_tree_map &&)                  = default;
-  constexpr bplus_tree_map(bplus_tree_map const &other)
-      : base { other, std::allocator_traits<allocator_type>::select_on_container_copy_construction(other.get_allocator()) }
-  {
-  }
-
-  constexpr explicit bplus_tree_map(allocator_type const &alloc)
-      : base { alloc }
-  {
-  }
-
-  constexpr bplus_tree_map(bplus_tree_map const &other, allocator_type const &alloc)
-      : base { other, alloc }
-  {
-  }
-
-  constexpr bplus_tree_map(bplus_tree_map &&other, allocator_type const &alloc)
-      : base { std::move(other), alloc }
-  {
-  }
-
-  constexpr explicit bplus_tree_map(key_compare const &comp)
-      : base { comp, allocator_type {} }
-  {
-  }
-
-  constexpr explicit bplus_tree_map(key_compare const &comp, allocator_type const &alloc)
-      : base { comp, alloc }
-  {
-  }
-
-  template <std::input_iterator InputIt>
-  constexpr bplus_tree_map(InputIt first, InputIt last)
-      : base { key_compare {}, allocator_type {} }
-  {
-    this->insert(first, last);
-  }
-
-  template <std::input_iterator InputIt>
-  constexpr bplus_tree_map(InputIt first, InputIt last, key_compare const &comp)
-      : base { comp, allocator_type {} }
-  {
-    this->insert(first, last);
-  }
-
-  template <std::input_iterator InputIt>
-  constexpr bplus_tree_map(InputIt first, InputIt last, allocator_type const &alloc)
-      : base { alloc }
-  {
-    this->insert(first, last);
-  }
-
-  template <std::input_iterator InputIt>
-  constexpr bplus_tree_map(InputIt first, InputIt last, key_compare const &comp, allocator_type const &alloc)
-      : base { comp, alloc }
-  {
-    this->insert(first, last);
-  }
-
-  constexpr bplus_tree_map(std::initializer_list<value_type> ilist)
-      : base { key_compare {}, allocator_type {} }
-  {
-    this->insert(ilist.begin(), ilist.end());
-  }
-
-  constexpr bplus_tree_map(std::initializer_list<value_type> ilist, key_compare const &comp)
-      : base { comp, allocator_type {} }
-  {
-    this->insert(ilist.begin(), ilist.end());
-  }
-
-  constexpr bplus_tree_map(std::initializer_list<value_type> ilist, allocator_type const &alloc)
-      : base { alloc }
-  {
-    this->insert(ilist.begin(), ilist.end());
-  }
-
-  constexpr bplus_tree_map(std::initializer_list<value_type> ilist, key_compare const &comp, allocator_type const &alloc)
-      : base { comp, alloc }
-  {
-    this->insert(ilist.begin(), ilist.end());
-  }
-
-#ifdef __cpp_lib_containers_ranges
-  template <containers_detail::container_compatible_range<value_type> Rng>
-  constexpr bplus_tree_map(std::from_range_t, Rng &&rng)
-      : base { key_compare {}, allocator_type {} }
-  {
-    this->insert_range(std::forward<Rng>(rng));
-  }
-
-  template <containers_detail::container_compatible_range<value_type> Rng>
-  constexpr bplus_tree_map(std::from_range_t, Rng &&rng, key_compare const &comp)
-      : base { comp, allocator_type {} }
-  {
-    this->insert_range(std::forward<Rng>(rng));
-  }
-
-  template <containers_detail::container_compatible_range<value_type> Rng>
-  constexpr bplus_tree_map(std::from_range_t, Rng &&rng, allocator_type const &alloc)
-      : base { alloc }
-  {
-    this->insert_range(std::forward<Rng>(rng));
-  }
-
-  template <containers_detail::container_compatible_range<value_type> Rng>
-  constexpr bplus_tree_map(std::from_range_t, Rng &&rng, key_compare const &comp, allocator_type const &alloc)
-      : base { comp, alloc }
-  {
-    this->insert_range(std::forward<Rng>(rng));
-  }
-#endif
+  // The engine owns all state, so inherit its non-special constructors; the
+  // implicit copy/move members delegate to the engine's special members, which
+  // already handle SOCCC and allocator propagation.
+  using base::base;
 
   constexpr bplus_tree_map &operator= (std::initializer_list<value_type> ilist)
   {
-    this->clear();
-    this->insert(ilist.begin(), ilist.end());
+    base::operator=(ilist);
     return *this;
   }
 
@@ -507,127 +393,14 @@ public:
 
   using mapped_type = MappedType;
 
-  constexpr bplus_tree_multimap()                                        = default;
-  constexpr ~bplus_tree_multimap()                                       = default;
-  constexpr bplus_tree_multimap &operator= (bplus_tree_multimap const &) = default;
-  constexpr bplus_tree_multimap &operator= (bplus_tree_multimap &&)      = default;
-  constexpr bplus_tree_multimap(bplus_tree_multimap &&)                  = default;
-  constexpr bplus_tree_multimap(bplus_tree_multimap const &other)
-      : base { other, std::allocator_traits<allocator_type>::select_on_container_copy_construction(other.get_allocator()) }
-  {
-  }
-
-  constexpr explicit bplus_tree_multimap(allocator_type const &alloc)
-      : base { alloc }
-  {
-  }
-
-  constexpr bplus_tree_multimap(bplus_tree_multimap const &other, allocator_type const &alloc)
-      : base { other, alloc }
-  {
-  }
-
-  constexpr bplus_tree_multimap(bplus_tree_multimap &&other, allocator_type const &alloc)
-      : base { std::move(other), alloc }
-  {
-  }
-
-  constexpr explicit bplus_tree_multimap(key_compare const &comp)
-      : base { comp, allocator_type {} }
-  {
-  }
-
-  constexpr explicit bplus_tree_multimap(key_compare const &comp, allocator_type const &alloc)
-      : base { comp, alloc }
-  {
-  }
-
-  template <std::input_iterator InputIt>
-  constexpr bplus_tree_multimap(InputIt first, InputIt last)
-      : base { key_compare {}, allocator_type {} }
-  {
-    this->insert(first, last);
-  }
-
-  template <std::input_iterator InputIt>
-  constexpr bplus_tree_multimap(InputIt first, InputIt last, key_compare const &comp)
-      : base { comp, allocator_type {} }
-  {
-    this->insert(first, last);
-  }
-
-  template <std::input_iterator InputIt>
-  constexpr bplus_tree_multimap(InputIt first, InputIt last, allocator_type const &alloc)
-      : base { alloc }
-  {
-    this->insert(first, last);
-  }
-
-  template <std::input_iterator InputIt>
-  constexpr bplus_tree_multimap(InputIt first, InputIt last, key_compare const &comp, allocator_type const &alloc)
-      : base { comp, alloc }
-  {
-    this->insert(first, last);
-  }
-
-  constexpr bplus_tree_multimap(std::initializer_list<value_type> ilist)
-      : base { key_compare {}, allocator_type {} }
-  {
-    this->insert(ilist.begin(), ilist.end());
-  }
-
-  constexpr bplus_tree_multimap(std::initializer_list<value_type> ilist, key_compare const &comp)
-      : base { comp, allocator_type {} }
-  {
-    this->insert(ilist.begin(), ilist.end());
-  }
-
-  constexpr bplus_tree_multimap(std::initializer_list<value_type> ilist, allocator_type const &alloc)
-      : base { alloc }
-  {
-    this->insert(ilist.begin(), ilist.end());
-  }
-
-  constexpr bplus_tree_multimap(std::initializer_list<value_type> ilist, key_compare const &comp, allocator_type const &alloc)
-      : base { comp, alloc }
-  {
-    this->insert(ilist.begin(), ilist.end());
-  }
-
-#ifdef __cpp_lib_containers_ranges
-  template <containers_detail::container_compatible_range<value_type> Rng>
-  constexpr bplus_tree_multimap(std::from_range_t, Rng &&rng)
-      : base { key_compare {}, allocator_type {} }
-  {
-    this->insert_range(std::forward<Rng>(rng));
-  }
-
-  template <containers_detail::container_compatible_range<value_type> Rng>
-  constexpr bplus_tree_multimap(std::from_range_t, Rng &&rng, key_compare const &comp)
-      : base { comp, allocator_type {} }
-  {
-    this->insert_range(std::forward<Rng>(rng));
-  }
-
-  template <containers_detail::container_compatible_range<value_type> Rng>
-  constexpr bplus_tree_multimap(std::from_range_t, Rng &&rng, allocator_type const &alloc)
-      : base { alloc }
-  {
-    this->insert_range(std::forward<Rng>(rng));
-  }
-
-  template <containers_detail::container_compatible_range<value_type> Rng>
-  constexpr bplus_tree_multimap(std::from_range_t, Rng &&rng, key_compare const &comp, allocator_type const &alloc)
-      : base { comp, alloc }
-  {
-    this->insert_range(std::forward<Rng>(rng));
-  }
-#endif
+  // The engine owns all state, so inherit its non-special constructors; the
+  // implicit copy/move members delegate to the engine's special members, which
+  // already handle SOCCC and allocator propagation.
+  using base::base;
 
   constexpr bplus_tree_multimap &operator= (std::initializer_list<value_type> ilist)
   {
-    this->clear();
-    this->insert(ilist.begin(), ilist.end());
+    base::operator=(ilist);
     return *this;
   }
 

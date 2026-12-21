@@ -4480,6 +4480,1008 @@ void test_erase_constexpr()
   CHECK(true);
 }
 
+// -----------------------------------------------------------------------------
+// Copy/move construction, assignment, swap, and allocator propagation.
+// -----------------------------------------------------------------------------
+
+struct copy_move_alloc_state
+{
+  static inline std::map<void const *, int> owners {};
+  static inline int bad_deallocs = 0;
+  static inline int live_blocks  = 0;
+
+  static void reset() noexcept
+  {
+    owners.clear();
+    bad_deallocs = 0;
+    live_blocks  = 0;
+  }
+};
+
+template <class T, bool Pocca, bool Pocma, bool Pocs, bool AlwaysEqual>
+struct copy_move_test_allocator
+{
+  using value_type = T;
+  using propagate_on_container_copy_assignment = std::bool_constant<Pocca>;
+  using propagate_on_container_move_assignment = std::bool_constant<Pocma>;
+  using propagate_on_container_swap            = std::bool_constant<Pocs>;
+  using is_always_equal                        = std::bool_constant<AlwaysEqual>;
+
+  int id = 0;
+
+  copy_move_test_allocator() noexcept = default;
+  explicit copy_move_test_allocator(int alloc_id) noexcept
+      : id { alloc_id }
+  {
+  }
+  template <class U>
+  copy_move_test_allocator(copy_move_test_allocator<U, Pocca, Pocma, Pocs, AlwaysEqual> const &other) noexcept
+      : id { other.id }
+  {
+  }
+
+  template <class U>
+  struct rebind
+  {
+    using other = copy_move_test_allocator<U, Pocca, Pocma, Pocs, AlwaysEqual>;
+  };
+
+  T *allocate(std::size_t n)
+  {
+    T *ptr = std::allocator<T> {}.allocate(n);
+    copy_move_alloc_state::owners.emplace(static_cast<void const *>(ptr), id);
+    ++copy_move_alloc_state::live_blocks;
+    return ptr;
+  }
+
+  void deallocate(T *ptr, std::size_t n) noexcept
+  {
+    auto const it = copy_move_alloc_state::owners.find(static_cast<void const *>(ptr));
+    if (it == copy_move_alloc_state::owners.end()) {
+      ++copy_move_alloc_state::bad_deallocs;
+    } else {
+      if constexpr (!AlwaysEqual) {
+        if (it->second != id) ++copy_move_alloc_state::bad_deallocs;
+      }
+      copy_move_alloc_state::owners.erase(it);
+      --copy_move_alloc_state::live_blocks;
+    }
+    std::allocator<T> {}.deallocate(ptr, n);
+  }
+
+  bool operator== (copy_move_test_allocator const &other) const noexcept
+  {
+    if constexpr (AlwaysEqual) return true;
+    return id == other.id;
+  }
+};
+
+struct soccc_alloc_stats
+{
+  static inline int calls = 0;
+  static void reset() noexcept { calls = 0; }
+};
+
+template <class T>
+struct soccc_test_allocator
+{
+  using value_type = T;
+
+  int id = 0;
+
+  soccc_test_allocator() noexcept = default;
+  explicit soccc_test_allocator(int alloc_id) noexcept
+      : id { alloc_id }
+  {
+  }
+  template <class U>
+  soccc_test_allocator(soccc_test_allocator<U> const &other) noexcept
+      : id { other.id }
+  {
+  }
+
+  soccc_test_allocator select_on_container_copy_construction() const noexcept
+  {
+    ++soccc_alloc_stats::calls;
+    return soccc_test_allocator { id + 100 };
+  }
+
+  template <class U>
+  struct rebind
+  {
+    using other = soccc_test_allocator<U>;
+  };
+
+  T *allocate(std::size_t n) { return std::allocator<T> {}.allocate(n); }
+  void deallocate(T *ptr, std::size_t n) noexcept { std::allocator<T> {}.deallocate(ptr, n); }
+
+  bool operator== (soccc_test_allocator const &other) const noexcept { return id == other.id; }
+};
+
+struct throwing_move_less
+{
+  bool operator() (int lhs, int rhs) const noexcept { return lhs < rhs; }
+
+  throwing_move_less() noexcept = default;
+  throwing_move_less(throwing_move_less const &) noexcept = default;
+  throwing_move_less(throwing_move_less &&) noexcept(false) {}
+  throwing_move_less &operator= (throwing_move_less const &) noexcept = default;
+  throwing_move_less &operator= (throwing_move_less &&) noexcept(false) { return *this; }
+};
+
+using noexcept_move_tree = btree<btree_set_traits<int>, 4, std::less<int>, std::allocator<int>>;
+using stateful_copy_move_tree = btree<btree_set_traits<int>, 4, std::less<int>, soccc_test_allocator<int>>;
+using throwing_compare_tree = btree<btree_set_traits<int>, 4, throwing_move_less, std::allocator<int>>;
+
+static_assert(std::is_copy_constructible_v<noexcept_move_tree>);
+static_assert(std::is_copy_assignable_v<noexcept_move_tree>);
+static_assert(std::is_move_constructible_v<noexcept_move_tree>);
+static_assert(std::is_move_assignable_v<noexcept_move_tree>);
+static_assert(std::is_nothrow_move_constructible_v<noexcept_move_tree>);
+static_assert(noexcept(std::declval<noexcept_move_tree &>() = std::declval<noexcept_move_tree &&>()));
+static_assert(noexcept(std::declval<noexcept_move_tree &>().swap(std::declval<noexcept_move_tree &>())));
+static_assert(!noexcept(std::declval<stateful_copy_move_tree &>() = std::declval<stateful_copy_move_tree &&>()));
+static_assert(!noexcept(std::declval<stateful_copy_move_tree &>().swap(std::declval<stateful_copy_move_tree &>())));
+static_assert(!std::is_nothrow_move_constructible_v<throwing_compare_tree>);
+static_assert(!noexcept(std::declval<throwing_compare_tree &>() = std::declval<throwing_compare_tree &&>()));
+static_assert(!noexcept(std::declval<throwing_compare_tree &>().swap(std::declval<throwing_compare_tree &>())));
+
+template <class Container>
+void check_ilist_assignment(std::initializer_list<typename Container::value_type> ilist, std::size_t expected_size)
+{
+  static_assert(std::is_same_v<decltype(std::declval<Container &>() =
+                                        std::declval<std::initializer_list<typename Container::value_type>>()),
+                               Container &>);
+  Container c;
+  c = ilist;
+  CHECK(c.size() == expected_size);
+  CHECK_NOTHROW(verify_tree(c));
+  for (auto const &value : ilist) {
+    if constexpr (Container::traits_type::is_map) CHECK(c.contains(value.first));
+    else CHECK(c.contains(value));
+  }
+  c = std::initializer_list<typename Container::value_type> {};
+  CHECK(c.empty());
+  CHECK_NOTHROW(verify_tree(c));
+  c = ilist;
+  CHECK(c.size() == expected_size);
+}
+
+void test_copy_move_api_and_ilist()
+{
+  SECTION("copy/move: API, SOCCC, and initializer_list assignment");
+
+  soccc_alloc_stats::reset();
+  {
+    using tree_t = btree<btree_set_traits<int>, 4, std::less<int>, soccc_test_allocator<int>>;
+    tree_t a { soccc_test_allocator<int> { 10 } };
+    (void) a.insert({ 1, 2, 3 });
+    tree_t b { a };
+    CHECK(soccc_alloc_stats::calls == 1);
+    CHECK(b.get_allocator().id == 110);
+    CHECK(collect_keys(b) == collect_keys(a));
+    tree_t c { a, soccc_test_allocator<int> { 20 } };
+    CHECK(soccc_alloc_stats::calls == 1);
+    CHECK(c.get_allocator().id == 20);
+    CHECK(collect_keys(c) == collect_keys(a));
+    CHECK_NOTHROW(verify_tree(c));
+  }
+
+  // A facade copy constructor must also apply SOCCC exactly once.
+  soccc_alloc_stats::reset();
+  {
+    using set_t = btree_set<int, 4, std::less<int>, soccc_test_allocator<int>>;
+    set_t a { soccc_test_allocator<int> { 30 } };
+    (void) a.insert({ 1, 2, 3 });
+    set_t b { a };
+    CHECK(soccc_alloc_stats::calls == 1);
+    CHECK(b.get_allocator().id == 130);
+    CHECK(collect_keys(b) == collect_keys(a));
+  }
+
+  // Base engine initializer_list assignment.
+  {
+    set_engine s;
+    (void) s.insert(99);
+    s = { 3, 1, 2, 3 };
+    CHECK(collect_keys(s) == std::vector<int>({ 1, 2, 3 }));
+    CHECK_NOTHROW(verify_tree(s));
+
+    bpset_engine bs;
+    (void) bs.insert(99);
+    bs = { 4, 2, 5 };
+    CHECK(collect_keys(bs) == std::vector<int>({ 2, 4, 5 }));
+
+    map_engine m;
+    (void) m.emplace(99, 990);
+    m = { { 1, 10 }, { 2, 20 } };
+    CHECK(m.size() == 2);
+    CHECK(m.find(1) != m.end() && m.find(1)->second == 10);
+    CHECK(m.find(2) != m.end() && m.find(2)->second == 20);
+    CHECK_NOTHROW(verify_tree(m));
+  }
+
+  // Base initializer_list assignment preserves the existing allocator.
+  {
+    using alloc_t = copy_move_test_allocator<int, false, false, false, false>;
+    using tree_t  = btree<btree_set_traits<int>, 4, std::less<int>, alloc_t>;
+    copy_move_alloc_state::reset();
+    {
+      tree_t t { alloc_t { 7 } };
+      (void) t.insert(99);
+      t = { 4, 1, 3 };
+      CHECK(t.get_allocator().id == 7);
+      CHECK(collect_keys(t) == std::vector<int>({ 1, 3, 4 }));
+      CHECK_NOTHROW(verify_tree(t));
+    }
+    CHECK(copy_move_alloc_state::bad_deallocs == 0);
+    CHECK(copy_move_alloc_state::live_blocks == 0);
+  }
+
+  // Every facade exposes the standard initializer_list assignment surface.
+  check_ilist_assignment<btree_set<int, 4>>({ 3, 1, 2 }, 3);
+  check_ilist_assignment<btree_multiset<int, 4>>({ 3, 1, 2 }, 3);
+  check_ilist_assignment<btree_map<int, int, 4>>({ { 1, 10 }, { 2, 20 } }, 2);
+  check_ilist_assignment<btree_multimap<int, int, 4>>({ { 1, 10 }, { 2, 20 } }, 2);
+  check_ilist_assignment<bplus_tree_set<int, 4>>({ 3, 1, 2 }, 3);
+  check_ilist_assignment<bplus_tree_multiset<int, 4>>({ 3, 1, 2 }, 3);
+  check_ilist_assignment<bplus_tree_map<int, int, 4>>({ { 1, 10 }, { 2, 20 } }, 2);
+  check_ilist_assignment<bplus_tree_multimap<int, int, 4>>({ { 1, 10 }, { 2, 20 } }, 2);
+  check_ilist_assignment<bstar_tree_set<int, 4>>({ 3, 1, 2 }, 3);
+  check_ilist_assignment<bstar_tree_multiset<int, 4>>({ 3, 1, 2 }, 3);
+  check_ilist_assignment<bstar_tree_map<int, int, 4>>({ { 1, 10 }, { 2, 20 } }, 2);
+  check_ilist_assignment<bstar_tree_multimap<int, int, 4>>({ { 1, 10 }, { 2, 20 } }, 2);
+  check_ilist_assignment<bstarplus_tree_set<int, 4>>({ 3, 1, 2 }, 3);
+  check_ilist_assignment<bstarplus_tree_multiset<int, 4>>({ 3, 1, 2 }, 3);
+  check_ilist_assignment<bstarplus_tree_map<int, int, 4>>({ { 1, 10 }, { 2, 20 } }, 2);
+  check_ilist_assignment<bstarplus_tree_multimap<int, int, 4>>({ { 1, 10 }, { 2, 20 } }, 2);
+}
+
+template <class Traits, bool Pocca, bool Pocma, bool Pocs, bool AlwaysEqual>
+void run_copy_move_allocator_case()
+{
+  using alloc_t = copy_move_test_allocator<int, Pocca, Pocma, Pocs, AlwaysEqual>;
+  using tree_t  = btree<Traits, 4, std::less<int>, alloc_t>;
+
+  auto make_tree = [](int alloc_id, int count) {
+    tree_t t { alloc_t { alloc_id } };
+    for (int i = 0; i < count; ++i) t.insert((i * 37 + 11) % 101);
+    return t;
+  };
+
+  copy_move_alloc_state::reset();
+  {
+    // Copy construct: SOCCC copies this allocator, so the id is preserved.
+    {
+      tree_t a = make_tree(10, 60);
+      auto const expected = collect_keys(a);
+      tree_t b { a };
+      CHECK(collect_keys(b) == expected);
+      CHECK(b.get_allocator().id == 10);
+      CHECK(collect_keys(a) == expected);
+      CHECK_NOTHROW(verify_tree(b));
+      CHECK_NOTHROW(verify_tree(a));
+    }
+    // Copy construct with an explicit allocator.
+    {
+      tree_t a = make_tree(11, 60);
+      auto const expected = collect_keys(a);
+      tree_t b { a, alloc_t { 12 } };
+      CHECK(collect_keys(b) == expected);
+      CHECK(b.get_allocator().id == 12);
+      CHECK_NOTHROW(verify_tree(b));
+    }
+    // Move construct: always steals nodes and moves the allocator.
+    {
+      tree_t a = make_tree(13, 60);
+      auto const expected = collect_keys(a);
+      tree_t b { std::move(a) };
+      CHECK(collect_keys(b) == expected);
+      CHECK(b.get_allocator().id == 13);
+      CHECK(a.empty());
+      CHECK_NOTHROW(verify_tree(b));
+    }
+    // Move construct with an equal allocator: steal path.
+    {
+      tree_t a = make_tree(14, 60);
+      auto const expected = collect_keys(a);
+      tree_t b { std::move(a), alloc_t { 14 } };
+      CHECK(collect_keys(b) == expected);
+      CHECK(b.get_allocator().id == 14);
+      CHECK(a.empty());
+      CHECK_NOTHROW(verify_tree(b));
+    }
+    // Move construct with an unequal allocator: element-wise move path.
+    {
+      tree_t a = make_tree(15, 60);
+      auto const expected = collect_keys(a);
+      tree_t b { std::move(a), alloc_t { 16 } };
+      CHECK(collect_keys(b) == expected);
+      CHECK(b.get_allocator().id == 16);
+      CHECK(a.empty());
+      CHECK_NOTHROW(verify_tree(b));
+    }
+    // Copy assign with equal allocators.
+    {
+      tree_t a = make_tree(20, 60);
+      tree_t b = make_tree(20, 20);
+      auto const expected = collect_keys(a);
+      b = a;
+      CHECK(collect_keys(b) == expected);
+      CHECK(b.get_allocator().id == 20);
+      CHECK_NOTHROW(verify_tree(b));
+    }
+    // Copy assign with unequal allocators: only POCCA replaces b's allocator.
+    {
+      tree_t a = make_tree(21, 60);
+      tree_t b = make_tree(22, 20);
+      auto const expected = collect_keys(a);
+      b = a;
+      CHECK(collect_keys(b) == expected);
+      CHECK(b.get_allocator().id == (Pocca ? 21 : 22));
+      CHECK_NOTHROW(verify_tree(b));
+    }
+    // Self copy assign.
+    {
+      tree_t a = make_tree(23, 30);
+      auto const expected = collect_keys(a);
+      tree_t &alias = a;
+      a = alias;
+      CHECK(collect_keys(a) == expected);
+      CHECK_NOTHROW(verify_tree(a));
+    }
+    // Move assign with equal allocators.
+    {
+      tree_t a = make_tree(30, 60);
+      auto const expected = collect_keys(a);
+      tree_t b = make_tree(30, 20);
+      b = std::move(a);
+      CHECK(collect_keys(b) == expected);
+      CHECK(b.get_allocator().id == 30);
+      CHECK(a.empty());
+      CHECK_NOTHROW(verify_tree(b));
+      CHECK_NOTHROW(verify_tree(a));
+    }
+    // Move assign with unequal allocators: only POCMA replaces b's allocator.
+    {
+      tree_t a = make_tree(31, 60);
+      auto const expected = collect_keys(a);
+      tree_t b = make_tree(32, 20);
+      b = std::move(a);
+      CHECK(collect_keys(b) == expected);
+      CHECK(b.get_allocator().id == (Pocma ? 31 : 32));
+      CHECK(a.empty());
+      CHECK_NOTHROW(verify_tree(b));
+      CHECK_NOTHROW(verify_tree(a));
+    }
+    // Self move assign.
+    {
+      tree_t a = make_tree(33, 30);
+      auto const expected = collect_keys(a);
+      tree_t &alias = a;
+      a = std::move(alias);
+      CHECK(collect_keys(a) == expected);
+      CHECK_NOTHROW(verify_tree(a));
+    }
+    // Swap: POPS false requires equal allocators, POPS true exchanges them.
+    {
+      tree_t a = make_tree(40, 60);
+      tree_t b = make_tree(Pocs ? 41 : 40, 25);
+      auto const expected_a = collect_keys(a);
+      auto const expected_b = collect_keys(b);
+      a.swap(b);
+      CHECK(collect_keys(a) == expected_b);
+      CHECK(collect_keys(b) == expected_a);
+      CHECK(a.get_allocator().id == (Pocs ? 41 : 40));
+      CHECK(b.get_allocator().id == 40);
+      CHECK_NOTHROW(verify_tree(a));
+      CHECK_NOTHROW(verify_tree(b));
+      a.swap(a);
+      CHECK(collect_keys(a) == expected_b);
+    }
+    // Empty containers.
+    {
+      tree_t a { alloc_t { 50 } };
+      tree_t b { std::move(a) };
+      CHECK(b.empty());
+      tree_t c { std::move(a), alloc_t { 51 } };
+      CHECK(c.empty());
+      tree_t d { alloc_t { 52 } };
+      (void) d.insert(1);
+      d = std::move(c);
+      CHECK(d.empty());
+      CHECK(d.get_allocator().id == (Pocma ? 51 : 52));
+      CHECK_NOTHROW(verify_tree(d));
+    }
+  }
+  CHECK(copy_move_alloc_state::bad_deallocs == 0);
+  CHECK(copy_move_alloc_state::live_blocks == 0);
+}
+
+void test_copy_move_allocator_propagation()
+{
+  SECTION("copy/move: allocator propagation matrix");
+
+  using bt  = btree_set_traits<int>;
+  using bpt = bplus_tree_set_traits<int>;
+
+  run_copy_move_allocator_case<bt, false, false, false, false>();
+  run_copy_move_allocator_case<bt, true, true, true, false>();
+  run_copy_move_allocator_case<bt, false, true, false, false>();
+  run_copy_move_allocator_case<bt, true, false, true, false>();
+  run_copy_move_allocator_case<bt, false, false, false, true>();
+  run_copy_move_allocator_case<bt, true, true, true, true>();
+
+  run_copy_move_allocator_case<bpt, false, false, false, false>();
+  run_copy_move_allocator_case<bpt, true, true, true, false>();
+  run_copy_move_allocator_case<bpt, false, true, false, false>();
+  run_copy_move_allocator_case<bpt, true, false, true, false>();
+  run_copy_move_allocator_case<bpt, false, false, false, true>();
+  run_copy_move_allocator_case<bpt, true, true, true, true>();
+}
+
+struct throw_value_stats
+{
+  static inline int live          = 0;
+  static inline int copies        = 0;
+  static inline int moves         = 0;
+  static inline int throw_on_copy = -1;
+  static inline int throw_on_move = -1;
+
+  static void reset() noexcept
+  {
+    live = copies = moves = 0;
+    throw_on_copy = throw_on_move = -1;
+  }
+};
+
+struct copy_throw_value
+{
+  int value = 0;
+
+  copy_throw_value() { ++throw_value_stats::live; }
+  explicit copy_throw_value(int v)
+      : value { v }
+  {
+    ++throw_value_stats::live;
+  }
+
+  copy_throw_value(copy_throw_value const &other)
+      : value { other.value }
+  {
+    if (throw_value_stats::throw_on_copy >= 0 && throw_value_stats::copies == throw_value_stats::throw_on_copy) {
+      ++throw_value_stats::copies;
+      throw_value_stats::throw_on_copy = -1;
+      throw std::runtime_error("copy_throw_value");
+    }
+    ++throw_value_stats::copies;
+    ++throw_value_stats::live;
+  }
+
+  copy_throw_value(copy_throw_value &&other) noexcept
+      : value { other.value }
+  {
+    ++throw_value_stats::live;
+  }
+
+  copy_throw_value &operator= (copy_throw_value const &) = default;
+  copy_throw_value &operator= (copy_throw_value &&) = default;
+  ~copy_throw_value() { --throw_value_stats::live; }
+
+  friend bool operator< (copy_throw_value const &lhs, copy_throw_value const &rhs) noexcept
+  {
+    return lhs.value < rhs.value;
+  }
+};
+
+struct move_throw_value
+{
+  int value = 0;
+
+  move_throw_value() { ++throw_value_stats::live; }
+  explicit move_throw_value(int v)
+      : value { v }
+  {
+    ++throw_value_stats::live;
+  }
+
+  move_throw_value(move_throw_value const &other) noexcept
+      : value { other.value }
+  {
+    ++throw_value_stats::live;
+  }
+
+  move_throw_value(move_throw_value &&other)
+      : value { other.value }
+  {
+    if (throw_value_stats::throw_on_move >= 0 && throw_value_stats::moves == throw_value_stats::throw_on_move) {
+      ++throw_value_stats::moves;
+      throw_value_stats::throw_on_move = -1;
+      throw std::runtime_error("move_throw_value");
+    }
+    ++throw_value_stats::moves;
+    ++throw_value_stats::live;
+  }
+
+  move_throw_value &operator= (move_throw_value const &) = default;
+  move_throw_value &operator= (move_throw_value &&) = default;
+  ~move_throw_value() { --throw_value_stats::live; }
+
+  friend bool operator< (move_throw_value const &lhs, move_throw_value const &rhs) noexcept
+  {
+    return lhs.value < rhs.value;
+  }
+};
+
+template <class Traits, bool Pocca, bool Pocma, bool Pocs, bool AlwaysEqual>
+void run_copy_throw_case()
+{
+  using alloc_t = copy_move_test_allocator<typename Traits::value_type, Pocca, Pocma, Pocs, AlwaysEqual>;
+  using tree_t  = btree<Traits, 4, std::less<typename Traits::key_type>, alloc_t>;
+
+  auto make_tree = [](int alloc_id, int count) {
+    tree_t t { alloc_t { alloc_id } };
+    for (int i = 0; i < count; ++i) (void) t.emplace(copy_throw_value { i * 3 + 1 });
+    return t;
+  };
+  auto keys_of = [](tree_t const &t) {
+    std::vector<int> keys;
+    for (auto const &value : t) keys.push_back(value.value);
+    return keys;
+  };
+
+  copy_move_alloc_state::reset();
+  throw_value_stats::reset();
+
+  // Copy construction failure leaves the source intact and cleans the partial copy.
+  {
+    tree_t source = make_tree(1, 48);
+    auto const expected = keys_of(source);
+    int const base_live = throw_value_stats::live;
+    for (int k : { 0, 1, 5, 17, 40 }) {
+      throw_value_stats::copies = 0;
+      throw_value_stats::throw_on_copy = k;
+      bool threw = false;
+      try {
+        tree_t copy { source };
+        (void) copy;
+      } catch (std::runtime_error const &) {
+        threw = true;
+      }
+      throw_value_stats::throw_on_copy = -1;
+      CHECK(threw);
+      CHECK(throw_value_stats::live == base_live);
+      CHECK(keys_of(source) == expected);
+      CHECK_NOTHROW(verify_tree(source));
+    }
+    throw_value_stats::copies = 0;
+    {
+      tree_t copy { source };
+      CHECK(keys_of(copy) == expected);
+      CHECK_NOTHROW(verify_tree(copy));
+    }
+    CHECK(throw_value_stats::live == base_live);
+  }
+  CHECK(throw_value_stats::live == 0);
+
+  // Copy assignment failure constructs the temporary first, so the destination is untouched.
+  {
+    tree_t source = make_tree(1, 48);
+    tree_t dest   = make_tree(2, 20);
+    auto const source_keys = keys_of(source);
+    auto const dest_keys   = keys_of(dest);
+    int const base_live = throw_value_stats::live;
+    for (int k : { 0, 7, 25, 47 }) {
+      throw_value_stats::copies = 0;
+      throw_value_stats::throw_on_copy = k;
+      bool threw = false;
+      try {
+        dest = source;
+      } catch (std::runtime_error const &) {
+        threw = true;
+      }
+      throw_value_stats::throw_on_copy = -1;
+      CHECK(threw);
+      CHECK(throw_value_stats::live == base_live);
+      CHECK(keys_of(source) == source_keys);
+      CHECK(keys_of(dest) == dest_keys);
+      CHECK_NOTHROW(verify_tree(dest));
+    }
+    throw_value_stats::copies = 0;
+    dest = source;
+    CHECK(keys_of(dest) == source_keys);
+    CHECK_NOTHROW(verify_tree(dest));
+  }
+  CHECK(throw_value_stats::live == 0);
+
+  CHECK(copy_move_alloc_state::bad_deallocs == 0);
+  CHECK(copy_move_alloc_state::live_blocks == 0);
+}
+
+template <class Traits>
+void run_move_throw_case()
+{
+  using alloc_t = copy_move_test_allocator<typename Traits::value_type, false, false, false, false>;
+  using tree_t  = btree<Traits, 4, std::less<typename Traits::key_type>, alloc_t>;
+
+  auto make_tree = [](int alloc_id, int count) {
+    tree_t t { alloc_t { alloc_id } };
+    for (int i = 0; i < count; ++i) (void) t.emplace(move_throw_value { i * 3 + 1 });
+    return t;
+  };
+  auto keys_of = [](tree_t const &t) {
+    std::vector<int> keys;
+    for (auto const &value : t) keys.push_back(value.value);
+    return keys;
+  };
+
+  copy_move_alloc_state::reset();
+  throw_value_stats::reset();
+
+  // Move construction with an unequal allocator moves element-wise; a throwing
+  // move cleans both the partial destination and the cleared source.
+  for (int k : { 0, 1, 5, 17, 40 }) {
+    tree_t source = make_tree(1, 48);
+    throw_value_stats::moves = 0;
+    throw_value_stats::throw_on_move = k;
+    bool threw = false;
+    try {
+      tree_t dest { std::move(source), alloc_t { 2 } };
+      (void) dest;
+    } catch (std::runtime_error const &) {
+      threw = true;
+    }
+    throw_value_stats::throw_on_move = -1;
+    CHECK(threw);
+    CHECK(throw_value_stats::live == 0);
+    CHECK(source.empty());
+    CHECK_NOTHROW(verify_tree(source));
+  }
+  {
+    tree_t source = make_tree(1, 48);
+    auto const expected = keys_of(source);
+    tree_t dest { std::move(source), alloc_t { 2 } };
+    CHECK(keys_of(dest) == expected);
+    CHECK(source.empty());
+    CHECK(dest.get_allocator().id == 2);
+    CHECK_NOTHROW(verify_tree(dest));
+  }
+  CHECK(throw_value_stats::live == 0);
+
+  // An equal allocator steals the node graph without invoking any element move.
+  {
+    tree_t source = make_tree(1, 48);
+    auto const expected = keys_of(source);
+    throw_value_stats::moves = 0;
+    throw_value_stats::throw_on_move = 0;
+    bool threw = false;
+    try {
+      tree_t dest { std::move(source), alloc_t { 1 } };
+      CHECK(keys_of(dest) == expected);
+      CHECK(source.empty());
+      CHECK_NOTHROW(verify_tree(dest));
+    } catch (...) {
+      threw = true;
+    }
+    throw_value_stats::throw_on_move = -1;
+    CHECK(!threw);
+    CHECK(throw_value_stats::moves == 0);
+  }
+  CHECK(throw_value_stats::live == 0);
+
+  // Move assignment with an unequal allocator: failure leaves the destination intact.
+  for (int k : { 0, 1, 7, 23, 44 }) {
+    tree_t source = make_tree(1, 48);
+    int const source_live = throw_value_stats::live;
+    tree_t dest = make_tree(2, 20);
+    int const total_live = throw_value_stats::live;
+    auto const dest_keys = keys_of(dest);
+    throw_value_stats::moves = 0;
+    throw_value_stats::throw_on_move = k;
+    bool threw = false;
+    try {
+      dest = std::move(source);
+    } catch (std::runtime_error const &) {
+      threw = true;
+    }
+    throw_value_stats::throw_on_move = -1;
+    CHECK(threw);
+    CHECK(throw_value_stats::live == total_live - source_live);
+    CHECK(source.empty());
+    CHECK(keys_of(dest) == dest_keys);
+    CHECK_NOTHROW(verify_tree(dest));
+    CHECK_NOTHROW(verify_tree(source));
+  }
+  {
+    tree_t source = make_tree(1, 48);
+    tree_t dest   = make_tree(2, 20);
+    auto const expected = keys_of(source);
+    dest = std::move(source);
+    CHECK(keys_of(dest) == expected);
+    CHECK(source.empty());
+    CHECK(dest.get_allocator().id == 2);
+    CHECK_NOTHROW(verify_tree(dest));
+  }
+  CHECK(throw_value_stats::live == 0);
+
+  CHECK(copy_move_alloc_state::bad_deallocs == 0);
+  CHECK(copy_move_alloc_state::live_blocks == 0);
+}
+
+void test_copy_move_exception_safety()
+{
+  SECTION("copy/move: exception safety and allocator cleanup");
+
+  run_copy_throw_case<btree_set_traits<copy_throw_value>, false, false, false, false>();
+  run_copy_throw_case<btree_set_traits<copy_throw_value>, true, true, true, false>();
+  run_copy_throw_case<bplus_tree_set_traits<copy_throw_value>, false, false, false, false>();
+
+  run_move_throw_case<btree_set_traits<move_throw_value>>();
+  run_move_throw_case<bplus_tree_set_traits<move_throw_value>>();
+
+  // POCMA move assignment steals nodes without moving elements even with unequal ids.
+  {
+    using traits  = btree_set_traits<move_throw_value>;
+    using alloc_t = copy_move_test_allocator<move_throw_value, false, true, false, false>;
+    using tree_t  = btree<traits, 4, std::less<move_throw_value>, alloc_t>;
+    copy_move_alloc_state::reset();
+    throw_value_stats::reset();
+    {
+      tree_t source { alloc_t { 1 } };
+      for (int i = 0; i < 30; ++i) (void) source.emplace(move_throw_value { i });
+      tree_t dest { alloc_t { 2 } };
+      (void) dest.emplace(move_throw_value { 100 });
+      int const live_before = throw_value_stats::live;
+      throw_value_stats::moves = 0;
+      throw_value_stats::throw_on_move = 0;
+      bool threw = false;
+      try {
+        dest = std::move(source);
+        CHECK(dest.get_allocator().id == 1);
+        CHECK(dest.size() == 30);
+        CHECK(source.empty());
+        CHECK_NOTHROW(verify_tree(dest));
+      } catch (...) {
+        threw = true;
+      }
+      throw_value_stats::throw_on_move = -1;
+      CHECK(!threw);
+      CHECK(throw_value_stats::moves == 0);
+      CHECK(throw_value_stats::live == live_before - 1);
+    }
+    CHECK(throw_value_stats::live == 0);
+    CHECK(copy_move_alloc_state::bad_deallocs == 0);
+    CHECK(copy_move_alloc_state::live_blocks == 0);
+  }
+}
+
+void test_copy_move_flat_move_only_key()
+{
+  SECTION("copy/move: flat map with move-only key and unequal allocator");
+
+  using traits  = btree_map_traits<move_only_key, int, btree_map_value_type_kind::std_flat_map>;
+  using alloc_t = copy_move_test_allocator<std::pair<move_only_key, int>, false, false, false, false>;
+  using tree_t  = btree<traits, 4, std::less<move_only_key>, alloc_t>;
+
+  copy_move_alloc_state::reset();
+  {
+    tree_t source { alloc_t { 1 } };
+    for (int i = 0; i < 40; ++i) (void) source.emplace(move_only_key(i * 2), i);
+
+    tree_t moved { std::move(source), alloc_t { 2 } };
+    CHECK(source.empty());
+    CHECK(moved.size() == 40);
+    CHECK(moved.get_allocator().id == 2);
+    int count = 0;
+    int sum   = 0;
+    for (auto entry : moved) {
+      ++count;
+      sum += entry.second;
+    }
+    CHECK(count == 40);
+    CHECK(sum == 39 * 40 / 2);
+    CHECK_NOTHROW(verify_tree(moved));
+
+    tree_t assigned { alloc_t { 3 } };
+    (void) assigned.emplace(move_only_key(100), 1);
+    assigned = std::move(moved);
+    CHECK(moved.empty());
+    CHECK(assigned.size() == 40);
+    CHECK(assigned.get_allocator().id == 3);
+    CHECK_NOTHROW(verify_tree(assigned));
+  }
+  CHECK(copy_move_alloc_state::bad_deallocs == 0);
+  CHECK(copy_move_alloc_state::live_blocks == 0);
+}
+
+template <class Container>
+consteval bool facade_default_special_members_are_noexcept()
+{
+  static_assert(std::is_default_constructible_v<Container>);
+  static_assert(std::is_copy_constructible_v<Container>);
+  static_assert(std::is_copy_assignable_v<Container>);
+  static_assert(std::is_move_constructible_v<Container>);
+  static_assert(std::is_move_assignable_v<Container>);
+  static_assert(std::is_nothrow_move_constructible_v<Container>);
+  static_assert(std::is_nothrow_move_assignable_v<Container>);
+  static_assert(noexcept(std::declval<Container &>().swap(std::declval<Container &>())));
+  return true;
+}
+
+template <class Container>
+void run_facade_inherited_constructor_case()
+{
+  using traits     = typename Container::traits_type;
+  using alloc_type = typename Container::allocator_type;
+  using value_type = typename Container::value_type;
+
+  static_assert(std::is_constructible_v<Container, std::less<int>>);
+  static_assert(!std::is_convertible_v<std::less<int>, Container>);
+  static_assert(std::is_constructible_v<Container, alloc_type>);
+  static_assert(!std::is_convertible_v<alloc_type, Container>);
+  using value_iterator = typename std::vector<value_type>::iterator;
+  static_assert(std::is_constructible_v<Container, Container const &, alloc_type const &>);
+  static_assert(std::is_constructible_v<Container, Container &&, alloc_type const &>);
+  static_assert(std::is_constructible_v<Container, value_iterator, value_iterator>);
+  static_assert(std::is_constructible_v<Container, std::initializer_list<value_type>>);
+
+  std::vector<value_type> source;
+  for (int key : { 5, 1, 4, 2, 3 }) source.push_back(make_value<Container>(key));
+  auto const expected = std::vector<int> { 1, 2, 3, 4, 5 };
+
+  copy_move_alloc_state::reset();
+  {
+    Container a { alloc_type { 1 } };
+    (void) a.insert(source.begin(), source.end());
+    CHECK(collect_keys(a) == expected);
+    CHECK(a.get_allocator().id == 1);
+    CHECK_NOTHROW(verify_tree(a));
+
+    Container b { a };
+    CHECK(collect_keys(a) == expected);
+    CHECK(collect_keys(b) == expected);
+    CHECK(b.get_allocator().id == 1);
+    CHECK_NOTHROW(verify_tree(a));
+    CHECK_NOTHROW(verify_tree(b));
+
+    Container c { a, alloc_type { 2 } };
+    CHECK(collect_keys(c) == expected);
+    CHECK(c.get_allocator().id == 2);
+    CHECK_NOTHROW(verify_tree(c));
+
+    Container d { std::move(c) };
+    CHECK(collect_keys(d) == expected);
+    CHECK(d.get_allocator().id == 2);
+    CHECK(c.empty());
+    CHECK_NOTHROW(verify_tree(d));
+    CHECK_NOTHROW(verify_tree(c));
+
+    Container e { std::move(d), alloc_type { 2 } };
+    CHECK(collect_keys(e) == expected);
+    CHECK(e.get_allocator().id == 2);
+    CHECK(d.empty());
+    CHECK_NOTHROW(verify_tree(e));
+
+    Container f { std::move(e), alloc_type { 3 } };
+    CHECK(collect_keys(f) == expected);
+    CHECK(f.get_allocator().id == 3);
+    CHECK(e.empty());
+    CHECK_NOTHROW(verify_tree(f));
+    CHECK_NOTHROW(verify_tree(e));
+
+    Container g { std::less<int> {} };
+    CHECK(g.empty());
+    CHECK_NOTHROW(verify_tree(g));
+
+    Container h { std::less<int> {}, alloc_type { 4 } };
+    CHECK(h.empty());
+    CHECK(h.get_allocator().id == 4);
+    CHECK_NOTHROW(verify_tree(h));
+
+    Container i { source.begin(), source.end(), alloc_type { 5 } };
+    CHECK(collect_keys(i) == expected);
+    CHECK(i.get_allocator().id == 5);
+    CHECK_NOTHROW(verify_tree(i));
+
+    Container j { source.begin(), source.end(), std::less<int> {}, alloc_type { 6 } };
+    CHECK(collect_keys(j) == expected);
+    CHECK(j.get_allocator().id == 6);
+    CHECK_NOTHROW(verify_tree(j));
+
+    if constexpr (traits::is_map) {
+      Container l { { { 4, 40 }, { 2, 20 } }, alloc_type { 7 } };
+      CHECK(collect_keys(l) == (std::vector<int> { 2, 4 }));
+      CHECK(l.get_allocator().id == 7);
+      CHECK_NOTHROW(verify_tree(l));
+    } else {
+      Container l { { 4, 2 }, alloc_type { 7 } };
+      CHECK(collect_keys(l) == (std::vector<int> { 2, 4 }));
+      CHECK(l.get_allocator().id == 7);
+      CHECK_NOTHROW(verify_tree(l));
+    }
+
+#ifdef __cpp_lib_containers_ranges
+    Container r { std::from_range, source, alloc_type { 8 } };
+    CHECK(collect_keys(r) == expected);
+    CHECK(r.get_allocator().id == 8);
+    CHECK_NOTHROW(verify_tree(r));
+#endif
+
+    Container m { alloc_type { 9 } };
+    (void) m.insert(make_value<Container>(99));
+    m = a;
+    CHECK(collect_keys(m) == expected);
+    CHECK(m.get_allocator().id == 9);
+    CHECK_NOTHROW(verify_tree(m));
+
+    m = std::move(f);
+    CHECK(collect_keys(m) == expected);
+    CHECK(m.get_allocator().id == 9);
+    CHECK(f.empty());
+    CHECK_NOTHROW(verify_tree(m));
+    CHECK_NOTHROW(verify_tree(f));
+
+    if constexpr (traits::is_map) m = { { 3, 30 }, { 1, 10 } };
+    else m = { 3, 1 };
+    CHECK(m.get_allocator().id == 9);
+    CHECK(collect_keys(m) == (std::vector<int> { 1, 3 }));
+    CHECK_NOTHROW(verify_tree(m));
+
+    Container s1 { alloc_type { 10 } };
+    Container s2 { alloc_type { 10 } };
+    (void) s1.insert(source.begin(), source.end());
+    s1.swap(s2);
+    CHECK(s1.empty());
+    CHECK(collect_keys(s2) == expected);
+    CHECK_NOTHROW(verify_tree(s1));
+    CHECK_NOTHROW(verify_tree(s2));
+  }
+  CHECK(copy_move_alloc_state::bad_deallocs == 0);
+  CHECK(copy_move_alloc_state::live_blocks == 0);
+}
+
+void test_facade_inherited_constructors()
+{
+  SECTION("facades: inherited constructors and implicit special members");
+
+  static_assert(facade_default_special_members_are_noexcept<btree_set<int>>());
+  static_assert(facade_default_special_members_are_noexcept<btree_multiset<int>>());
+  static_assert(facade_default_special_members_are_noexcept<bplus_tree_set<int>>());
+  static_assert(facade_default_special_members_are_noexcept<bplus_tree_multiset<int>>());
+  static_assert(facade_default_special_members_are_noexcept<bstar_tree_set<int>>());
+  static_assert(facade_default_special_members_are_noexcept<bstar_tree_multiset<int>>());
+  static_assert(facade_default_special_members_are_noexcept<bstarplus_tree_set<int>>());
+  static_assert(facade_default_special_members_are_noexcept<bstarplus_tree_multiset<int>>());
+  static_assert(facade_default_special_members_are_noexcept<btree_map<int, int>>());
+  static_assert(facade_default_special_members_are_noexcept<btree_multimap<int, int>>());
+  static_assert(facade_default_special_members_are_noexcept<bplus_tree_map<int, int>>());
+  static_assert(facade_default_special_members_are_noexcept<bplus_tree_multimap<int, int>>());
+  static_assert(facade_default_special_members_are_noexcept<bstar_tree_map<int, int>>());
+  static_assert(facade_default_special_members_are_noexcept<bstar_tree_multimap<int, int>>());
+  static_assert(facade_default_special_members_are_noexcept<bstarplus_tree_map<int, int>>());
+  static_assert(facade_default_special_members_are_noexcept<bstarplus_tree_multimap<int, int>>());
+
+  using set_alloc = copy_move_test_allocator<int, false, false, false, false>;
+  using map_alloc = copy_move_test_allocator<std::pair<int const, int>, false, false, false, false>;
+
+  run_facade_inherited_constructor_case<btree_set<int, 4, std::less<int>, set_alloc>>();
+  run_facade_inherited_constructor_case<btree_multiset<int, 4, std::less<int>, set_alloc>>();
+  run_facade_inherited_constructor_case<bplus_tree_set<int, 4, std::less<int>, set_alloc>>();
+  run_facade_inherited_constructor_case<bplus_tree_multiset<int, 4, std::less<int>, set_alloc>>();
+  run_facade_inherited_constructor_case<bstar_tree_set<int, 4, std::less<int>, set_alloc>>();
+  run_facade_inherited_constructor_case<bstar_tree_multiset<int, 4, std::less<int>, set_alloc>>();
+  run_facade_inherited_constructor_case<bstarplus_tree_set<int, 4, std::less<int>, set_alloc>>();
+  run_facade_inherited_constructor_case<bstarplus_tree_multiset<int, 4, std::less<int>, set_alloc>>();
+  run_facade_inherited_constructor_case<btree_map<int, int, 4, std::less<int>, map_alloc>>();
+  run_facade_inherited_constructor_case<btree_multimap<int, int, 4, std::less<int>, map_alloc>>();
+  run_facade_inherited_constructor_case<bplus_tree_map<int, int, 4, std::less<int>, map_alloc>>();
+  run_facade_inherited_constructor_case<bplus_tree_multimap<int, int, 4, std::less<int>, map_alloc>>();
+  run_facade_inherited_constructor_case<bstar_tree_map<int, int, 4, std::less<int>, map_alloc>>();
+  run_facade_inherited_constructor_case<bstar_tree_multimap<int, int, 4, std::less<int>, map_alloc>>();
+  run_facade_inherited_constructor_case<bstarplus_tree_map<int, int, 4, std::less<int>, map_alloc>>();
+  run_facade_inherited_constructor_case<bstarplus_tree_multimap<int, int, 4, std::less<int>, map_alloc>>();
+}
+
 } // namespace
 
 int main()
@@ -4525,6 +5527,12 @@ int main()
   test_erase_bplus_strong_exception_safety();
   test_erase_matrix();
   test_erase_constexpr();
+
+  test_copy_move_api_and_ilist();
+  test_copy_move_allocator_propagation();
+  test_copy_move_exception_safety();
+  test_copy_move_flat_move_only_key();
+  test_facade_inherited_constructors();
 
   std::printf("\n===============================\n");
   std::printf("PASS: %d   FAIL: %d\n", g_pass, g_fail);

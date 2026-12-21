@@ -105,128 +105,14 @@ public:
   using typename base::value_compare;
   using typename base::value_type;
 
-  // Constructors forward to the engine; the derived class adds no data members.
-  constexpr bstar_tree_set()                                   = default;
-  constexpr ~bstar_tree_set()                                  = default;
-  constexpr bstar_tree_set &operator= (bstar_tree_set const &) = default;
-  constexpr bstar_tree_set &operator= (bstar_tree_set &&)      = default;
-  constexpr bstar_tree_set(bstar_tree_set &&)                  = default;
-  constexpr bstar_tree_set(bstar_tree_set const &other)
-      : base { other, std::allocator_traits<allocator_type>::select_on_container_copy_construction(other.get_allocator()) }
-  {
-  }
-
-  constexpr explicit bstar_tree_set(allocator_type const &alloc)
-      : base { alloc }
-  {
-  }
-
-  constexpr bstar_tree_set(bstar_tree_set const &other, allocator_type const &alloc)
-      : base { other, alloc }
-  {
-  }
-
-  constexpr bstar_tree_set(bstar_tree_set &&other, allocator_type const &alloc)
-      : base { std::move(other), alloc }
-  {
-  }
-
-  constexpr explicit bstar_tree_set(key_compare const &comp)
-      : base { comp, allocator_type {} }
-  {
-  }
-
-  constexpr explicit bstar_tree_set(key_compare const &comp, allocator_type const &alloc)
-      : base { comp, alloc }
-  {
-  }
-
-  template <std::input_iterator InputIt>
-  constexpr bstar_tree_set(InputIt first, InputIt last)
-      : base { key_compare {}, allocator_type {} }
-  {
-    this->insert(first, last);
-  }
-
-  template <std::input_iterator InputIt>
-  constexpr bstar_tree_set(InputIt first, InputIt last, key_compare const &comp)
-      : base { comp, allocator_type {} }
-  {
-    this->insert(first, last);
-  }
-
-  template <std::input_iterator InputIt>
-  constexpr bstar_tree_set(InputIt first, InputIt last, allocator_type const &alloc)
-      : base { alloc }
-  {
-    this->insert(first, last);
-  }
-
-  template <std::input_iterator InputIt>
-  constexpr bstar_tree_set(InputIt first, InputIt last, key_compare const &comp, allocator_type const &alloc)
-      : base { comp, alloc }
-  {
-    this->insert(first, last);
-  }
-
-  constexpr bstar_tree_set(std::initializer_list<value_type> ilist)
-      : base { key_compare {}, allocator_type {} }
-  {
-    this->insert(ilist.begin(), ilist.end());
-  }
-
-  constexpr bstar_tree_set(std::initializer_list<value_type> ilist, key_compare const &comp)
-      : base { comp, allocator_type {} }
-  {
-    this->insert(ilist.begin(), ilist.end());
-  }
-
-  constexpr bstar_tree_set(std::initializer_list<value_type> ilist, allocator_type const &alloc)
-      : base { alloc }
-  {
-    this->insert(ilist.begin(), ilist.end());
-  }
-
-  constexpr bstar_tree_set(std::initializer_list<value_type> ilist, key_compare const &comp, allocator_type const &alloc)
-      : base { comp, alloc }
-  {
-    this->insert(ilist.begin(), ilist.end());
-  }
-
-#ifdef __cpp_lib_containers_ranges
-  template <containers_detail::container_compatible_range<value_type> Rng>
-  constexpr bstar_tree_set(std::from_range_t, Rng &&rng)
-      : base { key_compare {}, allocator_type {} }
-  {
-    this->insert_range(std::forward<Rng>(rng));
-  }
-
-  template <containers_detail::container_compatible_range<value_type> Rng>
-  constexpr bstar_tree_set(std::from_range_t, Rng &&rng, key_compare const &comp)
-      : base { comp, allocator_type {} }
-  {
-    this->insert_range(std::forward<Rng>(rng));
-  }
-
-  template <containers_detail::container_compatible_range<value_type> Rng>
-  constexpr bstar_tree_set(std::from_range_t, Rng &&rng, allocator_type const &alloc)
-      : base { alloc }
-  {
-    this->insert_range(std::forward<Rng>(rng));
-  }
-
-  template <containers_detail::container_compatible_range<value_type> Rng>
-  constexpr bstar_tree_set(std::from_range_t, Rng &&rng, key_compare const &comp, allocator_type const &alloc)
-      : base { comp, alloc }
-  {
-    this->insert_range(std::forward<Rng>(rng));
-  }
-#endif
+  // The engine owns all state, so inherit its non-special constructors; the
+  // implicit copy/move members delegate to the engine's special members, which
+  // already handle SOCCC and allocator propagation.
+  using base::base;
 
   constexpr bstar_tree_set &operator= (std::initializer_list<value_type> ilist)
   {
-    this->clear();
-    this->insert(ilist.begin(), ilist.end());
+    base::operator=(ilist);
     return *this;
   }
 
@@ -316,128 +202,14 @@ public:
   using typename base::value_compare;
   using typename base::value_type;
 
-  constexpr bstar_tree_multiset()                                        = default;
-  constexpr ~bstar_tree_multiset()                                       = default;
-  constexpr bstar_tree_multiset &operator= (bstar_tree_multiset const &) = default;
-  constexpr bstar_tree_multiset &operator= (bstar_tree_multiset &&)      = default;
-  constexpr bstar_tree_multiset(bstar_tree_multiset &&)                  = default;
-
-  constexpr bstar_tree_multiset(bstar_tree_multiset const &other)
-      : base { other, std::allocator_traits<allocator_type>::select_on_container_copy_construction(other.get_allocator()) }
-  {
-  }
-
-  constexpr explicit bstar_tree_multiset(allocator_type const &alloc)
-      : base { alloc }
-  {
-  }
-
-  constexpr bstar_tree_multiset(bstar_tree_multiset const &other, allocator_type const &alloc)
-      : base { other, alloc }
-  {
-  }
-
-  constexpr bstar_tree_multiset(bstar_tree_multiset &&other, allocator_type const &alloc)
-      : base { std::move(other), alloc }
-  {
-  }
-
-  constexpr explicit bstar_tree_multiset(key_compare const &comp)
-      : base { comp, allocator_type {} }
-  {
-  }
-
-  constexpr explicit bstar_tree_multiset(key_compare const &comp, allocator_type const &alloc)
-      : base { comp, alloc }
-  {
-  }
-
-  template <std::input_iterator InputIt>
-  constexpr bstar_tree_multiset(InputIt first, InputIt last)
-      : base { key_compare {}, allocator_type {} }
-  {
-    this->insert(first, last);
-  }
-
-  template <std::input_iterator InputIt>
-  constexpr bstar_tree_multiset(InputIt first, InputIt last, key_compare const &comp)
-      : base { comp, allocator_type {} }
-  {
-    this->insert(first, last);
-  }
-
-  template <std::input_iterator InputIt>
-  constexpr bstar_tree_multiset(InputIt first, InputIt last, allocator_type const &alloc)
-      : base { alloc }
-  {
-    this->insert(first, last);
-  }
-
-  template <std::input_iterator InputIt>
-  constexpr bstar_tree_multiset(InputIt first, InputIt last, key_compare const &comp, allocator_type const &alloc)
-      : base { comp, alloc }
-  {
-    this->insert(first, last);
-  }
-
-  constexpr bstar_tree_multiset(std::initializer_list<value_type> ilist)
-      : base { key_compare {}, allocator_type {} }
-  {
-    this->insert(ilist.begin(), ilist.end());
-  }
-
-  constexpr bstar_tree_multiset(std::initializer_list<value_type> ilist, key_compare const &comp)
-      : base { comp, allocator_type {} }
-  {
-    this->insert(ilist.begin(), ilist.end());
-  }
-
-  constexpr bstar_tree_multiset(std::initializer_list<value_type> ilist, allocator_type const &alloc)
-      : base { alloc }
-  {
-    this->insert(ilist.begin(), ilist.end());
-  }
-
-  constexpr bstar_tree_multiset(std::initializer_list<value_type> ilist, key_compare const &comp, allocator_type const &alloc)
-      : base { comp, alloc }
-  {
-    this->insert(ilist.begin(), ilist.end());
-  }
-
-#ifdef __cpp_lib_containers_ranges
-  template <containers_detail::container_compatible_range<value_type> Rng>
-  constexpr bstar_tree_multiset(std::from_range_t, Rng &&rng)
-      : base { key_compare {}, allocator_type {} }
-  {
-    this->insert_range(std::forward<Rng>(rng));
-  }
-
-  template <containers_detail::container_compatible_range<value_type> Rng>
-  constexpr bstar_tree_multiset(std::from_range_t, Rng &&rng, key_compare const &comp)
-      : base { comp, allocator_type {} }
-  {
-    this->insert_range(std::forward<Rng>(rng));
-  }
-
-  template <containers_detail::container_compatible_range<value_type> Rng>
-  constexpr bstar_tree_multiset(std::from_range_t, Rng &&rng, allocator_type const &alloc)
-      : base { alloc }
-  {
-    this->insert_range(std::forward<Rng>(rng));
-  }
-
-  template <containers_detail::container_compatible_range<value_type> Rng>
-  constexpr bstar_tree_multiset(std::from_range_t, Rng &&rng, key_compare const &comp, allocator_type const &alloc)
-      : base { comp, alloc }
-  {
-    this->insert_range(std::forward<Rng>(rng));
-  }
-#endif
+  // The engine owns all state, so inherit its non-special constructors; the
+  // implicit copy/move members delegate to the engine's special members, which
+  // already handle SOCCC and allocator propagation.
+  using base::base;
 
   constexpr bstar_tree_multiset &operator= (std::initializer_list<value_type> ilist)
   {
-    this->clear();
-    this->insert(ilist.begin(), ilist.end());
+    base::operator=(ilist);
     return *this;
   }
 

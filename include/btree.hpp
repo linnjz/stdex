@@ -709,12 +709,6 @@ struct btree_node_access : Layout
     value_slots(node)[index].destroy_with_allocator(alloc);
   }
 
-  template <class Alloc, class... Args>
-  [[nodiscard]] static constexpr value_type &emplace_slot(Alloc &alloc, value_slot_type *slots, size_type index, Args &&...args)
-  {
-    return slots[index].construct_with_allocator(alloc, std::forward<Args>(args)...);
-  }
-
   template <class Alloc>
   static constexpr void destroy_slot(Alloc &alloc, value_slot_type *slots, size_type index) noexcept
   {
@@ -808,20 +802,6 @@ struct btree_node_access : Layout
   [[nodiscard]] static constexpr node_base const *child_at(internal_node const *node, size_type index) noexcept
   {
     return node->children[index];
-  }
-
-  template <class Leaf>
-  [[nodiscard]] static constexpr Leaf *next_leaf_node(Leaf *node) noexcept
-  requires (leaf_linked && std::is_same_v<std::remove_const_t<Leaf>, leaf_node>)
-  {
-    return node->next_leaf;
-  }
-
-  template <class Leaf>
-  [[nodiscard]] static constexpr Leaf *prev_leaf_node(Leaf *node) noexcept
-  requires (leaf_linked && std::is_same_v<std::remove_const_t<Leaf>, leaf_node>)
-  {
-    return node->prev_leaf;
   }
 
   /// @brief First leaf reached by always taking child 0.
@@ -1559,10 +1539,6 @@ public:
   [[nodiscard]] constexpr value_type &value() const;
 
 private:
-  template <class... Args>
-  constexpr void construct_(allocator_type const &alloc, Args &&...args);
-
-private:
   mutable union_storage<value_type> value_;
   [[no_unique_address]] allocator_type alloc_;
 };
@@ -1592,10 +1568,6 @@ public:
   [[nodiscard]] constexpr key_type &key() const;
   [[nodiscard]] constexpr mapped_type &mapped() const;
   [[nodiscard]] constexpr value_type &value() const;
-
-private:
-  template <class... Args>
-  constexpr void construct_(allocator_type const &alloc, Args &&...args);
 
 private:
   mutable union_storage<value_type> value_;
@@ -1803,17 +1775,18 @@ private:
   static constexpr bool is_pocs_v         = allocator_traits::propagate_on_container_swap::value;
   static constexpr bool is_always_equal_v = allocator_traits::is_always_equal::value;
 
-  ///< Sufficient condition for the split fast path: every value
-  ///< relocation is nothrow, and for B+ trees separator keys are both
-  ///< nothrow-movable and nothrow-copyable (a leaf split promotes a copy).
-  ///< Single-element insert does not read this; insert_slot_at_ selects its
-  ///< move/copy branch from the sharper `is_nothrow_*` traits directly.
-  static constexpr bool relocation_all_nothrow =
-      std::is_nothrow_move_constructible_v<value_type> &&
-      (node_policy::values_in_internal_nodes ||
-       (std::is_nothrow_move_constructible_v<key_type> && std::is_nothrow_copy_constructible_v<key_type>));
+  template <class Alloc>
+  [[nodiscard]] static consteval bool allocator_equality_is_nothrow_() noexcept
+  {
+    if constexpr (std::allocator_traits<Alloc>::is_always_equal::value) {
+      return true;
+    } else {
+      return noexcept(std::declval<Alloc const &>() == std::declval<Alloc const &>());
+    }
+  }
 
-  [[nodiscard]] static constexpr bool allocators_equal_(allocator_type const &lhs, allocator_type const &rhs) noexcept
+  [[nodiscard]] static constexpr bool allocators_equal_(allocator_type const &lhs, allocator_type const &rhs)
+      noexcept(allocator_equality_is_nothrow_<allocator_type>())
   {
     if constexpr (is_always_equal_v) {
       return true;
@@ -1978,17 +1951,183 @@ public:
   constexpr explicit btree(key_compare const &comp, allocator_type const &alloc = {}) : comp_ { comp } , alloc_ { alloc } {}
   constexpr ~btree() { clear(); }
 
-  // Declarations only for now: definitions arrive with the copy/move
-  // implementation. They suppress the implicit shallow copy that would
-  // double-free the node graph, but the type traits still report copy/move
-  // constructible until the definitions exist.
-  constexpr btree(btree const &other);
-  constexpr btree(btree const &other, std::type_identity_t<allocator_type> const &alloc);
-  constexpr btree(btree &&other) noexcept(std::is_nothrow_move_constructible_v<key_compare> && std::is_nothrow_move_constructible_v<allocator_type>);
-  constexpr btree(btree &&other, std::type_identity_t<allocator_type> const &alloc);
+  constexpr btree(btree const &other)
+      : comp_ { other.comp_ }
+      , alloc_ { allocator_traits::select_on_container_copy_construction(other.alloc_) }
+  {
+    copy_construct_from_(other);
+  }
 
-  constexpr btree &operator= (btree const &other);
-  constexpr btree &operator= (btree &&other) noexcept(allocator_traits::is_always_equal::value && std::is_nothrow_move_assignable_v<key_compare>);
+  constexpr btree(btree const &other, std::type_identity_t<allocator_type> const &alloc)
+      : comp_ { other.comp_ }
+      , alloc_ { alloc }
+  {
+    copy_construct_from_(other);
+  }
+
+  constexpr btree(btree &&other) noexcept(std::is_nothrow_move_constructible_v<key_compare> && std::is_nothrow_move_constructible_v<allocator_type>)
+      : comp_ { std::move(other.comp_) }
+      , alloc_ { std::move(other.alloc_) }
+  {
+    steal_nodes_from_(other);
+  }
+
+  constexpr btree(btree &&other, std::type_identity_t<allocator_type> const &alloc)
+      : comp_ { std::move(other.comp_) }
+      , alloc_ { alloc }
+  {
+    if (allocators_equal_(alloc_, other.alloc_)) {
+      steal_nodes_from_(other);
+    } else {
+      move_construct_from_(other);
+    }
+  }
+
+  template <std::input_iterator InputIt>
+  constexpr btree(InputIt first, InputIt last)
+      : comp_ {}
+      , alloc_ {}
+  {
+    construct_range_(first, last);
+  }
+
+  template <std::input_iterator InputIt>
+  constexpr btree(InputIt first, InputIt last, key_compare const &comp)
+      : comp_ { comp }
+      , alloc_ {}
+  {
+    construct_range_(first, last);
+  }
+
+  template <std::input_iterator InputIt>
+  constexpr btree(InputIt first, InputIt last, allocator_type const &alloc)
+      : comp_ {}
+      , alloc_ { alloc }
+  {
+    construct_range_(first, last);
+  }
+
+  template <std::input_iterator InputIt>
+  constexpr btree(InputIt first, InputIt last, key_compare const &comp, allocator_type const &alloc)
+      : comp_ { comp }
+      , alloc_ { alloc }
+  {
+    construct_range_(first, last);
+  }
+
+  constexpr btree(std::initializer_list<value_type> ilist)
+      : comp_ {}
+      , alloc_ {}
+  {
+    construct_range_(ilist.begin(), ilist.end());
+  }
+
+  constexpr btree(std::initializer_list<value_type> ilist, key_compare const &comp)
+      : comp_ { comp }
+      , alloc_ {}
+  {
+    construct_range_(ilist.begin(), ilist.end());
+  }
+
+  constexpr btree(std::initializer_list<value_type> ilist, allocator_type const &alloc)
+      : comp_ {}
+      , alloc_ { alloc }
+  {
+    construct_range_(ilist.begin(), ilist.end());
+  }
+
+  constexpr btree(std::initializer_list<value_type> ilist, key_compare const &comp, allocator_type const &alloc)
+      : comp_ { comp }
+      , alloc_ { alloc }
+  {
+    construct_range_(ilist.begin(), ilist.end());
+  }
+
+#ifdef __cpp_lib_containers_ranges
+  template <containers_detail::container_compatible_range<value_type> Rng>
+  constexpr btree(std::from_range_t, Rng &&rng)
+      : comp_ {}
+      , alloc_ {}
+  {
+    construct_range_(std::from_range, std::forward<Rng>(rng));
+  }
+
+  template <containers_detail::container_compatible_range<value_type> Rng>
+  constexpr btree(std::from_range_t, Rng &&rng, key_compare const &comp)
+      : comp_ { comp }
+      , alloc_ {}
+  {
+    construct_range_(std::from_range, std::forward<Rng>(rng));
+  }
+
+  template <containers_detail::container_compatible_range<value_type> Rng>
+  constexpr btree(std::from_range_t, Rng &&rng, allocator_type const &alloc)
+      : comp_ {}
+      , alloc_ { alloc }
+  {
+    construct_range_(std::from_range, std::forward<Rng>(rng));
+  }
+
+  template <containers_detail::container_compatible_range<value_type> Rng>
+  constexpr btree(std::from_range_t, Rng &&rng, key_compare const &comp, allocator_type const &alloc)
+      : comp_ { comp }
+      , alloc_ { alloc }
+  {
+    construct_range_(std::from_range, std::forward<Rng>(rng));
+  }
+#endif
+
+  constexpr btree &operator= (btree const &other)
+  {
+    if (this == std::addressof(other)) [[unlikely]]
+      return *this;
+    if constexpr (is_pocca_v) {
+      btree tmp(other, other.alloc_);
+      clear();
+      comp_  = tmp.comp_;
+      alloc_ = tmp.alloc_;
+      steal_nodes_from_(tmp);
+    } else {
+      btree tmp(other, alloc_);
+      clear();
+      comp_ = tmp.comp_;
+      steal_nodes_from_(tmp);
+    }
+    return *this;
+  }
+
+  constexpr btree &operator= (btree &&other) noexcept(is_always_equal_v && std::is_nothrow_move_assignable_v<key_compare>)
+  {
+    if (this == std::addressof(other)) [[unlikely]]
+      return *this;
+    if constexpr (is_pocma_v) {
+      clear();
+      comp_  = std::move(other.comp_);
+      alloc_ = std::move(other.alloc_);
+      steal_nodes_from_(other);
+    } else if constexpr (is_always_equal_v) {
+      clear();
+      comp_ = std::move(other.comp_);
+      steal_nodes_from_(other);
+    } else if (allocators_equal_(alloc_, other.alloc_)) {
+      clear();
+      comp_ = std::move(other.comp_);
+      steal_nodes_from_(other);
+    } else {
+      btree tmp(std::move(other), alloc_);
+      clear();
+      comp_ = std::move(tmp.comp_);
+      steal_nodes_from_(tmp);
+    }
+    return *this;
+  }
+
+  constexpr btree &operator= (std::initializer_list<value_type> ilist)
+  {
+    clear();
+    insert(ilist.begin(), ilist.end());
+    return *this;
+  }
 
   // ---------------------------------------------------------------------------
   // Iterators
@@ -2288,7 +2427,21 @@ public:
   // Swap
   // ---------------------------------------------------------------------------
 
-  constexpr void swap(btree &other) noexcept(std::is_nothrow_swappable_v<key_compare>);
+  constexpr void swap(btree &other) noexcept(is_always_equal_v && std::is_nothrow_swappable_v<key_compare>)
+  {
+    if (this == std::addressof(other)) [[unlikely]] return;
+    if constexpr (!is_pocs_v) {
+      assert(allocators_equal_(alloc_, other.alloc_) &&
+             "[container.requirements.general]/8: swapping containers with unequal allocators is undefined behavior "
+             "when propagate_on_container_swap is false.");
+    }
+    if constexpr (is_pocs_v) std::ranges::swap(alloc_, other.alloc_);
+    std::ranges::swap(root_, other.root_);
+    std::ranges::swap(leftmost_, other.leftmost_);
+    std::ranges::swap(rightmost_, other.rightmost_);
+    std::ranges::swap(size_, other.size_);
+    std::ranges::swap(comp_, other.comp_);
+  }
 
 protected:
   /**
@@ -2303,6 +2456,106 @@ protected:
   }
 
 private:
+  /** @brief Clears the guarded tree on scope exit unless dismissed.
+   *
+   *  Covers a partially built destination on exception, and also the partially
+   *  moved source in `move_construct_from_` until the explicit clear commits.
+   */
+  struct scope_clear_guard
+  {
+    btree &tree_;
+    bool active_ = true;
+
+    constexpr explicit scope_clear_guard(btree &tree) noexcept
+        : tree_ { tree }
+    {
+    }
+
+    scope_clear_guard(scope_clear_guard const &)             = delete;
+    scope_clear_guard(scope_clear_guard &&)                  = delete;
+    scope_clear_guard &operator= (scope_clear_guard const &) = delete;
+    scope_clear_guard &operator= (scope_clear_guard &&)      = delete;
+
+    constexpr ~scope_clear_guard() noexcept
+    {
+      if (active_) [[unlikely]] tree_.clear();
+    }
+
+    constexpr void dismiss() noexcept { active_ = false; }
+  };
+
+  /** @brief Transfers an existing node graph into an empty destination. */
+  constexpr void steal_nodes_from_(btree &other) noexcept
+  {
+    assert(root_ == nullptr && "btree: node ownership can only be transferred into an empty tree");
+    root_            = other.root_;
+    leftmost_        = other.leftmost_;
+    rightmost_       = other.rightmost_;
+    size_            = other.size_;
+    other.root_      = nullptr;
+    other.leftmost_  = nullptr;
+    other.rightmost_ = nullptr;
+    other.size_      = 0;
+  }
+
+  /** @brief Deep-copies `other`'s elements into this empty tree. */
+  constexpr void copy_construct_from_(btree const &other)
+  {
+    assert(root_ == nullptr && "btree: copy construction requires an empty destination");
+    if (other.empty()) [[unlikely]] return;
+
+    scope_clear_guard guard { *this };
+    iterator hint = end();
+    for (const_iterator it = other.cbegin(), last = other.cend(); it != last; ++it) {
+      node_base const *const node = it.node_;
+      size_type const position    = static_cast<size_type>(it.position_);
+      hint                        = emplace_hint(hint, node_policy::value_at(node, position));
+    }
+    guard.dismiss();
+  }
+
+  /** @brief Moves `other`'s stored elements into this empty tree with unequal allocators. */
+  constexpr void move_construct_from_(btree &other)
+  {
+    assert(root_ == nullptr && "btree: move construction requires an empty destination");
+    if (other.empty()) [[unlikely]] return;
+
+    scope_clear_guard guard { *this };
+    scope_clear_guard source_guard { other };
+    iterator hint = end();
+    for (iterator it = other.begin(), last = other.end(); it != last; ++it) {
+      // Read the stored slot rather than the facade reference: a flat-map
+      // iterator exposes a const key proxy, while the stored key is movable.
+      node_base *const node    = it.node_;
+      size_type const position = static_cast<size_type>(it.position_);
+      hint                     = emplace_hint(hint, std::move(node_policy::value_at(node, position)));
+    }
+    guard.dismiss();
+    // The source elements have been moved out one by one; clearing the source
+    // eagerly leaves it deterministically empty instead of holding moved-from
+    // values. source_guard stays armed only to cover an exception in the loop.
+    other.clear();
+    source_guard.dismiss();
+  }
+
+  template <std::input_iterator InputIt>
+  constexpr void construct_range_(InputIt first, InputIt last)
+  {
+    scope_clear_guard guard { *this };
+    insert(first, last);
+    guard.dismiss();
+  }
+
+#ifdef __cpp_lib_containers_ranges
+  template <containers_detail::container_compatible_range<value_type> Rng>
+  constexpr void construct_range_(std::from_range_t, Rng &&rng)
+  {
+    scope_clear_guard guard { *this };
+    insert_range(std::forward<Rng>(rng));
+    guard.dismiss();
+  }
+#endif
+
   /**
    * @brief Destroys `node`, its live prefix, and every descendant.
    *
