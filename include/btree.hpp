@@ -2145,13 +2145,24 @@ public:
     if (first == last) {
       return make_iter_(location { first.node_, static_cast<node_count_type>(first.position_), false });
     }
-    size_type count = 0;
-    for (const_iterator it = first; it != last; ++it) ++count;
-    location cur { first.node_, static_cast<node_count_type>(first.position_), false };
-    for (size_type i = 0; i < count; ++i) {
-      cur = erase_at_<true>(cur.node, static_cast<size_type>(cur.position));
+    if (first == cbegin() && last == cend()) {
+      clear();
+      return end();
     }
-    return make_iter_(cur);
+    location const first_loc { first.node_, static_cast<node_count_type>(first.position_), false };
+    node_base const *const last_node = last.position_ < 0 ? nullptr : last.node_;
+    size_type const count = range_distance_(first_loc, last_node,
+                                            last.position_ < 0 ? 0 : static_cast<size_type>(last.position_));
+    if constexpr (rebalance_direction == btree_rebalance_direction::bottom_up) {
+      location const cur = erase_range_bottom_up_(first_loc, count, last_node);
+      return make_iter_(cur);
+    } else {
+      location cur = first_loc;
+      for (size_type i = 0; i < count; ++i) {
+        cur = erase_at_<true>(cur.node, static_cast<size_type>(cur.position));
+      }
+      return make_iter_(cur);
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -2318,36 +2329,47 @@ private:
     internal_block_allocator_traits::deallocate(internal_alloc, allocation, 1);
   }
 
-  constexpr void destroy_subtree_(node_base *node) noexcept
+  /** @brief Destroys `node`, its live prefix, and every descendant, returning the value count. */
+  [[nodiscard]] constexpr size_type destroy_subtree_count_(node_base *node) noexcept
   {
-    if (node == nullptr) return;
+    if (node == nullptr) return 0;
 
     if (node->is_leaf()) {
       auto *leaf = static_cast<leaf_node *>(node);
+      size_type const count = static_cast<size_type>(leaf->count);
       value_slot_type *const slots = node_policy::value_slots(leaf);
-      for (size_type i = 0; i < static_cast<size_type>(leaf->count); ++i) {
+      for (size_type i = 0; i < count; ++i) {
         node_policy::destroy_slot(alloc_, slots, i);
       }
       release_leaf_block_(leaf);
-      return;
+      return count;
     }
 
     auto *internal = static_cast<internal_node *>(node);
+    size_type total = 0;
     for (size_type i = 0; i <= static_cast<size_type>(internal->count); ++i) {
-      destroy_subtree_(node_policy::child_at(internal, i));
+      total += destroy_subtree_count_(node_policy::child_at(internal, i));
     }
 
     if constexpr (node_policy::values_in_internal_nodes) {
+      size_type const count = static_cast<size_type>(internal->count);
       value_slot_type *const slots = node_policy::value_slots(internal);
-      for (size_type i = 0; i < static_cast<size_type>(internal->count); ++i) {
+      for (size_type i = 0; i < count; ++i) {
         node_policy::destroy_slot(alloc_, slots, i);
       }
+      total += count;
     } else {
       for (size_type i = 0; i < static_cast<size_type>(internal->count); ++i) {
         node_policy::destroy_key_raw(internal, i);
       }
     }
     release_internal_block_(internal);
+    return total;
+  }
+
+  constexpr void destroy_subtree_(node_base *node) noexcept
+  {
+    (void) destroy_subtree_count_(node);
   }
 
   // ---------------------------------------------------------------------------
@@ -2957,6 +2979,38 @@ private:
       }
     }
     for (size_type i = count; i > index; --i) relocate_value_slots_(slots, i, slots, i - 1);
+  }
+
+  /** @brief Opens a `gap`-slot hole at `index` by shifting `[index, count)` right. */
+  constexpr void open_value_gap_n_raw_(node_base *node, size_type index, size_type count, size_type gap) noexcept
+  {
+    if (gap == 0 || count == index) return;
+    value_slot_type *const slots = node_policy::value_slots(node);
+    if constexpr (value_slot_byte_relocatable) {
+      if (!std::is_constant_evaluated()) {
+        byte_move_slots_(slots + index + gap, slots + index, count - index);
+        return;
+      }
+    }
+    for (size_type i = count; i > index; --i) {
+      relocate_value_slots_(slots, i + gap - 1, slots, i - 1);
+    }
+  }
+
+  /** @brief Closes a `gap`-slot hole at `index` by shifting `[index + gap, count)` left. */
+  constexpr void close_value_gap_n_raw_(node_base *node, size_type index, size_type count, size_type gap) noexcept
+  {
+    if (gap == 0 || index + gap >= count) return;
+    value_slot_type *const slots = node_policy::value_slots(node);
+    if constexpr (value_slot_byte_relocatable) {
+      if (!std::is_constant_evaluated()) {
+        byte_move_slots_(slots + index, slots + index + gap, count - index - gap);
+        return;
+      }
+    }
+    for (size_type i = index; i + gap < count; ++i) {
+      relocate_value_slots_(slots, i, slots, i + gap);
+    }
   }
 
   /** @brief Shifts `[hole + 1, count]` left into `hole`, destroying the tail. */
@@ -5180,12 +5234,8 @@ private:
   requires BPlusOnly
   constexpr void erase_sim_remove_child_(sim_node &parent, size_type index) noexcept
   {
-    size_type const old_children = parent.count + 1;
-    assert(index < old_children);
-    for (size_type j = index; j + 1 < old_children; ++j) {
-      parent.children[j] = parent.children[j + 1];
-    }
-    parent.children[old_children - 1] = nullptr;
+    assert(index <= parent.count);
+    (void) index;
     --parent.count;
   }
 
@@ -5365,14 +5415,82 @@ private:
   /** @brief Stages every throwing B+ key copy needed by one bottom-up leaf erase. */
   template <bool BPlusOnly = !node_policy::values_in_internal_nodes>
   requires BPlusOnly
-  constexpr void plan_bottom_up_bplus_erase_(node_base *node, size_type position, erase_key_pool &pool)
+  constexpr void plan_bottom_up_bplus_single_(node_base *node, size_type position, erase_key_pool &pool)
+  {
+    auto *const leaf          = static_cast<leaf_node *>(node);
+    size_type const old_count = static_cast<size_type>(leaf->count);
+    assert(old_count > 0 && position < old_count);
+    size_type const post_count = old_count - 1;
+    if (position == 0 && post_count > 0) pool.stage(node_policy::key_at(leaf, 1));
+    if (leaf == root_ || post_count >= min_values_per_node) return;
+
+    auto *const parent           = static_cast<internal_node *>(leaf->parent);
+    size_type const parent_count = static_cast<size_type>(parent->count);
+    size_type const child_index  = static_cast<size_type>(leaf->position);
+    assert(parent_count > 0 && child_index <= parent_count);
+    bool const has_left         = child_index > 0;
+    bool const has_right        = child_index < parent_count;
+    auto *const left_leaf       = has_left ? static_cast<leaf_node *>(parent->children[child_index - 1]) : nullptr;
+    auto *const right_leaf      = has_right ? static_cast<leaf_node *>(parent->children[child_index + 1]) : nullptr;
+    size_type const left_count  = has_left ? static_cast<size_type>(left_leaf->count) : 0;
+    size_type const right_count = has_right ? static_cast<size_type>(right_leaf->count) : 0;
+
+    bool const can_left  = has_left && left_count > min_values_per_node;
+    bool const can_right = has_right && right_count > min_values_per_node;
+    if (can_left || can_right) {
+      bool const use_left = can_left && (!can_right || left_count >= right_count);
+      if (use_left) {
+        pool.stage(node_policy::key_at(left_leaf, left_count - 1));
+      } else {
+        pool.stage(node_policy::key_at(right_leaf, 1));
+        if (post_count == 0) pool.stage(node_policy::key_at(right_leaf, 0));
+      }
+      return;
+    }
+
+    if constexpr (erase_underflow_action == btree_erase_underflow_action::borrow_or_merge) {
+      if (child_index == 0 && post_count == 0) pool.stage(node_policy::key_at(right_leaf, 0));
+    } else if constexpr (erase_underflow_action == btree_erase_underflow_action::redistribute_then_merge) {
+      if (child_index > 0 && child_index < parent_count) {
+        // Neither sibling has headroom, so both are minimal; the 3->2 merge
+        // followed by balance_pair_ stages keys from the combined left leaf.
+        size_type combined  = left_count + post_count;
+        size_type right     = right_count;
+        auto stage_combined = [&](size_type index) {
+          if (index < left_count) {
+            pool.stage(node_policy::key_at(left_leaf, index));
+          } else {
+            size_type const j   = index - left_count;
+            size_type const src = j < position ? j : j + 1;
+            pool.stage(node_policy::key_at(leaf, src));
+          }
+        };
+        while (combined > right + 1) {
+          stage_combined(combined - 1);
+          --combined;
+          ++right;
+        }
+        assert(right <= combined + 1);
+      } else if (child_index == 0 && post_count == 0) {
+        pool.stage(node_policy::key_at(right_leaf, 0));
+      }
+    } else {
+      static_assert(btree_detail::dependent_false_v<Traits>, "btree: unknown erase_underflow_action");
+    }
+  }
+
+  /** @brief Stages every throwing B+ key copy needed by one bottom-up leaf batch erase. */
+  template <bool BPlusOnly = !node_policy::values_in_internal_nodes>
+  requires BPlusOnly
+  constexpr void plan_bottom_up_bplus_batch_(node_base *node, size_type position, size_type erase_count, erase_key_pool &pool)
   {
     auto *const leaf           = static_cast<leaf_node *>(node);
     size_type const leaf_count = static_cast<size_type>(leaf->count);
-    assert(leaf_count > 0 && position < leaf_count);
-    if (position == 0 && leaf_count > 1) pool.stage(node_policy::key_at(leaf, 1));
+    assert(leaf_count > 0 && erase_count > 0 && position + erase_count <= leaf_count);
+    size_type const post_count = leaf_count - erase_count;
+    if (position == 0 && post_count > 0) pool.stage(node_policy::key_at(leaf, erase_count));
 
-    if (leaf == root_ || leaf_count - 1 >= min_values_per_node) return;
+    if (leaf == root_ || post_count >= min_values_per_node) return;
 
     auto *const parent           = static_cast<internal_node *>(leaf->parent);
     size_type const parent_count = static_cast<size_type>(parent->count);
@@ -5380,14 +5498,14 @@ private:
     assert(parent_count > 0 && child_index <= parent_count);
 
     sim_node parent_model {};
-    sim_snapshot_(parent_model, parent);
+    parent_model.count = parent_count;
     sim_node target_model {};
     sim_snapshot_(target_model, leaf);
-    for (size_type j = position; j + 1 < leaf_count; ++j) {
-      target_model.keys[j] = target_model.keys[j + 1];
+    for (size_type j = position; j + erase_count < leaf_count; ++j) {
+      target_model.keys[j] = target_model.keys[j + erase_count];
     }
-    target_model.keys[leaf_count - 1] = nullptr;
-    target_model.count                = leaf_count - 1;
+    for (size_type j = post_count; j < leaf_count; ++j) target_model.keys[j] = nullptr;
+    target_model.count = post_count;
 
     sim_node left_model {};
     sim_node right_model {};
@@ -5395,6 +5513,31 @@ private:
     bool const has_right = child_index < parent_count;
     if (has_left) sim_snapshot_(left_model, parent->children[child_index - 1]);
     if (has_right) sim_snapshot_(right_model, parent->children[child_index + 1]);
+
+    // A bulk leaf delete can undershoot `min - 1`; the repair then borrows
+    // the whole deficit or merges once instead of reusing the single-delete
+    // one-element borrow path.
+    if (post_count + 1 < min_values_per_node) {
+      size_type const need    = min_values_per_node - post_count;
+      bool const left_covers  = has_left && left_model.count >= min_values_per_node + need;
+      bool const right_covers = has_right && right_model.count >= min_values_per_node + need;
+      if (left_covers || right_covers) {
+        bool const use_left = left_covers && (!right_covers || left_model.count >= right_model.count);
+        if (use_left) {
+          erase_sim_stage_key_(pool, left_model, left_model.count - need);
+        } else {
+          erase_sim_stage_key_(pool, right_model, need);
+          if (post_count == 0) erase_sim_stage_key_(pool, right_model, 0);
+        }
+        return;
+      }
+      if (has_left) {
+        erase_sim_merge_leaf_(parent_model, child_index - 1, left_model, target_model, nullptr, pool);
+      } else {
+        erase_sim_merge_leaf_(parent_model, 0, target_model, right_model, nullptr, pool);
+      }
+      return;
+    }
 
     bool const can_left  = has_left && left_model.count > min_values_per_node;
     bool const can_right = has_right && right_model.count > min_values_per_node;
@@ -5628,6 +5771,9 @@ private:
   constexpr void refresh_bplus_boundary_staged_(node_base *node, key_type &new_min) noexcept
   {
     assert(node != nullptr);
+    // The leftmost subtree has no ancestor separator naming its minimum; avoid
+    // climbing the root path on every deletion from the global left edge.
+    if (node == leftmost_) return;
     node_base *current = node;
     while (current->parent != nullptr) {
       auto *const parent  = static_cast<internal_node *>(current->parent);
@@ -5661,6 +5807,58 @@ private:
       remove_value_at_(leaf, position);
       --size_;
     }
+  }
+
+  /** @brief Destroys a contiguous leaf range once and compacts the surviving suffix with one shift. */
+  constexpr void remove_leaf_values_range_(leaf_node *leaf, size_type position, size_type erase_count) noexcept
+  {
+    size_type const old_count = static_cast<size_type>(leaf->count);
+    assert(position <= old_count && erase_count > 0 && erase_count <= old_count - position);
+    value_slot_type *const slots = node_policy::value_slots(leaf);
+    for (size_type i = 0; i < erase_count; ++i) {
+      node_policy::destroy_slot(alloc_, slots, position + i);
+    }
+    if constexpr (value_slot_byte_relocatable) {
+      if (!std::is_constant_evaluated()) {
+        size_type const tail = old_count - position - erase_count;
+        if (tail != 0) byte_move_slots_(slots + position, slots + position + erase_count, tail);
+        leaf->count = static_cast<node_count_type>(old_count - erase_count);
+        return;
+      }
+    }
+    for (size_type i = position; i + erase_count < old_count; ++i) {
+      relocate_value_slots_(slots, i, slots, i + erase_count);
+    }
+    leaf->count = static_cast<node_count_type>(old_count - erase_count);
+  }
+
+  /** @brief Deletes a leaf range in bulk, then performs the same one-shot bottom-up repair. */
+  template <bool NeedSuccessor>
+  constexpr location erase_bottom_up_leaf_range_(leaf_node *leaf, size_type position, size_type erase_count, erase_key_pool *pool)
+  {
+    size_type const old_count  = static_cast<size_type>(leaf->count);
+    size_type const post_count = old_count - erase_count;
+    erase_cursor cursor {};
+    key_type *staged_min = nullptr;
+    if constexpr (node_policy::leaf_linked) {
+      if (position == 0 && post_count > 0) {
+        assert(pool != nullptr && "btree: B+ leaf batch erase requires staged keys");
+        staged_min = &pool->take();
+      }
+    }
+    remove_leaf_values_range_(leaf, position, erase_count);
+    size_ -= erase_count;
+    if constexpr (node_policy::leaf_linked) {
+      if (position == 0 && leaf->count > 0) {
+        assert(staged_min != nullptr);
+        refresh_bplus_boundary_staged_(leaf, *staged_min);
+      }
+    }
+    if constexpr (NeedSuccessor) {
+      cursor.node  = leaf;
+      cursor.index = position;
+    }
+    return finish_bottom_up_repair_<NeedSuccessor>(leaf, cursor, pool);
   }
 
   // ---- Borrow primitives ----------------------------------------------------
@@ -5881,6 +6079,155 @@ private:
     }
   }
 
+  // ---- Bulk leaf borrow primitives -------------------------------------------
+
+  /** @brief Moves `amount` values from the left leaf into an underfull leaf. */
+  constexpr void borrow_leaf_many_from_left_(internal_node *parent, size_type child_index, size_type amount,
+                                             erase_cursor *cursor, erase_key_pool *pool = nullptr)
+  {
+    assert(child_index > 0 && child_index <= static_cast<size_type>(parent->count));
+    node_base *const target = parent->children[child_index];
+    node_base *const left   = parent->children[child_index - 1];
+    assert(target->is_leaf() && left->is_leaf() && amount > 0);
+    size_type const target_count = static_cast<size_type>(target->count);
+    size_type const left_count   = static_cast<size_type>(left->count);
+    size_type const source_first = left_count - amount;
+    assert(source_first >= min_values_per_node);
+    assert(target_count + amount <= max_values_per_node);
+    size_type const parent_index = child_index - 1;
+
+    if constexpr (node_policy::values_in_internal_nodes) {
+      if (cursor != nullptr) {
+        if (cursor->node == target) {
+          cursor->index += amount;
+        } else if (cursor->node == parent && cursor->index == parent_index) {
+          cursor->node  = target;
+          cursor->index = amount - 1;
+        } else if (cursor->node == left) {
+          size_type const x = cursor->index;
+          if (x == source_first) {
+            cursor->node  = parent;
+            cursor->index = parent_index;
+          } else if (x > source_first && x < left_count) {
+            cursor->node  = target;
+            cursor->index = x - source_first - 1;
+          } else if (x >= left_count) {
+            cursor->node  = target;
+            cursor->index = amount - 1;
+          }
+        }
+      }
+
+      open_value_gap_n_raw_(target, 0, target_count, amount);
+      for (size_type j = 0; j + 1 < amount; ++j) {
+        relocate_value_(target, j, left, source_first + 1 + j);
+      }
+      relocate_value_(target, amount - 1, parent, parent_index);
+      relocate_value_(parent, parent_index, left, source_first);
+      target->count = static_cast<node_count_type>(target_count + amount);
+      left->count   = static_cast<node_count_type>(left_count - amount);
+    } else {
+      assert(target->is_leaf() && left->is_leaf());
+      assert(pool != nullptr && "btree: B+ leaf borrow requires staged keys");
+      key_type &staged_moved = pool->take();
+
+      if (cursor != nullptr) {
+        if (cursor->node == target) {
+          cursor->index += amount;
+        } else if (cursor->node == left) {
+          size_type const x = cursor->index;
+          if (x >= source_first && x < left_count) {
+            cursor->node  = target;
+            cursor->index = x - source_first;
+          } else if (x >= left_count) {
+            cursor->node  = target;
+            cursor->index = amount;
+          }
+        }
+      }
+
+      open_value_gap_n_raw_(target, 0, target_count, amount);
+      for (size_type j = 0; j < amount; ++j) {
+        relocate_value_(target, j, left, source_first + j);
+      }
+      target->count = static_cast<node_count_type>(target_count + amount);
+      left->count   = static_cast<node_count_type>(left_count - amount);
+      replace_staged_key_(parent, parent_index, staged_moved);
+    }
+  }
+
+  /** @brief Moves `amount` values from the right leaf into an underfull leaf. */
+  constexpr void borrow_leaf_many_from_right_(internal_node *parent, size_type child_index, size_type amount,
+                                              erase_cursor *cursor, erase_key_pool *pool = nullptr)
+  {
+    assert(child_index < static_cast<size_type>(parent->count));
+    node_base *const target = parent->children[child_index];
+    node_base *const right  = parent->children[child_index + 1];
+    assert(target->is_leaf() && right->is_leaf() && amount > 0);
+    size_type const target_count = static_cast<size_type>(target->count);
+    size_type const right_count  = static_cast<size_type>(right->count);
+    assert(right_count - amount >= min_values_per_node);
+    assert(target_count + amount <= max_values_per_node);
+    size_type const parent_index = child_index;
+
+    if constexpr (node_policy::values_in_internal_nodes) {
+      if (cursor != nullptr) {
+        if (cursor->node == parent && cursor->index == parent_index) {
+          cursor->node  = target;
+          cursor->index = target_count;
+        } else if (cursor->node == right) {
+          size_type const x = cursor->index;
+          if (x + 1 < amount) {
+            cursor->node  = target;
+            cursor->index = target_count + 1 + x;
+          } else if (x + 1 == amount) {
+            cursor->node  = parent;
+            cursor->index = parent_index;
+          } else if (x < right_count) {
+            cursor->index = x - amount;
+          } else {
+            cursor->index = right_count - amount;
+          }
+        }
+      }
+
+      relocate_value_(target, target_count, parent, parent_index);
+      for (size_type j = 0; j + 1 < amount; ++j) {
+        relocate_value_(target, target_count + 1 + j, right, j);
+      }
+      relocate_value_(parent, parent_index, right, amount - 1);
+      close_value_gap_n_raw_(right, 0, right_count, amount);
+      target->count = static_cast<node_count_type>(target_count + amount);
+      right->count  = static_cast<node_count_type>(right_count - amount);
+    } else {
+      assert(pool != nullptr && "btree: B+ leaf borrow requires staged keys");
+      key_type &staged_separator  = pool->take();
+      key_type *staged_target_min = nullptr;
+      if (target_count == 0) staged_target_min = &pool->take();
+
+      if (cursor != nullptr && cursor->node == right) {
+        size_type const x = cursor->index;
+        if (x < amount) {
+          cursor->node  = target;
+          cursor->index = target_count + x;
+        } else if (x < right_count) {
+          cursor->index = x - amount;
+        } else {
+          cursor->index = right_count - amount;
+        }
+      }
+
+      for (size_type j = 0; j < amount; ++j) {
+        relocate_value_(target, target_count + j, right, j);
+      }
+      close_value_gap_n_raw_(right, 0, right_count, amount);
+      target->count = static_cast<node_count_type>(target_count + amount);
+      right->count  = static_cast<node_count_type>(right_count - amount);
+      replace_staged_key_(parent, parent_index, staged_separator);
+      if (target_count == 0) refresh_bplus_boundary_staged_(target, *staged_target_min);
+    }
+  }
+
   // ---- Merge primitive ------------------------------------------------------
 
   /** @brief Merges children `left_index` and `left_index + 1` through the parent slot into the left child. */
@@ -6031,6 +6378,44 @@ private:
   {
     size_type const parent_count = static_cast<size_type>(parent->count);
     assert(parent_count > 0 && child_index <= parent_count);
+    size_type const target_count = static_cast<size_type>(parent->children[child_index]->count);
+    if (target_count + 1 < min_values_per_node) [[unlikely]] {
+      // Bulk range/unit excision can leave a node more than one element
+      // short. Borrow the full deficit when a sibling can spare it; otherwise
+      // one merge is guaranteed to fit because neither sibling can cover it.
+      node_base *const target     = parent->children[child_index];
+      size_type const need        = min_values_per_node - target_count;
+      bool const has_left         = child_index > 0;
+      bool const has_right        = child_index < parent_count;
+      size_type const left_count  = has_left ? static_cast<size_type>(parent->children[child_index - 1]->count) : 0;
+      size_type const right_count = has_right ? static_cast<size_type>(parent->children[child_index + 1]->count) : 0;
+      bool const left_covers      = has_left && left_count >= min_values_per_node + need;
+      bool const right_covers     = has_right && right_count >= min_values_per_node + need;
+      if (left_covers || right_covers) {
+        bool const use_left = left_covers && (!right_covers || left_count >= right_count);
+        if (target->is_leaf()) {
+          if (use_left) {
+            borrow_leaf_many_from_left_(parent, child_index, need, cursor, pool);
+          } else {
+            borrow_leaf_many_from_right_(parent, child_index, need, cursor, pool);
+          }
+        } else {
+          // Internal borrows relocate raw keys/values and preserve the cursor
+          // mapping in each step. No key staging is needed for this target kind.
+          for (size_type i = 0; i < need; ++i) {
+            if (use_left) {
+              borrow_from_left_(parent, child_index, cursor, pool);
+            } else {
+              borrow_from_right_(parent, child_index, cursor, pool);
+            }
+          }
+        }
+        return false;
+      }
+      size_type const left_index = child_index > 0 ? child_index - 1 : child_index;
+      merge_children_(parent, left_index, cursor, pool);
+      return true;
+    }
     bool const can_left  = child_index > 0 && static_cast<size_type>(parent->children[child_index - 1]->count) > min_values_per_node;
     bool const can_right = child_index < parent_count &&
                            static_cast<size_type>(parent->children[child_index + 1]->count) > min_values_per_node;
@@ -6174,12 +6559,705 @@ private:
       return erase_bottom_up_leaf_at_<NeedSuccessor>(node, position, nullptr);
     } else {
       assert(node->is_leaf());
+      auto *const leaf          = static_cast<leaf_node *>(node);
+      size_type const old_count = static_cast<size_type>(leaf->count);
+      if (leaf == root_ || old_count - 1 >= min_values_per_node) [[likely]] {
+        erase_cursor cursor {};
+        if constexpr (NeedSuccessor) {
+          cursor.node  = node;
+          cursor.index = position;
+        }
+        if (position == 0 && old_count > 1) {
+          stdex::optional<key_type> staged_min;
+          staged_min.emplace(node_policy::key_at(leaf, 1));
+          remove_value_at_(leaf, position);
+          --size_;
+          refresh_bplus_boundary_staged_(leaf, *staged_min);
+        } else {
+          remove_value_at_(leaf, position);
+          --size_;
+        }
+        if (leaf == root_) shrink_root_if_needed_();
+        if constexpr (NeedSuccessor) {
+          return resolve_successor_cursor_(cursor);
+        } else {
+          return { nullptr, 0, false };
+        }
+      }
       erase_key_pool pool;
-      plan_bottom_up_bplus_erase_(node, position, pool);
+      plan_bottom_up_bplus_single_(node, position, pool);
       location const result = erase_bottom_up_leaf_at_<NeedSuccessor>(node, position, &pool);
       pool.assert_consumed();
       return result;
     }
+  }
+
+  /** @brief Counts elements in a B+ subtree, stopping once `limit` is exceeded. */
+  template <bool BPlusOnly = !node_policy::values_in_internal_nodes>
+  requires BPlusOnly
+  [[nodiscard]] constexpr size_type subtree_value_count_bounded_(node_base const *node, size_type limit) const noexcept
+  {
+    if (node->is_leaf()) return static_cast<size_type>(node->count);
+    auto const *const internal = static_cast<internal_node const *>(node);
+    size_type total            = 0;
+    for (size_type i = 0; i <= static_cast<size_type>(internal->count); ++i) {
+      node_base const *const child = node_policy::child_at(internal, i);
+      if (child->is_leaf()) {
+        size_type const c = static_cast<size_type>(child->count);
+        if (c > limit - total) return limit + 1;
+        total += c;
+      } else {
+        size_type const remaining = limit - total;
+        size_type const c         = subtree_value_count_bounded_(child, remaining);
+        if (c > remaining) return limit + 1;
+        total += c;
+      }
+    }
+    return total;
+  }
+
+  /** @brief Counts elements in a B-tree subtree, stopping once `limit` is exceeded. */
+  template <bool BTreeOnly = node_policy::values_in_internal_nodes>
+  requires BTreeOnly
+  [[nodiscard]] constexpr size_type btree_subtree_value_count_bounded_(node_base const *node, size_type limit) const noexcept
+  {
+    size_type const count = static_cast<size_type>(node->count);
+    if (count > limit) return limit + 1;
+    if (node->is_leaf()) return count;
+    size_type total            = count;
+    auto const *const internal = static_cast<internal_node const *>(node);
+    for (size_type i = 0; i <= static_cast<size_type>(internal->count); ++i) {
+      size_type const remaining = limit - total;
+      size_type const c         = btree_subtree_value_count_bounded_(node_policy::child_at(internal, i), remaining);
+      if (c > remaining) return limit + 1;
+      total += c;
+    }
+    return total;
+  }
+
+  /** @brief Detaches and destroys a contiguous B+ child-subtree range, then repairs upward once. */
+  template <bool BPlusOnly = !node_policy::values_in_internal_nodes>
+  requires BPlusOnly
+  constexpr location excise_bplus_children_(internal_node *parent, size_type first_child, size_type last_child,
+                                            size_type *removed_count = nullptr)
+  {
+    size_type const old_count    = static_cast<size_type>(parent->count);
+    size_type const old_children = old_count + 1;
+    assert(first_child <= last_child && last_child < old_children);
+    // An internal node must retain at least one child.
+    assert(!(first_child == 0 && last_child == old_count));
+
+    size_type const removed_children = last_child - first_child + 1;
+    node_base *const first_sub       = parent->children[first_child];
+    node_base *const last_sub        = parent->children[last_child];
+    auto *const first_leaf           = static_cast<leaf_node *>(node_policy::subtree_leftmost(first_sub));
+    auto *const last_leaf            = static_cast<leaf_node *>(node_policy::subtree_rightmost(last_sub));
+    leaf_node *const prev_leaf       = first_leaf->prev_leaf;
+    leaf_node *const next_leaf       = last_leaf->next_leaf;
+
+    // Copy before destroying keys so the new subtree minimum stays available
+    // for an ancestor separator. This is the only throwing step.
+    stdex::optional<key_type> staged_new_min;
+    if (first_child == 0 && parent->parent != nullptr && old_count > 0 && first_leaf != leftmost_) {
+      assert(last_child < old_count);
+      staged_new_min.emplace(node_policy::key_at(parent, last_child));
+    }
+
+    size_type const key_first    = first_child == 0 ? 0 : first_child - 1;
+    size_type const removed_keys = removed_children;
+    assert(key_first + removed_keys <= old_count);
+    for (size_type i = 0; i < removed_keys; ++i) {
+      node_policy::destroy_key_raw(parent, key_first + i);
+    }
+    key_slot_type *const keys = key_slots_(parent);
+    if constexpr (key_slot_byte_relocatable) {
+      if (!std::is_constant_evaluated()) {
+        size_type const tail = old_count - key_first - removed_keys;
+        if (tail != 0) byte_move_slots_(keys + key_first, keys + key_first + removed_keys, tail);
+      } else {
+        for (size_type i = key_first + removed_keys; i < old_count; ++i) {
+          relocate_key_slots_(parent, i - removed_keys, parent, i);
+        }
+      }
+    } else {
+      for (size_type i = key_first + removed_keys; i < old_count; ++i) {
+        relocate_key_slots_(parent, i - removed_keys, parent, i);
+      }
+    }
+
+    size_type removed = 0;
+    for (size_type k = first_child; k <= last_child; ++k) {
+      removed += destroy_subtree_count_(parent->children[k]);
+    }
+
+    size_type const new_children = old_children - removed_children;
+    for (size_type j = first_child; j < new_children; ++j) {
+      node_base *const moved = parent->children[j + removed_children];
+      parent->children[j]    = moved;
+      assert(moved != nullptr);
+      moved->parent   = parent;
+      moved->position = static_cast<node_count_type>(j);
+    }
+    for (size_type j = new_children; j < old_children; ++j) parent->children[j] = nullptr;
+    parent->count = static_cast<node_count_type>(old_count - removed_keys);
+    assert(static_cast<size_type>(parent->count) + 1 == new_children);
+
+    if (prev_leaf != nullptr) prev_leaf->next_leaf = next_leaf;
+    if (next_leaf != nullptr) next_leaf->prev_leaf = prev_leaf;
+    if (leftmost_ == first_leaf) leftmost_ = next_leaf != nullptr ? static_cast<node_base *>(next_leaf) : nullptr;
+    if (rightmost_ == last_leaf) rightmost_ = prev_leaf != nullptr ? static_cast<node_base *>(prev_leaf) : nullptr;
+
+    size_ -= removed;
+    if (removed_count != nullptr) *removed_count = removed;
+    if (staged_new_min.has_value()) {
+      refresh_bplus_boundary_staged_(parent, *staged_new_min);
+    }
+    (void) finish_bottom_up_repair_<false>(parent, erase_cursor {}, nullptr);
+    return next_leaf != nullptr ? location { static_cast<node_base *>(next_leaf), 0, false }
+                                : location { nullptr, 0, false };
+  }
+
+  /** @brief Detaches and destroys one complete B+ child subtree, then repairs upward. */
+  template <bool BPlusOnly = !node_policy::values_in_internal_nodes>
+  requires BPlusOnly
+  constexpr location excise_bplus_subtree_(node_base *sub, size_type *removed_count = nullptr)
+  {
+    auto *const parent        = static_cast<internal_node *>(sub->parent);
+    size_type const child_idx = static_cast<size_type>(sub->position);
+    return excise_bplus_children_(parent, child_idx, child_idx, removed_count);
+  }
+
+  /** @brief Detaches B-tree `(child, value)` pairs, destroys them, and repairs upward once. */
+  template <bool BTreeOnly = node_policy::values_in_internal_nodes>
+  requires BTreeOnly
+  constexpr location excise_btree_units_(internal_node *parent, size_type first_child, size_type last_child,
+                                         size_type *removed_count = nullptr)
+  {
+    size_type const old_count    = static_cast<size_type>(parent->count);
+    size_type const old_children = old_count + 1;
+    assert(first_child <= last_child && last_child < old_count);
+
+    size_type const unit_count = last_child - first_child + 1;
+    node_base *const first_sub = parent->children[first_child];
+    node_base *const last_sub  = parent->children[last_child];
+    auto *const first_leaf     = static_cast<leaf_node *>(node_policy::subtree_leftmost(first_sub));
+    auto *const last_leaf      = static_cast<leaf_node *>(node_policy::subtree_rightmost(last_sub));
+
+    value_slot_type *const slots = node_policy::value_slots(parent);
+    for (size_type i = first_child; i <= last_child; ++i) {
+      node_policy::destroy_slot(alloc_, slots, i);
+    }
+    close_value_gap_n_raw_(parent, first_child, old_count, unit_count);
+    parent->count = static_cast<node_count_type>(old_count - unit_count);
+
+    size_type removed = unit_count;
+    for (size_type k = first_child; k <= last_child; ++k) {
+      removed += destroy_subtree_count_(parent->children[k]);
+    }
+
+    size_type const new_children = old_children - unit_count;
+    for (size_type j = first_child; j < new_children; ++j) {
+      node_base *const moved = parent->children[j + unit_count];
+      parent->children[j]    = moved;
+      assert(moved != nullptr);
+      moved->parent   = parent;
+      moved->position = static_cast<node_count_type>(j);
+    }
+    for (size_type j = new_children; j < old_children; ++j) parent->children[j] = nullptr;
+
+    // The surviving right neighbour starts the continuation of the erased range.
+    node_base *const continuation = parent->children[first_child];
+    assert(continuation != nullptr);
+    node_base *const next_leaf = node_policy::subtree_leftmost(continuation);
+
+    if (leftmost_ == first_leaf) leftmost_ = next_leaf;
+    if (rightmost_ == last_leaf) {
+      rightmost_ = node_policy::subtree_rightmost(parent->children[static_cast<size_type>(parent->count)]);
+    }
+
+    size_ -= removed;
+    if (removed_count != nullptr) *removed_count = removed;
+    (void) finish_bottom_up_repair_<false>(parent, erase_cursor {}, nullptr);
+    return { next_leaf, 0, false };
+  }
+
+  /** @brief Number of values in a B-tree subtree. */
+  template <bool BTreeOnly = node_policy::values_in_internal_nodes>
+  requires BTreeOnly
+  [[nodiscard]] constexpr size_type btree_subtree_value_count_(node_base const *node) const noexcept
+  {
+    size_type total = static_cast<size_type>(node->count);
+    if (!node->is_leaf()) {
+      auto const *const internal = static_cast<internal_node const *>(node);
+      for (size_type j = 0; j <= static_cast<size_type>(internal->count); ++j) {
+        total += btree_subtree_value_count_(node_policy::child_at(internal, j));
+      }
+    }
+    return total;
+  }
+
+  /** @brief Values in a B-tree node subtree from its value slot `pos` through the end. */
+  template <bool BTreeOnly = node_policy::values_in_internal_nodes>
+  requires BTreeOnly
+  [[nodiscard]] constexpr size_type btree_tail_from_slot_(node_base const *node, size_type pos) const noexcept
+  {
+    size_type const count = static_cast<size_type>(node->count);
+    assert(pos < count);
+    size_type total = count - pos;
+    if (!node->is_leaf()) {
+      auto const *const internal = static_cast<internal_node const *>(node);
+      for (size_type j = pos + 1; j <= count; ++j) {
+        total += btree_subtree_value_count_(node_policy::child_at(internal, j));
+      }
+    }
+    return total;
+  }
+
+  /** @brief Values in a B-tree node subtree before its value slot `pos`. */
+  template <bool BTreeOnly = node_policy::values_in_internal_nodes>
+  requires BTreeOnly
+  [[nodiscard]] constexpr size_type btree_head_to_slot_(node_base const *node, size_type pos) const noexcept
+  {
+    size_type const count = static_cast<size_type>(node->count);
+    assert(pos < count);
+    if (node->is_leaf()) return pos;
+    size_type total            = pos;
+    auto const *const internal = static_cast<internal_node const *>(node);
+    for (size_type j = 0; j <= pos; ++j) {
+      total += btree_subtree_value_count_(node_policy::child_at(internal, j));
+    }
+    return total;
+  }
+
+  /** @brief Values in a B-tree internal-node subtree before child `child_index`. */
+  template <bool BTreeOnly = node_policy::values_in_internal_nodes>
+  requires BTreeOnly
+  [[nodiscard]] constexpr size_type btree_prefix_before_child_(node_base const *node, size_type child_index) const noexcept
+  {
+    assert(!node->is_leaf() && child_index <= static_cast<size_type>(node->count));
+    size_type total            = child_index;
+    auto const *const internal = static_cast<internal_node const *>(node);
+    for (size_type j = 0; j < child_index; ++j) {
+      total += btree_subtree_value_count_(node_policy::child_at(internal, j));
+    }
+    return total;
+  }
+
+  /** @brief Values in one B-tree node between two value positions. */
+  template <bool BTreeOnly = node_policy::values_in_internal_nodes>
+  requires BTreeOnly
+  [[nodiscard]] constexpr size_type btree_same_node_range_(node_base const *node, size_type first_pos, size_type last_pos) const noexcept
+  {
+    assert(first_pos <= last_pos && last_pos < static_cast<size_type>(node->count));
+    if (node->is_leaf()) return last_pos - first_pos;
+    size_type total            = last_pos - first_pos;
+    auto const *const internal = static_cast<internal_node const *>(node);
+    for (size_type j = first_pos + 1; j <= last_pos; ++j) {
+      total += btree_subtree_value_count_(node_policy::child_at(internal, j));
+    }
+    return total;
+  }
+
+  /** @brief Values from one B-tree location to the end of the tree. */
+  template <bool BTreeOnly = node_policy::values_in_internal_nodes>
+  requires BTreeOnly
+  [[nodiscard]] constexpr size_type btree_count_to_end_(node_base const *node, size_type pos) const noexcept
+  {
+    size_type total = btree_tail_from_slot_(node, pos);
+    while (node->parent != nullptr) {
+      auto const *const parent  = static_cast<internal_node const *>(node->parent);
+      size_type const child_pos = static_cast<size_type>(node->position);
+      if (child_pos < static_cast<size_type>(parent->count)) {
+        total += btree_tail_from_slot_(parent, child_pos);
+      }
+      node = parent;
+    }
+    return total;
+  }
+
+  /** @brief Values in the B-tree range `[first, last)`, where null `last` means end. */
+  template <bool BTreeOnly = node_policy::values_in_internal_nodes>
+  requires BTreeOnly
+  [[nodiscard]] constexpr size_type btree_range_distance_(location const &first, node_base const *last_node, size_type last_pos) const noexcept
+  {
+    assert(first.node != nullptr && static_cast<size_type>(first.position) < static_cast<size_type>(first.node->count));
+    node_base const *const first_node = first.node;
+    size_type const first_pos         = static_cast<size_type>(first.position);
+    if (last_node == nullptr) return btree_count_to_end_(first_node, first_pos);
+    assert(last_node == first_node || static_cast<size_type>(last_pos) < static_cast<size_type>(last_node->count));
+    if (last_node == first_node) return btree_same_node_range_(first_node, first_pos, last_pos);
+
+    std::array<node_base const *, insertion_height_capacity> path_a {};
+    std::array<node_base const *, insertion_height_capacity> path_b {};
+    size_type len_a = 0;
+    for (node_base const *p = first_node; p != nullptr; p = p->parent) {
+      assert(len_a < insertion_height_capacity);
+      path_a[len_a++] = p;
+    }
+    size_type len_b = 0;
+    for (node_base const *p = last_node; p != nullptr; p = p->parent) {
+      assert(len_b < insertion_height_capacity);
+      path_b[len_b++] = p;
+    }
+    std::ptrdiff_t ia    = static_cast<std::ptrdiff_t>(len_a) - 1;
+    std::ptrdiff_t ib    = static_cast<std::ptrdiff_t>(len_b) - 1;
+    node_base const *lca = nullptr;
+    while (ia >= 0 && ib >= 0 && path_a[ia] == path_b[ib]) {
+      lca = path_a[ia];
+      --ia;
+      --ib;
+    }
+    assert(lca != nullptr);
+
+    bool const first_at_lca = ia < 0;
+    bool const last_at_lca  = ib < 0;
+    size_type result        = 0;
+    size_type first_child   = 0;
+    size_type last_child    = 0;
+
+    if (!first_at_lca) {
+      node_base const *node = first_node;
+      result += btree_tail_from_slot_(node, first_pos);
+      while (node->parent != lca) {
+        auto const *const parent = static_cast<internal_node const *>(node->parent);
+        assert(parent != nullptr);
+        size_type const child_pos = static_cast<size_type>(node->position);
+        if (child_pos < static_cast<size_type>(parent->count)) {
+          result += btree_tail_from_slot_(parent, child_pos);
+        }
+        node = parent;
+      }
+      first_child = static_cast<size_type>(node->position);
+    }
+
+    size_type head = 0;
+    if (!last_at_lca) {
+      node_base const *node = last_node;
+      head                  = btree_head_to_slot_(node, last_pos);
+      while (node->parent != lca) {
+        auto const *const parent = static_cast<internal_node const *>(node->parent);
+        assert(parent != nullptr);
+        size_type const child_pos = static_cast<size_type>(node->position);
+        if (child_pos > 0) head += btree_prefix_before_child_(parent, child_pos);
+        node = parent;
+      }
+      last_child = static_cast<size_type>(node->position);
+    }
+
+    auto const *const lca_internal = static_cast<internal_node const *>(lca);
+    if (!first_at_lca && !last_at_lca) {
+      assert(first_child < last_child);
+      size_type middle = last_child - first_child;
+      for (size_type j = first_child + 1; j < last_child; ++j) {
+        middle += btree_subtree_value_count_(node_policy::child_at(lca_internal, j));
+      }
+      result += middle + head;
+    } else if (first_at_lca) {
+      assert(!last_at_lca);
+      size_type const first_value = first_pos;
+      assert(first_value < last_child && first_value < static_cast<size_type>(lca->count));
+      size_type middle = last_child - first_value;
+      for (size_type j = first_value + 1; j < last_child; ++j) {
+        middle += btree_subtree_value_count_(node_policy::child_at(lca_internal, j));
+      }
+      result = middle + head;
+    } else {
+      assert(last_at_lca);
+      size_type const last_value = last_pos;
+      assert(last_value >= first_child && last_value < static_cast<size_type>(lca->count));
+      size_type middle = last_value - first_child;
+      for (size_type j = first_child + 1; j <= last_value; ++j) {
+        middle += btree_subtree_value_count_(node_policy::child_at(lca_internal, j));
+      }
+      result += middle;
+    }
+    return result;
+  }
+
+  /** @brief Values in the B+ leaf-chain range `[first, last)`, where null `last_node` means end. */
+  template <bool BPlusOnly = !node_policy::values_in_internal_nodes>
+  requires BPlusOnly
+  [[nodiscard]] constexpr size_type bplus_range_distance_(location const &first, node_base const *last_node, size_type last_pos) const noexcept
+  {
+    auto const *const first_leaf = static_cast<leaf_node const *>(first.node);
+    size_type const first_pos    = static_cast<size_type>(first.position);
+    assert(first.node != nullptr && first.node->is_leaf() && first_pos < static_cast<size_type>(first_leaf->count));
+    if (last_node == first.node) return last_pos - first_pos;
+
+    size_type total = static_cast<size_type>(first_leaf->count) - first_pos;
+    for (auto const *leaf = first_leaf->next_leaf; leaf != nullptr; leaf = leaf->next_leaf) {
+      if (leaf == last_node) {
+        total += last_pos;
+        return total;
+      }
+      total += static_cast<size_type>(leaf->count);
+    }
+    assert(last_node == nullptr);
+    return total;
+  }
+
+  /** @brief Values in `[first, last)`, where null `last_node` means tree end. */
+  [[nodiscard]] constexpr size_type range_distance_(location const &first, node_base const *last_node, size_type last_pos) const noexcept
+  {
+    if constexpr (node_policy::values_in_internal_nodes) {
+      return btree_range_distance_(first, last_node, last_pos);
+    } else {
+      return bplus_range_distance_(first, last_node, last_pos);
+    }
+  }
+
+  /** @brief Counts elements equivalent to `key` from a B+ lower-bound location along the leaf chain. */
+  template <class K, bool BPlusOnly = !node_policy::values_in_internal_nodes>
+  requires BPlusOnly
+  [[nodiscard]] constexpr size_type bplus_equal_count_from_(location const &first, K const &key) const noexcept
+  {
+    auto const *leaf = static_cast<leaf_node const *>(first.node);
+    size_type pos    = static_cast<size_type>(first.position);
+    size_type total  = 0;
+    for (;;) {
+      size_type const count = static_cast<size_type>(leaf->count);
+      if (pos == 0 && comp_(key, node_key_at_<true>(leaf, 0))) return total;
+      assert(pos < count && !comp_(key, node_key_at_<true>(leaf, pos)));
+      if (!comp_(key, node_key_at_<true>(leaf, count - 1))) {
+        total += count - pos;
+        auto const *const next = leaf->next_leaf;
+        if (next == nullptr) return total;
+        leaf = next;
+        pos  = 0;
+        continue;
+      }
+      size_type end = pos;
+      if constexpr (use_linear_search) {
+        while (end < count && !comp_(key, node_key_at_<true>(leaf, end))) ++end;
+      } else {
+        size_type hi = count;
+        while (end < hi) {
+          size_type const mid = end + (hi - end) / 2;
+          if (!comp_(key, node_key_at_<true>(leaf, mid))) {
+            end = mid + 1;
+          } else {
+            hi = mid;
+          }
+        }
+      }
+      total += end - pos;
+      return total;
+    }
+  }
+
+  /** @brief In-order successor of a located element in a B-tree. */
+  template <bool BTreeOnly = node_policy::values_in_internal_nodes>
+  requires BTreeOnly
+  [[nodiscard]] constexpr location btree_in_order_successor_(location const &loc) const noexcept
+  {
+    node_base const *node = loc.node;
+    size_type const pos   = static_cast<size_type>(loc.position);
+    if (!node->is_leaf()) {
+      auto const *const internal = static_cast<internal_node const *>(node);
+      node_base const *child     = node_policy::child_at(internal, pos + 1);
+      while (!child->is_leaf()) {
+        child = node_policy::child_at(static_cast<internal_node const *>(child), 0);
+      }
+      return { const_cast<node_base *>(child), 0, false };
+    }
+    if (pos + 1 < static_cast<size_type>(node->count)) {
+      return { const_cast<node_base *>(node), static_cast<node_count_type>(pos + 1), false };
+    }
+    for (;;) {
+      node_base const *const parent = node->parent;
+      if (parent == nullptr) return { nullptr, 0, false };
+      size_type const child_pos = static_cast<size_type>(node->position);
+      if (child_pos < static_cast<size_type>(parent->count)) {
+        return { const_cast<node_base *>(parent), static_cast<node_count_type>(child_pos), false };
+      }
+      node = parent;
+    }
+  }
+
+  /** @brief Counts equivalent keys from a B-tree lower bound, using a short in-order scan before falling back. */
+  template <class K, bool BTreeOnly = node_policy::values_in_internal_nodes>
+  requires BTreeOnly
+  [[nodiscard]] constexpr size_type btree_equal_count_from_(location const &first, K const &key) const noexcept
+  {
+    constexpr size_type scan_limit = 32;
+    size_type total                = 1;
+    location loc                   = btree_in_order_successor_(first);
+    for (size_type step = 1; step < scan_limit && loc.node != nullptr; ++step) {
+      assert(static_cast<size_type>(loc.position) < static_cast<size_type>(loc.node->count));
+      if (comp_(key, node_policy::key_at(loc.node, static_cast<size_type>(loc.position)))) return total;
+      ++total;
+      loc = btree_in_order_successor_(loc);
+    }
+    if (loc.node == nullptr) return total;
+    location const last = upper_bound_loc_(key);
+    return range_distance_(first, last.node, last.node != nullptr ? static_cast<size_type>(last.position) : 0);
+  }
+
+  /** @brief True when `ancestor` is `node` or one of its ancestors. */
+  [[nodiscard]] static constexpr bool node_contains_(node_base const *ancestor, node_base const *node) noexcept
+  {
+    for (node_base const *probe = node; probe != nullptr; probe = probe->parent) {
+      if (probe == ancestor) return true;
+    }
+    return false;
+  }
+
+  /** @brief Bottom-up erases `count` consecutive in-order elements, batching each leaf chunk. */
+  constexpr location erase_range_bottom_up_(location cur, size_type count, node_base const *last_node = nullptr)
+  {
+    assert(cur.node != nullptr && count > 0 && count <= size_);
+    bool last_may_have_moved = false;
+    while (count != 0) {
+      assert(cur.node != nullptr);
+      if (cur.node->is_leaf()) {
+        auto *const leaf = static_cast<leaf_node *>(cur.node);
+        if constexpr (node_policy::leaf_linked) {
+          if (cur.position == 0) [[likely]] {
+            node_base *probe           = cur.node;
+            node_base *candidate       = nullptr;
+            size_type candidate_sz     = 0;
+            bool candidate_count_known = false;
+            while (probe->parent != nullptr) {
+              if (last_node != nullptr && !last_may_have_moved) {
+                if (node_contains_(probe, last_node)) break;
+              } else {
+                size_type const c = subtree_value_count_bounded_(probe, count);
+                if (c > count) break;
+                candidate_sz          = c;
+                candidate_count_known = true;
+              }
+              candidate = probe;
+              if (probe->position != 0) break;
+              probe = probe->parent;
+            }
+            if (candidate != nullptr) {
+              if (!candidate_count_known) {
+                candidate_sz = subtree_value_count_bounded_(candidate, count);
+              }
+              // Batch adjacent complete siblings under the candidate's parent.
+              // This removes several child subtrees and one parent repair even
+              // when the parent is still non-minimal after the excision.
+              if (candidate_sz < count && candidate->parent != nullptr) {
+                auto *const parent            = static_cast<internal_node *>(candidate->parent);
+                size_type const p             = static_cast<size_type>(candidate->position);
+                size_type const parent_values = static_cast<size_type>(parent->count);
+                size_type q                   = p;
+                size_type batch_sz            = candidate_sz;
+                size_type remaining           = count - batch_sz;
+                while (q < parent_values && remaining != 0) {
+                  size_type const next = q + 1;
+                  if (p == 0 && next == parent_values) break;
+                  size_type const c = subtree_value_count_bounded_(parent->children[next], remaining);
+                  if (c > remaining) break;
+                  batch_sz += c;
+                  remaining -= c;
+                  q = next;
+                }
+                if (q > p) {
+                  size_type removed = 0;
+                  cur               = excise_bplus_children_(parent, p, q, &removed);
+                  assert(removed == batch_sz);
+                  count -= removed;
+                  continue;
+                }
+              }
+              size_type removed = 0;
+              cur               = excise_bplus_subtree_(candidate, &removed);
+              assert(removed <= count);
+              count -= removed;
+              continue;
+            }
+          }
+        } else if constexpr (node_policy::values_in_internal_nodes) {
+          // A B-tree child subtree plus the parent value that follows it is a
+          // contiguous in-order unit; batch whole units from one parent.
+          if (cur.position == 0) {
+            node_base *child           = cur.node;
+            auto *parent               = static_cast<internal_node *>(child->parent);
+            internal_node *best_parent = nullptr;
+            size_type best_first       = 0;
+            size_type best_last        = 0;
+            size_type best_removed     = 0;
+            size_type child_values     = static_cast<size_type>(child->count);
+            while (parent != nullptr) {
+              size_type const p             = static_cast<size_type>(child->position);
+              size_type const parent_values = static_cast<size_type>(parent->count);
+              if (p >= parent_values || count <= 1) break;
+              size_type const limit = count - 1;
+              if (child_values > limit) break;
+
+              size_type q         = p;
+              size_type removed   = child_values + 1;
+              size_type remaining = count - removed;
+              while (q + 1 < parent_values) {
+                if (remaining <= 1) break;
+                size_type const next_limit      = remaining - 1;
+                node_base const *const next_sub = parent->children[q + 1];
+                size_type const c               = next_sub->is_leaf()
+                                                    ? static_cast<size_type>(next_sub->count)
+                                                    : btree_subtree_value_count_bounded_(next_sub, next_limit);
+                if (c > next_limit) break;
+                size_type const need = c + 1;
+                removed += need;
+                remaining -= need;
+                ++q;
+              }
+              best_parent  = parent;
+              best_first   = p;
+              best_last    = q;
+              best_removed = removed;
+              if (p != 0) break;
+              if (q + 1 != parent_values) break;
+              node_base *const next_child = static_cast<node_base *>(parent);
+              if (next_child->parent == nullptr) break;
+              // The prefix consumed every parent value, leaving only the last
+              // child. Carry its count into the parent level so the same
+              // nodes are not recounted for each ancestor candidate.
+              if (removed >= limit) break;
+              size_type const tail_limit  = limit - removed;
+              node_base const *const tail = parent->children[parent_values];
+              size_type const tail_values = tail->is_leaf()
+                                              ? static_cast<size_type>(tail->count)
+                                              : btree_subtree_value_count_bounded_(tail, tail_limit);
+              if (tail_values > tail_limit) break;
+              child_values = removed + tail_values;
+              child        = next_child;
+              parent       = static_cast<internal_node *>(next_child->parent);
+            }
+            if (best_parent != nullptr) {
+              size_type removed = 0;
+              cur               = excise_btree_units_(best_parent, best_first, best_last, &removed);
+              assert(removed == best_removed);
+              count -= removed;
+              continue;
+            }
+          }
+        }
+        assert(static_cast<size_type>(cur.position) < static_cast<size_type>(cur.node->count));
+        size_type const pos         = static_cast<size_type>(cur.position);
+        size_type const in_leaf     = static_cast<size_type>(leaf->count) - pos;
+        size_type const erase_count = count < in_leaf ? count : in_leaf;
+        if constexpr (node_policy::values_in_internal_nodes) {
+          cur = erase_bottom_up_leaf_range_<true>(leaf, pos, erase_count, nullptr);
+        } else {
+          erase_key_pool pool;
+          plan_bottom_up_bplus_batch_(leaf, pos, erase_count, pool);
+          cur = erase_bottom_up_leaf_range_<true>(leaf, pos, erase_count, &pool);
+          pool.assert_consumed();
+        }
+        count -= erase_count;
+        if (count != 0) last_may_have_moved = true;
+      } else {
+        assert(static_cast<size_type>(cur.position) < static_cast<size_type>(cur.node->count));
+        if constexpr (node_policy::values_in_internal_nodes) {
+          cur = erase_bottom_up_btree_internal_<true>(cur.node, static_cast<size_type>(cur.position));
+          --count;
+        } else {
+          assert(false && "b+ tree range erase must address leaf values");
+        }
+      }
+    }
+    return cur;
   }
 
   // ---- Top-down erasure -----------------------------------------------------
@@ -6395,12 +7473,27 @@ private:
       (void) erase_at_<false>(first.node, static_cast<size_type>(first.position));
       return 1;
     } else {
-      location const last = upper_bound_loc_(key);
-      size_type count     = 0;
-      for (const_iterator it = make_const_iter_(first), end_it = make_const_iter_(last); it != end_it; ++it) ++count;
-      location cur = first;
-      for (size_type i = 0; i < count; ++i) {
-        cur = erase_at_<true>(cur.node, static_cast<size_type>(cur.position));
+      size_type count;
+      if constexpr (node_policy::values_in_internal_nodes) {
+        count = btree_equal_count_from_(first, key);
+      } else {
+        count = bplus_equal_count_from_(first, key);
+      }
+      if (count == 1) {
+        (void) erase_at_<false>(first.node, static_cast<size_type>(first.position));
+        return 1;
+      }
+      if constexpr (rebalance_direction == btree_rebalance_direction::bottom_up) {
+        if (count == size_) [[unlikely]] {
+          clear();
+        } else {
+          (void) erase_range_bottom_up_(first, count);
+        }
+      } else {
+        location cur = first;
+        for (size_type i = 0; i < count; ++i) {
+          cur = erase_at_<true>(cur.node, static_cast<size_type>(cur.position));
+        }
       }
       return count;
     }
