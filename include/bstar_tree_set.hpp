@@ -59,10 +59,10 @@ namespace stdex
  * is merged away. All other elements' iterators and references stay valid.
  *
  * @tparam KeyType   Key and element type.
- * @tparam N         Maximum fanout; must be even and >= 4. The default is
- *                   derived from a 256-byte budget covering the larger of the
- *                   leaf and internal node layouts, so it tracks both the value
- *                   size and the child-pointer overhead.
+ * @tparam N         Maximum fanout; must be >= 4. The default is derived from a
+ *                   256-byte leaf-node budget, so it tracks the value size;
+ *                   internal nodes use the same slot count and may exceed that
+ *                   budget.
  * @tparam Compare   Key comparator.
  * @tparam Allocator Allocator; its value_type must be `KeyType`.
  */
@@ -78,7 +78,7 @@ class bstar_tree_set
   static_assert(std::is_same_v<typename std::allocator_traits<Allocator>::value_type, typename base::value_type>,
                 "allocator value_type must match the container value_type");
 
-  static_assert(N >= 4 && N % 2 == 0, "fanout N must be even and at least 4 for a B* tree");
+  static_assert(N >= 4, "fanout N must be at least 4");
 
 public:
   // ---------------------------------------------------------------------------
@@ -162,8 +162,8 @@ public:
  * equivalent range, and `count(key)` reports its size.
  *
  * @tparam KeyType   Key and element type.
- * @tparam N         Maximum fanout; must be even and >= 4. The default follows
- *                   the same 256-byte node budget as @ref bstar_tree_set.
+ * @tparam N         Maximum fanout; must be >= 4. The default follows the same
+ *                   256-byte leaf-node budget as @ref bstar_tree_set.
  * @tparam Compare   Key comparator.
  * @tparam Allocator Allocator; its value_type must be `KeyType`.
  */
@@ -179,7 +179,7 @@ class bstar_tree_multiset
   static_assert(std::is_same_v<typename std::allocator_traits<Allocator>::value_type, typename base::value_type>,
                 "allocator value_type must match the container value_type");
 
-  static_assert(N >= 4 && N % 2 == 0, "fanout N must be even and at least 4 for a B* tree");
+  static_assert(N >= 4, "fanout N must be at least 4");
 
 public:
   // Re-exposed from `btree`; the contracts live on the base class.
@@ -252,7 +252,7 @@ public:
 // Deduction guides
 //
 // Each guide deduces Key/Compare/Allocator and lets the class default compute
-// N from the leaf/internal node budget.
+// N from the leaf node budget.
 // -----------------------------------------------------------------------------
 
 template <class InputIt, std::size_t N = btree_default_fanout<bstar_tree_set_traits<std::iter_value_t<InputIt>>>,

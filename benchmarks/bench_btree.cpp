@@ -24,7 +24,10 @@
 /// builds the container once outside the timed loop. Erase builds a fresh
 /// container per iteration under PauseTiming and times only the erase pass.
 /// Multi-key erasure uses fixed-seed repeated-key groups to exercise
-/// `erase(key)` over large equivalence classes.
+/// `erase(key)` over large equivalence classes. The TopDown erase variants
+/// select top-down underflow repair; insertion ignores `rebalance_direction`
+/// and always uses the unified planned pass, so it is not duplicated by
+/// direction.
 ///
 /// Set STDEX_BENCH_BTREE_ERASE_ONLY=1 to compile only the erase suite while
 /// tuning erasure; the pre-existing Insert/Find benchmarks are then skipped.
@@ -395,13 +398,13 @@ struct bench_traits : BaseTraits
 template <stdex::btree_flavor Flavor,
           stdex::btree_insert_overflow_action Overflow,
           stdex::btree_rebalance_direction Direction>
-using top_down_map = stdex::btree<
+using erase_direction_map = stdex::btree<
     bench_traits<stdex::btree_map_traits<int, int>, Flavor, Overflow, Direction>>;
 
 template <stdex::btree_flavor Flavor,
           stdex::btree_insert_overflow_action Overflow,
           stdex::btree_rebalance_direction Direction>
-using top_down_set = stdex::btree<
+using erase_direction_set = stdex::btree<
     bench_traits<stdex::btree_set_traits<int>, Flavor, Overflow, Direction>>;
 
 struct Registrar
@@ -425,20 +428,6 @@ struct Registrar
     register_benchmarks<stdex::bstarplus_tree_map<int, int,
                                                    stdex::btree_leaf_fanout<stdex::bstarplus_tree_map_traits<int, int>>>>("Map", "StdexBStarPlusLeaf");
 
-    using namespace stdex;
-    register_benchmarks<top_down_map<btree_flavor::b_tree,
-                                     btree_insert_overflow_action::median_split,
-                                     btree_rebalance_direction::top_down>>("Map", "StdexBTreeTopDown");
-    register_benchmarks<top_down_map<btree_flavor::b_plus_tree,
-                                     btree_insert_overflow_action::median_split,
-                                     btree_rebalance_direction::top_down>>("Map", "StdexBPlusTopDown");
-    register_benchmarks<top_down_map<btree_flavor::b_tree,
-                                     btree_insert_overflow_action::redistribute_then_split,
-                                     btree_rebalance_direction::top_down>>("Map", "StdexBStarTopDown");
-    register_benchmarks<top_down_map<btree_flavor::b_plus_tree,
-                                     btree_insert_overflow_action::redistribute_then_split,
-                                     btree_rebalance_direction::top_down>>("Map", "StdexBStarPlusTopDown");
-
     register_benchmarks<std::set<int>>("Set", "Std");
     register_benchmarks<absl::btree_set<int>>("Set", "Absl");
     register_benchmarks<stdex::btree_set<int>>("Set", "StdexBTree");
@@ -453,18 +442,6 @@ struct Registrar
                                                stdex::btree_leaf_fanout<stdex::bstar_tree_set_traits<int>>>>("Set", "StdexBStarLeaf");
     register_benchmarks<stdex::bstarplus_tree_set<int,
                                                    stdex::btree_leaf_fanout<stdex::bstarplus_tree_set_traits<int>>>>("Set", "StdexBStarPlusLeaf");
-    register_benchmarks<top_down_set<btree_flavor::b_tree,
-                                     btree_insert_overflow_action::median_split,
-                                     btree_rebalance_direction::top_down>>("Set", "StdexBTreeTopDown");
-    register_benchmarks<top_down_set<btree_flavor::b_plus_tree,
-                                     btree_insert_overflow_action::median_split,
-                                     btree_rebalance_direction::top_down>>("Set", "StdexBPlusTopDown");
-    register_benchmarks<top_down_set<btree_flavor::b_tree,
-                                     btree_insert_overflow_action::redistribute_then_split,
-                                     btree_rebalance_direction::top_down>>("Set", "StdexBStarTopDown");
-    register_benchmarks<top_down_set<btree_flavor::b_plus_tree,
-                                     btree_insert_overflow_action::redistribute_then_split,
-                                     btree_rebalance_direction::top_down>>("Set", "StdexBStarPlusTopDown");
 #endif // !STDEX_BENCH_BTREE_ERASE_ONLY
 
 #if !STDEX_BENCH_BTREE_ERASE_ONLY
@@ -476,6 +453,23 @@ struct Registrar
     register_erase_benchmarks<stdex::bplus_tree_map<int, int>>("Map", "StdexBPlus");
     register_erase_benchmarks<stdex::bstar_tree_map<int, int>>("Map", "StdexBStar");
     register_erase_benchmarks<stdex::bstarplus_tree_map<int, int>>("Map", "StdexBStarPlus");
+    using namespace stdex;
+    register_erase_benchmarks<erase_direction_map<btree_flavor::b_tree,
+                                                   btree_insert_overflow_action::median_split,
+                                                   btree_rebalance_direction::top_down>>(
+        "Map", "StdexBTreeEraseTopDown");
+    register_erase_benchmarks<erase_direction_map<btree_flavor::b_plus_tree,
+                                                   btree_insert_overflow_action::median_split,
+                                                   btree_rebalance_direction::top_down>>(
+        "Map", "StdexBPlusEraseTopDown");
+    register_erase_benchmarks<erase_direction_map<btree_flavor::b_tree,
+                                                   btree_insert_overflow_action::redistribute_then_split,
+                                                   btree_rebalance_direction::top_down>>(
+        "Map", "StdexBStarEraseTopDown");
+    register_erase_benchmarks<erase_direction_map<btree_flavor::b_plus_tree,
+                                                   btree_insert_overflow_action::redistribute_then_split,
+                                                   btree_rebalance_direction::top_down>>(
+        "Map", "StdexBStarPlusEraseTopDown");
 
 #if !STDEX_BENCH_BTREE_ERASE_ONLY
     register_erase_benchmarks<std::set<int>>("Set", "Std");
@@ -486,6 +480,22 @@ struct Registrar
     register_erase_benchmarks<stdex::bplus_tree_set<int>>("Set", "StdexBPlus");
     register_erase_benchmarks<stdex::bstar_tree_set<int>>("Set", "StdexBStar");
     register_erase_benchmarks<stdex::bstarplus_tree_set<int>>("Set", "StdexBStarPlus");
+    register_erase_benchmarks<erase_direction_set<btree_flavor::b_tree,
+                                                   btree_insert_overflow_action::median_split,
+                                                   btree_rebalance_direction::top_down>>(
+        "Set", "StdexBTreeEraseTopDown");
+    register_erase_benchmarks<erase_direction_set<btree_flavor::b_plus_tree,
+                                                   btree_insert_overflow_action::median_split,
+                                                   btree_rebalance_direction::top_down>>(
+        "Set", "StdexBPlusEraseTopDown");
+    register_erase_benchmarks<erase_direction_set<btree_flavor::b_tree,
+                                                   btree_insert_overflow_action::redistribute_then_split,
+                                                   btree_rebalance_direction::top_down>>(
+        "Set", "StdexBStarEraseTopDown");
+    register_erase_benchmarks<erase_direction_set<btree_flavor::b_plus_tree,
+                                                   btree_insert_overflow_action::redistribute_then_split,
+                                                   btree_rebalance_direction::top_down>>(
+        "Set", "StdexBStarPlusEraseTopDown");
 
 #if !STDEX_BENCH_BTREE_ERASE_ONLY
     register_multi_erase_benchmarks<std::multimap<int, int>>("Std");

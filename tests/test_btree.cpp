@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <array>
+#include <compare>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -43,6 +44,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -107,8 +109,8 @@ int g_fail = 0;
 
 #define SECTION(name) std::printf("\n=== %s ===\n", name)
 
-// Engines with a small, even fanout so hand-built trees can satisfy the minimum
-// occupancy rule (min values per node = (N-1)/2).
+// Engines with a small fanout so hand-built trees can satisfy the minimum
+// occupancy rule (min values per node = (N - 1) / 2).
 template <class Traits, std::size_t N = 4>
 using engine = stdex::btree<Traits, N>;
 
@@ -356,7 +358,7 @@ void test_node_layout()
   static_assert(!btree_detail::btree_access<bt_str_tree>::key_slot_byte_relocatable,
                 "non-trivially-copyable keys must not be relocated by bytes");
 
-  // Count type must hold the overflow value N (bottom-up reserves one extra slot).
+  // Count type must represent `0..N` including the child index range `0..N`.
   static_assert(std::is_same_v<btree_detail::btree_node_count_type<255>, std::uint8_t>);
   static_assert(std::is_same_v<btree_detail::btree_node_count_type<256>, std::uint16_t>);
 
@@ -692,12 +694,12 @@ void test_bplus_separator_and_chain()
 // Constructor fanout sanity (compile-time).
 // -----------------------------------------------------------------------------
 template <btree_traits Traits, std::size_t N = 4>
-consteval std::size_t largest_even_fanout_within_1024()
+consteval std::size_t largest_fanout_within_1024()
 {
-  if constexpr (N + 2 <= 254 &&
-                btree_leaf_node_size<Traits, N + 2> <= 1024 &&
-                btree_internal_node_size<Traits, N + 2> <= 1024) {
-    return largest_even_fanout_within_1024<Traits, N + 2>();
+  if constexpr (N + 1 <= 254 &&
+                btree_leaf_node_size<Traits, N + 1> <= 1024 &&
+                btree_internal_node_size<Traits, N + 1> <= 1024) {
+    return largest_fanout_within_1024<Traits, N + 1>();
   } else {
     return N;
   }
@@ -719,58 +721,57 @@ void test_fanout_static()
 {
   SECTION("fanout static asserts");
   static_assert(map_engine::fanout == 4, "fanout reflects N");
-  static_assert(map_engine::max_values_per_node == 3, "max values = N-1");
+  static_assert(map_engine::max_values_per_node == 4, "max values = N");
   static_assert(map_engine::min_values_per_node == 1, "min values = (N-1)/2");
   static_assert(map_engine::min_children_per_node == 2, "min children = min values + 1");
 
+  // Leaf-only budget: matching Abseil's node-slot calculation, internal nodes
+  // share the leaf-derived fanout and may exceed the 256-byte leaf target.
   using map_traits = btree_map_traits<int, int>;
   constexpr std::size_t map_default = btree_default_fanout<map_traits>;
-  static_assert(map_default >= 4 && map_default % 2 == 0);
-  static_assert(btree_detail::btree_node_size<map_traits, map_default> <= 256,
-                "default fanout keeps both node kinds within the budget");
+  static_assert(map_default >= 4);
   static_assert(btree_leaf_node_size<map_traits, map_default> <= 256);
-  static_assert(btree_internal_node_size<map_traits, map_default> <= 256);
+  static_assert(btree_leaf_node_size<map_traits, map_default + 1> > 256,
+                "default fanout is the largest leaf fanout fitting the leaf budget");
+  static_assert(btree_internal_node_size<map_traits, map_default> > 256,
+                "leaf-derived fanout intentionally lets internal nodes exceed 256 bytes");
 
   using bp_traits = bplus_tree_map_traits<int, int>;
   constexpr std::size_t bp_default = btree_default_fanout<bp_traits>;
-  static_assert(bp_default >= 4 && bp_default % 2 == 0);
-  static_assert(btree_detail::btree_node_size<bp_traits, bp_default> <= 256,
-                "B+ default fanout keeps both node kinds within the budget");
+  static_assert(bp_default >= 4);
   static_assert(btree_leaf_node_size<bp_traits, bp_default> <= 256);
-  static_assert(btree_internal_node_size<bp_traits, bp_default> <= 256);
+  static_assert(btree_leaf_node_size<bp_traits, bp_default + 1> > 256);
+  static_assert(btree_internal_node_size<bp_traits, bp_default> > 256);
 
-  // Abseil-style strategy: leaves honor the 256-byte budget, internal nodes
-  // are allowed to grow past it because the shared fanout is larger.
   constexpr std::size_t map_leaf = btree_leaf_fanout<map_traits>;
-  static_assert(map_leaf >= map_default && map_leaf % 2 == 0);
+  static_assert(map_leaf == map_default);
   static_assert(btree_leaf_node_size<map_traits, map_leaf> <= 256);
-  static_assert(btree_leaf_node_size<map_traits, map_leaf + 2> > 256,
-                "leaf fanout is the largest even fanout fitting the leaf budget");
-  static_assert(btree_internal_node_size<map_traits, map_leaf> > 256,
-                "leaf-derived fanout intentionally lets internal nodes exceed 256 bytes");
+  static_assert(btree_leaf_node_size<map_traits, map_leaf + 1> > 256);
+  static_assert(btree_internal_node_size<map_traits, map_leaf> > 256);
 
   constexpr std::size_t bp_leaf = btree_leaf_fanout<bp_traits>;
-  static_assert(bp_leaf >= bp_default && bp_leaf % 2 == 0);
+  static_assert(bp_leaf == bp_default);
   static_assert(btree_leaf_node_size<bp_traits, bp_leaf> <= 256);
-  static_assert(btree_leaf_node_size<bp_traits, bp_leaf + 2> > 256);
+  static_assert(btree_leaf_node_size<bp_traits, bp_leaf + 1> > 256);
   static_assert(btree_internal_node_size<bp_traits, bp_leaf> > 256);
 
   constexpr std::size_t set_leaf = btree_leaf_fanout<btree_set_traits<int>>;
   constexpr std::size_t bpset_leaf = btree_leaf_fanout<bplus_tree_set_traits<int>>;
   static_assert(btree_leaf_node_size<btree_set_traits<int>, set_leaf> <= 256);
-  static_assert(btree_leaf_node_size<btree_set_traits<int>, set_leaf + 2> > 256);
+  static_assert(btree_leaf_node_size<btree_set_traits<int>, set_leaf + 1> > 256);
   static_assert(btree_internal_node_size<btree_set_traits<int>, set_leaf> > 256);
   static_assert(btree_leaf_node_size<bplus_tree_set_traits<int>, bpset_leaf> <= 256);
-  static_assert(btree_leaf_node_size<bplus_tree_set_traits<int>, bpset_leaf + 2> > 256);
+  static_assert(btree_leaf_node_size<bplus_tree_set_traits<int>, bpset_leaf + 1> > 256);
   static_assert(btree_internal_node_size<bplus_tree_set_traits<int>, bpset_leaf> > 256);
 
-  // Users can derive a custom even fanout from the public node-size queries.
-  constexpr std::size_t custom_map_n = largest_even_fanout_within_1024<map_traits>();
-  static_assert(custom_map_n >= map_leaf && custom_map_n % 2 == 0);
+  // Users can derive a custom fanout from the public node-size queries; odd
+  // fanouts are valid.
+  constexpr std::size_t custom_map_n = largest_fanout_within_1024<map_traits>();
+  static_assert(custom_map_n >= map_leaf);
   static_assert(btree_leaf_node_size<map_traits, custom_map_n> <= 1024);
   static_assert(btree_internal_node_size<map_traits, custom_map_n> <= 1024);
-  static_assert(btree_leaf_node_size<map_traits, custom_map_n + 2> > 1024 ||
-                btree_internal_node_size<map_traits, custom_map_n + 2> > 1024);
+  static_assert(btree_leaf_node_size<map_traits, custom_map_n + 1> > 1024 ||
+                btree_internal_node_size<map_traits, custom_map_n + 1> > 1024);
   CHECK(true);
 }
 
@@ -803,8 +804,8 @@ void test_leaf_fanout_runtime()
 {
   SECTION("leaf-derived fanout strategy runtime");
   using map_traits = btree_map_traits<int, int>;
-  constexpr std::size_t custom_n = largest_even_fanout_within_1024<map_traits>();
-  static_assert(custom_n >= 4 && custom_n % 2 == 0);
+  constexpr std::size_t custom_n = largest_fanout_within_1024<map_traits>();
+  static_assert(custom_n >= 4);
 
   run_leaf_fanout_case<btree_map<int, int, btree_leaf_fanout<map_traits>>>();
   run_leaf_fanout_case<btree_set<int, btree_leaf_fanout<btree_set_traits<int>>>>();
@@ -1763,6 +1764,9 @@ void test_lookup_default_comparator()
 // Insertion tests.
 // -----------------------------------------------------------------------------
 
+// `Direction` selects erase underflow repair only; insertion always uses the
+// unified planned pass, so matrix entries with `top_down` verify that the erase
+// axis does not change insertion behavior.
 template <class BaseTraits, btree_flavor Flavor, btree_insert_overflow_action Overflow,
           btree_rebalance_direction Direction, btree_key_multiplicity Multi = btree_key_multiplicity::unique>
 struct insert_test_traits : BaseTraits
@@ -2074,7 +2078,7 @@ template <class Traits, template <class> class Fanout>
 void run_insert_matrix_entry(char const *name)
 {
   constexpr std::size_t N = Fanout<Traits>::value;
-  static_assert(N >= 4 && N % 2 == 0);
+  static_assert(N >= 4);
   if constexpr (Traits::key_multiplicity == btree_key_multiplicity::multi) {
     run_multi_insert_matrix<Traits, N>(name);
   } else {
@@ -2099,19 +2103,19 @@ void run_insert_policy_matrix()
   run_insert_matrix_entry<insert_test_traits<set_traits, bp, med, bu>, Fanout>("bp med bu set");
   run_insert_matrix_entry<insert_test_traits<set_traits, bt, bstar, bu>, Fanout>("bt bstar bu set");
   run_insert_matrix_entry<insert_test_traits<set_traits, bp, bstar, bu>, Fanout>("bp bstar bu set");
-  run_insert_matrix_entry<insert_test_traits<set_traits, bt, med, td>, Fanout>("bt med td set");
-  run_insert_matrix_entry<insert_test_traits<set_traits, bp, med, td>, Fanout>("bp med td set");
-  run_insert_matrix_entry<insert_test_traits<set_traits, bt, bstar, td>, Fanout>("bt bstar td set");
-  run_insert_matrix_entry<insert_test_traits<set_traits, bp, bstar, td>, Fanout>("bp bstar td set");
+  run_insert_matrix_entry<insert_test_traits<set_traits, bt, med, td>, Fanout>("bt med erase-td set");
+  run_insert_matrix_entry<insert_test_traits<set_traits, bp, med, td>, Fanout>("bp med erase-td set");
+  run_insert_matrix_entry<insert_test_traits<set_traits, bt, bstar, td>, Fanout>("bt bstar erase-td set");
+  run_insert_matrix_entry<insert_test_traits<set_traits, bp, bstar, td>, Fanout>("bp bstar erase-td set");
 
   run_insert_matrix_entry<insert_test_traits<map_traits, bt, med, bu>, Fanout>("bt med bu map");
   run_insert_matrix_entry<insert_test_traits<map_traits, bp, med, bu>, Fanout>("bp med bu map");
   run_insert_matrix_entry<insert_test_traits<map_traits, bt, bstar, bu>, Fanout>("bt bstar bu map");
   run_insert_matrix_entry<insert_test_traits<map_traits, bp, bstar, bu>, Fanout>("bp bstar bu map");
-  run_insert_matrix_entry<insert_test_traits<map_traits, bt, med, td>, Fanout>("bt med td map");
-  run_insert_matrix_entry<insert_test_traits<map_traits, bp, med, td>, Fanout>("bp med td map");
-  run_insert_matrix_entry<insert_test_traits<map_traits, bt, bstar, td>, Fanout>("bt bstar td map");
-  run_insert_matrix_entry<insert_test_traits<map_traits, bp, bstar, td>, Fanout>("bp bstar td map");
+  run_insert_matrix_entry<insert_test_traits<map_traits, bt, med, td>, Fanout>("bt med erase-td map");
+  run_insert_matrix_entry<insert_test_traits<map_traits, bp, med, td>, Fanout>("bp med erase-td map");
+  run_insert_matrix_entry<insert_test_traits<map_traits, bt, bstar, td>, Fanout>("bt bstar erase-td map");
+  run_insert_matrix_entry<insert_test_traits<map_traits, bp, bstar, td>, Fanout>("bp bstar erase-td map");
 
   run_insert_matrix_entry<insert_test_traits<set_traits, bt, med, bu, multi>, Fanout>("bt med bu multi set");
   run_insert_matrix_entry<insert_test_traits<set_traits, bp, med, bu, multi>, Fanout>("bp med bu multi set");
@@ -2131,10 +2135,10 @@ void test_insert_matrix()
 
   run_unique_insert_matrix<insert_test_traits<btree_set_traits<int>, btree_flavor::b_plus_tree,
                                               btree_insert_overflow_action::redistribute_then_split,
-                                              btree_rebalance_direction::top_down>, 6>("bp bstar td set n6");
+                                              btree_rebalance_direction::top_down>, 6>("bp bstar erase-td set n6");
   run_unique_insert_matrix<insert_test_traits<btree_map_traits<int, int>, btree_flavor::b_plus_tree,
                                               btree_insert_overflow_action::redistribute_then_split,
-                                              btree_rebalance_direction::top_down>, 6>("bp bstar td map n6");
+                                              btree_rebalance_direction::top_down>, 6>("bp bstar erase-td map n6");
 }
 
 template <class Traits, std::size_t N>
@@ -2238,19 +2242,19 @@ void test_insert_hints()
                                            btree_rebalance_direction::bottom_up>, 4>("bp bstar bu");
   run_insert_hint_case<insert_test_traits<btree_set_traits<int>, btree_flavor::b_tree,
                                            btree_insert_overflow_action::median_split,
-                                           btree_rebalance_direction::top_down>, 4>("bt med td");
+                                           btree_rebalance_direction::top_down>, 4>("bt med erase-td");
   run_insert_hint_case<insert_test_traits<btree_set_traits<int>, btree_flavor::b_plus_tree,
                                            btree_insert_overflow_action::median_split,
-                                           btree_rebalance_direction::top_down>, 4>("bp med td");
+                                           btree_rebalance_direction::top_down>, 4>("bp med erase-td");
   run_insert_hint_case<insert_test_traits<btree_set_traits<int>, btree_flavor::b_tree,
                                            btree_insert_overflow_action::redistribute_then_split,
-                                           btree_rebalance_direction::top_down>, 4>("bt bstar td");
+                                           btree_rebalance_direction::top_down>, 4>("bt bstar erase-td");
   run_insert_hint_case<insert_test_traits<btree_set_traits<int>, btree_flavor::b_plus_tree,
                                            btree_insert_overflow_action::redistribute_then_split,
-                                           btree_rebalance_direction::top_down>, 4>("bp bstar td");
+                                           btree_rebalance_direction::top_down>, 4>("bp bstar erase-td");
   run_insert_hint_case<insert_test_traits<btree_set_traits<int>, btree_flavor::b_plus_tree,
                                            btree_insert_overflow_action::redistribute_then_split,
-                                           btree_rebalance_direction::top_down>, 6>("bp bstar td n6");
+                                           btree_rebalance_direction::top_down>, 6>("bp bstar erase-td n6");
 
   run_insert_hint_case<insert_test_traits<btree_set_traits<int>, btree_flavor::b_tree,
                                            btree_insert_overflow_action::median_split,
@@ -2656,13 +2660,13 @@ void run_alloc_throw_case(char const *name)
   alloc_control::set(-1);
   CHECK(threw);
   CHECK(t.empty());
+  constexpr std::size_t full_root_count = Tree::max_values_per_node;
   (void) t.emplace(1);
   CHECK(t.size() == 1);
   Access::verify(t);
 
-  (void) t.emplace(2);
-  (void) t.emplace(3);
-  CHECK(t.size() == 3);
+  for (int key = 2; key <= static_cast<int>(full_root_count); ++key) (void) t.emplace(key);
+  CHECK(t.size() == full_root_count);
   std::vector<int> const before_keys = collect_insert_keys(t);
   alloc_control::set(1);
   threw = false;
@@ -2673,11 +2677,11 @@ void run_alloc_throw_case(char const *name)
   }
   alloc_control::set(-1);
   CHECK(threw);
-  CHECK(t.size() == 3);
+  CHECK(t.size() == full_root_count);
   CHECK(collect_insert_keys(t) == before_keys);
   Access::verify(t);
   (void) t.emplace(0);
-  CHECK(t.size() == 4);
+  CHECK(t.size() == full_root_count + 1);
   Access::verify(t);
   (void) name;
 }
@@ -2724,17 +2728,10 @@ void run_alloc_script_case(int seed_count)
   CHECK(false);
 }
 
-template <class Traits, std::size_t N>
-constexpr bool insert_test_is_top_down()
-{
-  return Traits::rebalance_direction == btree_rebalance_direction::top_down;
-}
-
-template <class Traits, std::size_t N>
+template <class Traits, std::size_t N, int CopyBudget>
 void run_key_copy_throw_case(char const *name)
 {
   using Tree = engine<Traits, N>;
-  bool const top_down = insert_test_is_top_down<Traits, N>();
   std::mt19937 rng(991 + static_cast<unsigned>(N));
   std::uniform_int_distribution<int> dist(0, 500);
   Tree t;
@@ -2743,7 +2740,7 @@ void run_key_copy_throw_case(char const *name)
   for (int step = 0; step < 180; ++step) {
     int const key = dist(rng);
     if (ref.count(key) != 0) continue;
-    throw_key::copy_budget = top_down ? 1 : 0;
+    throw_key::copy_budget = CopyBudget;
     bool threw = false;
     try {
       throw_key k(key);
@@ -2912,16 +2909,16 @@ void test_insert_exception_safety()
                                           btree_rebalance_direction::bottom_up>, 4>("bp bstar bu");
   run_alloc_throw_case<insert_test_traits<set_traits, btree_flavor::b_tree,
                                           btree_insert_overflow_action::median_split,
-                                          btree_rebalance_direction::top_down>, 4>("bt med td");
+                                          btree_rebalance_direction::top_down>, 4>("bt med erase-td");
   run_alloc_throw_case<insert_test_traits<set_traits, btree_flavor::b_plus_tree,
                                           btree_insert_overflow_action::median_split,
-                                          btree_rebalance_direction::top_down>, 4>("bp med td");
+                                          btree_rebalance_direction::top_down>, 4>("bp med erase-td");
   run_alloc_throw_case<insert_test_traits<set_traits, btree_flavor::b_tree,
                                           btree_insert_overflow_action::redistribute_then_split,
-                                          btree_rebalance_direction::top_down>, 4>("bt bstar td");
+                                          btree_rebalance_direction::top_down>, 4>("bt bstar erase-td");
   run_alloc_throw_case<insert_test_traits<set_traits, btree_flavor::b_plus_tree,
                                           btree_insert_overflow_action::redistribute_then_split,
-                                          btree_rebalance_direction::top_down>, 4>("bp bstar td");
+                                          btree_rebalance_direction::top_down>, 4>("bp bstar erase-td");
 
   int const alloc_seeds[] = { 0, 1, 2, 3, 4, 5, 7, 10, 13, 16, 21, 26, 31 };
   for (int seed_count : alloc_seeds) {
@@ -2954,16 +2951,28 @@ void test_insert_exception_safety()
   using key_traits = btree_set_traits<throw_key>;
   run_key_copy_throw_case<insert_test_traits<key_traits, btree_flavor::b_plus_tree,
                                               btree_insert_overflow_action::median_split,
-                                              btree_rebalance_direction::bottom_up>, 4>("bp med bu");
-  run_key_copy_throw_case<insert_test_traits<key_traits, btree_flavor::b_plus_tree,
-                                              btree_insert_overflow_action::redistribute_then_split,
-                                              btree_rebalance_direction::bottom_up>, 4>("bp bstar bu");
+                                              btree_rebalance_direction::bottom_up>, 4, 0>("bp med bu copy0");
   run_key_copy_throw_case<insert_test_traits<key_traits, btree_flavor::b_plus_tree,
                                               btree_insert_overflow_action::median_split,
-                                              btree_rebalance_direction::top_down>, 4>("bp med td");
+                                              btree_rebalance_direction::bottom_up>, 4, 1>("bp med bu copy1");
   run_key_copy_throw_case<insert_test_traits<key_traits, btree_flavor::b_plus_tree,
                                               btree_insert_overflow_action::redistribute_then_split,
-                                              btree_rebalance_direction::top_down>, 4>("bp bstar td");
+                                              btree_rebalance_direction::bottom_up>, 4, 0>("bp bstar bu copy0");
+  run_key_copy_throw_case<insert_test_traits<key_traits, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::bottom_up>, 4, 1>("bp bstar bu copy1");
+  run_key_copy_throw_case<insert_test_traits<key_traits, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::median_split,
+                                              btree_rebalance_direction::top_down>, 4, 0>("bp med erase-td copy0");
+  run_key_copy_throw_case<insert_test_traits<key_traits, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::median_split,
+                                              btree_rebalance_direction::top_down>, 4, 1>("bp med erase-td copy1");
+  run_key_copy_throw_case<insert_test_traits<key_traits, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::top_down>, 4, 0>("bp bstar erase-td copy0");
+  run_key_copy_throw_case<insert_test_traits<key_traits, btree_flavor::b_plus_tree,
+                                              btree_insert_overflow_action::redistribute_then_split,
+                                              btree_rebalance_direction::top_down>, 4, 1>("bp bstar erase-td copy1");
 
   // Allocator `construct` runs only at public insertion boundaries; structural
   // commit and slot relocation must stay raw and nothrow.
@@ -2981,16 +2990,16 @@ void test_insert_exception_safety()
                                               btree_rebalance_direction::bottom_up>, 4>("bp bstar bu construct");
   run_construct_throw_case<insert_test_traits<set_traits, btree_flavor::b_tree,
                                               btree_insert_overflow_action::median_split,
-                                              btree_rebalance_direction::top_down>, 4>("bt med td construct");
+                                              btree_rebalance_direction::top_down>, 4>("bt med erase-td construct");
   run_construct_throw_case<insert_test_traits<set_traits, btree_flavor::b_plus_tree,
                                               btree_insert_overflow_action::median_split,
-                                              btree_rebalance_direction::top_down>, 4>("bp med td construct");
+                                              btree_rebalance_direction::top_down>, 4>("bp med erase-td construct");
   run_construct_throw_case<insert_test_traits<set_traits, btree_flavor::b_tree,
                                               btree_insert_overflow_action::redistribute_then_split,
-                                              btree_rebalance_direction::top_down>, 4>("bt bstar td construct");
+                                              btree_rebalance_direction::top_down>, 4>("bt bstar erase-td construct");
   run_construct_throw_case<insert_test_traits<set_traits, btree_flavor::b_plus_tree,
                                               btree_insert_overflow_action::redistribute_then_split,
-                                              btree_rebalance_direction::top_down>, 4>("bp bstar td construct");
+                                              btree_rebalance_direction::top_down>, 4>("bp bstar erase-td construct");
 
   run_construct_throw_case<insert_test_traits<set_traits, btree_flavor::b_tree,
                                               btree_insert_overflow_action::median_split,
@@ -3017,10 +3026,10 @@ void test_insert_exception_safety()
                                               btree_rebalance_direction::bottom_up>, 4>("bp med bu map construct");
   run_construct_throw_case<insert_test_traits<int_map_traits, btree_flavor::b_tree,
                                               btree_insert_overflow_action::redistribute_then_split,
-                                              btree_rebalance_direction::top_down>, 4>("bt bstar td map construct");
+                                              btree_rebalance_direction::top_down>, 4>("bt bstar erase-td map construct");
   run_construct_throw_case<insert_test_traits<int_map_traits, btree_flavor::b_plus_tree,
                                               btree_insert_overflow_action::redistribute_then_split,
-                                              btree_rebalance_direction::top_down>, 4>("bp bstar td map construct");
+                                              btree_rebalance_direction::top_down>, 4>("bp bstar erase-td map construct");
   run_construct_throw_case<insert_test_traits<int_map_traits, btree_flavor::b_tree,
                                               btree_insert_overflow_action::median_split,
                                               btree_rebalance_direction::bottom_up,
@@ -3039,10 +3048,10 @@ void test_insert_exception_safety()
                                                btree_rebalance_direction::bottom_up>, 4>("bp med bu scoped");
   run_scoped_allocator_case<insert_test_traits<aware_map_traits, btree_flavor::b_tree,
                                                btree_insert_overflow_action::redistribute_then_split,
-                                               btree_rebalance_direction::top_down>, 4>("bt bstar td scoped");
+                                               btree_rebalance_direction::top_down>, 4>("bt bstar erase-td scoped");
   run_scoped_allocator_case<insert_test_traits<aware_map_traits, btree_flavor::b_plus_tree,
                                                btree_insert_overflow_action::redistribute_then_split,
-                                               btree_rebalance_direction::top_down>, 4>("bp bstar td scoped");
+                                               btree_rebalance_direction::top_down>, 4>("bp bstar erase-td scoped");
 }
 
 // -----------------------------------------------------------------------------
@@ -3523,7 +3532,7 @@ void test_erase_structural_edges()
     CHECK(t.erase(15) == 1);
     remove_expected(15);
     CHECK_NOTHROW(verify_tree(t));
-    CHECK(root_keys() == std::vector<int> { 30, 55 });
+    CHECK(root_keys() == std::vector<int> { 55 });
 
     CHECK(t.erase(25) == 1);
     remove_expected(25);
@@ -3533,13 +3542,16 @@ void test_erase_structural_edges()
     CHECK(t.erase(30) == 1);
     remove_expected(30);
     CHECK_NOTHROW(verify_tree(t));
-    CHECK(root_keys() == std::vector<int> { 60 });
+    CHECK(root_keys().empty());
+    CHECK(acc_bpmap::root(t) != nullptr && acc_bpmap::root(t)->is_leaf() &&
+          acc_bpmap::root(t)->count == 2);
 
     CHECK(t.erase(55) == 1);
     remove_expected(55);
     CHECK_NOTHROW(verify_tree(t));
     CHECK(root_keys().empty());
-    CHECK(acc_bpmap::root(t) != nullptr && acc_bpmap::root(t)->is_leaf());
+    CHECK(acc_bpmap::root(t) != nullptr && acc_bpmap::root(t)->is_leaf() &&
+          acc_bpmap::root(t)->count == 1);
 
     CHECK(t.erase(60) == 1);
     remove_expected(60);
@@ -5482,6 +5494,1563 @@ void test_facade_inherited_constructors()
   run_facade_inherited_constructor_case<bstarplus_tree_multimap<int, int, 4, std::less<int>, map_alloc>>();
 }
 
+// -----------------------------------------------------------------------------
+// Node handles, extraction, and merge.
+// -----------------------------------------------------------------------------
+
+// Destructive move plus throwable copy: exposes whether a failed handle insert
+// merely kept a moved-from husk instead of the original element.
+struct handle_probe_key
+{
+  static inline int copy_budget = -1;
+  int value;
+
+  explicit handle_probe_key(int v) noexcept
+      : value { v }
+  {
+  }
+
+  handle_probe_key(handle_probe_key const &other)
+      : value { other.value }
+  {
+    if (copy_budget == 0) {
+      copy_budget = -1;
+      throw std::runtime_error("handle_probe_key copy");
+    }
+    if (copy_budget > 0) --copy_budget;
+  }
+
+  handle_probe_key(handle_probe_key &&other) noexcept
+      : value { other.value }
+  {
+    other.value = -1;
+  }
+
+  handle_probe_key &operator= (handle_probe_key const &other) noexcept
+  {
+    value = other.value;
+    return *this;
+  }
+
+  handle_probe_key &operator= (handle_probe_key &&other) noexcept
+  {
+    value       = other.value;
+    other.value = -1;
+    return *this;
+  }
+
+  friend bool operator< (handle_probe_key const &lhs, handle_probe_key const &rhs) noexcept
+  {
+    return lhs.value < rhs.value;
+  }
+};
+
+template <class Tree>
+std::vector<int> collect_handle_probe_keys(Tree const &tree)
+{
+  std::vector<int> keys;
+  for (auto const &key : tree) keys.push_back(key.value);
+  return keys;
+}
+
+template <class Map>
+void run_unique_map_node_handle_case(char const *name)
+{
+  using node_type = typename Map::node_type;
+  using insert_ret_type = decltype(std::declval<Map &>().insert(std::declval<node_type &&>()));
+  static_assert(std::is_same_v<insert_ret_type, typename Map::insert_return_type>);
+  static_assert(std::is_default_constructible_v<node_type>);
+  static_assert(std::is_nothrow_move_constructible_v<node_type>);
+  static_assert(std::is_nothrow_move_assignable_v<node_type>);
+  static_assert(!std::is_copy_constructible_v<node_type>);
+  static_assert(!std::is_copy_assignable_v<node_type>);
+
+  Map m;
+  for (int i = 0; i < 48; ++i) CHECK(m.emplace(i, i * 10).second);
+
+  auto nh = m.extract(17);
+  CHECK(!nh.empty() && static_cast<bool>(nh));
+  CHECK(nh.key() == 17 && nh.mapped() == 170);
+  CHECK(nh.value().first == 17 && nh.value().second == 170);
+  CHECK(nh.get_allocator() == m.get_allocator());
+  CHECK(m.size() == 47 && m.find(17) == m.end());
+  CHECK(m.extract(17).empty());
+  CHECK(m.extract(1000).empty());
+  CHECK(m.extract(m.cend()).empty());
+
+  node_type moved = std::move(nh);
+  CHECK(nh.empty());
+  CHECK(moved.key() == 17 && moved.mapped() == 170);
+  moved.key()    = 200;
+  moved.mapped() = 2000;
+  auto ins       = m.insert(std::move(moved));
+  CHECK(ins.inserted);
+  CHECK(ins.position != m.end() && ins.position->first == 200 && ins.position->second == 2000);
+  CHECK(ins.node.empty());
+  CHECK(moved.empty());
+  CHECK(m.size() == 48 && m.find(200)->second == 2000);
+
+  Map other;
+  CHECK(other.emplace(200, 999).second);
+  auto dup = other.extract(200);
+  CHECK(other.empty());
+  auto failed = m.insert(std::move(dup));
+  CHECK(!failed.inserted && failed.position->first == 200 && failed.position->second == 2000);
+  CHECK(!failed.node.empty() && failed.node.key() == 200 && failed.node.mapped() == 999);
+
+  auto hint_failed = m.insert(m.begin(), std::move(failed.node));
+  CHECK(hint_failed != m.end() && hint_failed->first == 200 && hint_failed->second == 2000);
+  CHECK(!failed.node.empty() && failed.node.key() == 200 && failed.node.mapped() == 999);
+
+  node_type empty;
+  auto empty_result = m.insert(std::move(empty));
+  CHECK(!empty_result.inserted && empty_result.position == m.end() && empty_result.node.empty());
+
+  auto hint_it = m.begin();
+  std::advance(hint_it, 6);
+  int const hint_key   = hint_it->first;
+  int const hint_value = hint_it->second;
+  auto hinted_node     = m.extract(hint_key);
+  CHECK(hinted_node.mapped() == hint_value);
+  hinted_node.key()    = 500;
+  hinted_node.mapped() = 5000;
+  auto inserted_hint   = m.insert(m.begin(), std::move(hinted_node));
+  CHECK(hinted_node.empty());
+  CHECK(inserted_hint != m.end() && inserted_hint->first == 500 && inserted_hint->second == 5000);
+
+  auto it = m.begin();
+  std::advance(it, 5);
+  int const first_key   = it->first;
+  int const first_value = it->second;
+  auto next             = it;
+  ++next;
+  int const next_key       = next->first;
+  std::size_t const before = m.size();
+  auto got                 = m.extract_and_get_next(it);
+  CHECK(got.node.key() == first_key && got.node.mapped() == first_value);
+  CHECK(got.next != m.end() && got.next->first == next_key);
+  CHECK(m.size() + 1 == before);
+  CHECK(m.find(first_key) == m.end());
+
+  auto last = m.end();
+  --last;
+  int const last_key       = last->first;
+  int const last_value     = last->second;
+  std::size_t const last_before = m.size();
+  auto last_got            = m.extract_and_get_next(last);
+  CHECK(last_got.node.key() == last_key && last_got.node.mapped() == last_value);
+  CHECK(last_got.next == m.end());
+  CHECK(m.size() + 1 == last_before);
+
+  auto end_got = m.extract_and_get_next(m.cend());
+  CHECK(end_got.node.empty() && end_got.next == m.end());
+  CHECK_NOTHROW(verify_tree(m));
+  (void) name;
+}
+
+template <class Set>
+void run_unique_set_node_handle_case(char const *name)
+{
+  using node_type = typename Set::node_type;
+  using insert_ret_type = decltype(std::declval<Set &>().insert(std::declval<node_type &&>()));
+  static_assert(std::is_same_v<insert_ret_type, typename Set::insert_return_type>);
+  static_assert(std::is_nothrow_move_constructible_v<node_type>);
+  static_assert(!std::is_copy_constructible_v<node_type>);
+
+  Set s;
+  for (int i = 0; i < 40; ++i) CHECK(s.emplace(i).second);
+  auto nh = s.extract(12);
+  CHECK(!nh.empty() && nh.value() == 12);
+  nh.value() = 300;
+  auto res   = s.insert(std::move(nh));
+  CHECK(res.inserted && *res.position == 300 && res.node.empty() && nh.empty());
+
+  Set other;
+  CHECK(other.emplace(300).second);
+  auto dup = other.extract(300);
+  auto failed = s.insert(std::move(dup));
+  CHECK(!failed.inserted && *failed.position == 300 && failed.node.value() == 300);
+  auto hint_failed = s.insert(s.begin(), std::move(failed.node));
+  CHECK(hint_failed != s.end() && *hint_failed == 300);
+  CHECK(!failed.node.empty() && failed.node.value() == 300);
+
+  auto it = s.begin();
+  ++it;
+  int const key = *it;
+  auto next     = it;
+  ++next;
+  int const next_key      = *next;
+  std::size_t const before = s.size();
+  auto got                 = s.extract_and_get_next(it);
+  CHECK(got.node.value() == key && got.next != s.end() && *got.next == next_key);
+  CHECK(s.size() + 1 == before);
+  CHECK(s.find(key) == s.end());
+  CHECK_NOTHROW(verify_tree(s));
+  (void) name;
+}
+
+template <class Map>
+void run_multi_map_node_handle_case(char const *name)
+{
+  using node_type = typename Map::node_type;
+  using iterator  = typename Map::iterator;
+  using insert_ret_type = decltype(std::declval<Map &>().insert(std::declval<node_type &&>()));
+  static_assert(std::is_same_v<insert_ret_type, iterator>);
+
+  Map m;
+  for (int i = 0; i < 60; ++i) CHECK(m.emplace(i / 3, i) != m.end());
+  CHECK(m.size() == 60);
+
+  auto it = m.begin();
+  std::advance(it, 7);
+  int const key          = it->first;
+  int const mapped       = it->second;
+  std::size_t const before = m.size();
+  auto nh                = m.extract(it);
+  CHECK(nh.key() == key && nh.mapped() == mapped);
+  CHECK(m.size() + 1 == before);
+  CHECK(m.count(key) == 2);
+
+  auto inserted_it = m.insert(std::move(nh));
+  CHECK(nh.empty());
+  CHECK(inserted_it != m.end() && inserted_it->first == key && inserted_it->second == mapped);
+  auto after = inserted_it;
+  ++after;
+  CHECK(after == m.end() || after->first != key);
+  CHECK(m.size() == before);
+
+  auto one = m.extract(key);
+  CHECK(!one.empty() && one.key() == key);
+  CHECK(m.count(key) == 2);
+  one.key()    = 555;
+  one.mapped() = 5555;
+  auto new_it  = m.insert(std::move(one));
+  CHECK(one.empty());
+  CHECK(new_it != m.end() && new_it->first == 555 && new_it->second == 5555);
+
+  auto hint_source = m.extract(555);
+  CHECK(!hint_source.empty() && hint_source.key() == 555);
+  auto hint_it = m.insert(m.begin(), std::move(hint_source));
+  CHECK(hint_source.empty() && hint_it != m.end() && hint_it->first == 555);
+
+  node_type empty;
+  CHECK(m.insert(std::move(empty)) == m.end());
+
+  auto mid = m.begin();
+  std::advance(mid, 10);
+  int const mid_key  = mid->first;
+  int const mid_val  = mid->second;
+  auto mid_next      = mid;
+  ++mid_next;
+  int const next_key = mid_next->first;
+  auto got           = m.extract_and_get_next(mid);
+  CHECK(got.node.key() == mid_key && got.node.mapped() == mid_val);
+  CHECK(got.next != m.end() && got.next->first == next_key);
+
+  auto last = m.end();
+  --last;
+  int const last_key        = last->first;
+  int const last_val        = last->second;
+  std::size_t const last_before = m.size();
+  auto last_got             = m.extract_and_get_next(last);
+  CHECK(last_got.node.key() == last_key && last_got.node.mapped() == last_val);
+  CHECK(last_got.next == m.end() && m.size() + 1 == last_before);
+  CHECK_NOTHROW(verify_tree(m));
+  (void) name;
+}
+
+template <class Set>
+void run_multi_set_node_handle_case(char const *name)
+{
+  using node_type = typename Set::node_type;
+  using insert_ret_type = decltype(std::declval<Set &>().insert(std::declval<node_type &&>()));
+  static_assert(std::is_same_v<insert_ret_type, typename Set::iterator>);
+
+  Set s;
+  for (int i = 0; i < 48; ++i) CHECK(s.emplace(i / 4) != s.end());
+  auto it = s.begin();
+  std::advance(it, 6);
+  int const key            = *it;
+  std::size_t const before = s.size();
+  auto nh                  = s.extract(it);
+  CHECK(!nh.empty() && nh.value() == key && s.size() + 1 == before);
+  auto ins = s.insert(std::move(nh));
+  CHECK(nh.empty() && ins != s.end() && *ins == key);
+  CHECK(s.size() == before);
+
+  auto extracted = s.extract(key);
+  CHECK(!extracted.empty() && extracted.value() == key);
+  extracted.value() = 700;
+  auto new_it       = s.insert(std::move(extracted));
+  CHECK(extracted.empty() && new_it != s.end() && *new_it == 700);
+
+  auto hint_source = s.extract(700);
+  auto hint_it     = s.insert(s.begin(), std::move(hint_source));
+  CHECK(hint_source.empty() && hint_it != s.end() && *hint_it == 700);
+
+  node_type empty;
+  CHECK(s.insert(std::move(empty)) == s.end());
+  CHECK_NOTHROW(verify_tree(s));
+  (void) name;
+}
+
+template <class Dst, class Src>
+void run_unique_map_merge_case(char const *name)
+{
+  Dst dst;
+  Src src;
+  for (int i = 0; i < 30; ++i) CHECK(dst.emplace(i, i * 10).second);
+  for (int i = 15; i < 45; ++i) CHECK(src.emplace(i, i * 100 + 7).second);
+  dst.merge(src);
+  CHECK(dst.size() == 45);
+  CHECK(src.size() == 15);
+  for (int i = 0; i < 30; ++i) CHECK(dst.find(i) != dst.end() && dst.find(i)->second == i * 10);
+  for (int i = 30; i < 45; ++i)
+    CHECK(dst.find(i) != dst.end() && dst.find(i)->second == i * 100 + 7);
+  for (int i = 15; i < 30; ++i)
+    CHECK(src.find(i) != src.end() && src.find(i)->second == i * 100 + 7);
+  CHECK_NOTHROW(verify_tree(dst));
+  CHECK_NOTHROW(verify_tree(src));
+
+  Src src2;
+  for (int i = 100; i < 110; ++i) CHECK(src2.emplace(i, i).second);
+  dst.merge(std::move(src2));
+  CHECK(src2.empty());
+  for (int i = 100; i < 110; ++i) CHECK(dst.find(i) != dst.end() && dst.find(i)->second == i);
+  std::size_t const before_self = dst.size();
+  dst.merge(dst);
+  CHECK(dst.size() == before_self);
+  CHECK_NOTHROW(verify_tree(dst));
+  (void) name;
+}
+
+template <class Dst, class Src>
+void run_unique_set_merge_case(char const *name)
+{
+  Dst dst;
+  Src src;
+  for (int i = 0; i < 30; ++i) CHECK(dst.emplace(i).second);
+  for (int i = 15; i < 45; ++i) CHECK(src.emplace(i).second);
+  dst.merge(src);
+  CHECK(dst.size() == 45 && src.size() == 15);
+  for (int i = 0; i < 30; ++i) CHECK(dst.contains(i));
+  for (int i = 30; i < 45; ++i) CHECK(dst.contains(i));
+  for (int i = 15; i < 30; ++i) CHECK(src.contains(i));
+  for (int i = 0; i < 15; ++i) CHECK(!src.contains(i));
+  CHECK_NOTHROW(verify_tree(dst));
+  CHECK_NOTHROW(verify_tree(src));
+
+  Src src2;
+  for (int i = 100; i < 110; ++i) CHECK(src2.emplace(i).second);
+  dst.merge(std::move(src2));
+  CHECK(src2.empty());
+  for (int i = 100; i < 110; ++i) CHECK(dst.contains(i));
+  std::size_t const before_self = dst.size();
+  dst.merge(dst);
+  CHECK(dst.size() == before_self);
+  CHECK_NOTHROW(verify_tree(dst));
+  (void) name;
+}
+
+template <class Dst, class Src>
+void run_multi_map_merge_case(char const *name)
+{
+  Dst dst;
+  Src src;
+  std::map<int, std::vector<int>> expected;
+  int total = 0;
+  auto add  = [&](auto &container, int key, int value) {
+    if constexpr (Dst::traits_type::is_map) (void) container.emplace(key, value);
+    expected[key].push_back(value);
+    ++total;
+  };
+  for (int i = 0; i < 20; ++i) add(dst, i % 7, 100 + i);
+  for (int i = 0; i < 30; ++i) add(src, i % 9, 200 + i);
+  dst.merge(src);
+  CHECK(src.empty());
+  CHECK(dst.size() == static_cast<std::size_t>(total));
+  int last_key = -1;
+  std::map<int, std::size_t> seen;
+  for (auto it = dst.begin(); it != dst.end(); ++it) {
+    CHECK(it->first >= last_key);
+    last_key = it->first;
+    auto const &values = expected[it->first];
+    CHECK(seen[it->first] < values.size());
+    if (seen[it->first] < values.size()) CHECK(it->second == values[seen[it->first]]);
+    ++seen[it->first];
+  }
+  CHECK(seen.size() == expected.size());
+  CHECK_NOTHROW(verify_tree(dst));
+  (void) name;
+}
+
+template <class Dst, class Src>
+void run_multi_set_merge_case(char const *name)
+{
+  Dst dst;
+  Src src;
+  std::vector<int> expected;
+  for (int i = 0; i < 20; ++i) {
+    int const key = i % 7;
+    CHECK(dst.emplace(key) != dst.end());
+    expected.push_back(key);
+  }
+  for (int i = 0; i < 30; ++i) {
+    int const key = i % 9;
+    CHECK(src.emplace(key) != src.end());
+    expected.push_back(key);
+  }
+  std::sort(expected.begin(), expected.end());
+  dst.merge(src);
+  CHECK(src.empty());
+  CHECK(collect_keys(dst) == expected);
+  CHECK_NOTHROW(verify_tree(dst));
+  (void) name;
+}
+
+template <class Base>
+struct merge_top_down_traits : Base
+{
+  static constexpr auto rebalance_direction = btree_rebalance_direction::top_down;
+};
+
+template <class Tree>
+void merge_add_one(Tree &tree, int key, int mapped)
+{
+  constexpr bool is_map = Tree::traits_type::is_map;
+  constexpr bool unique = Tree::traits_type::key_multiplicity == btree_key_multiplicity::unique;
+  if constexpr (is_map) {
+    auto result = tree.emplace(key, mapped);
+    if constexpr (unique) CHECK(result.second);
+    else CHECK(result != tree.end());
+  } else {
+    if constexpr (std::is_same_v<typename Tree::value_type, int>) {
+      auto result = tree.emplace(key);
+      if constexpr (unique) CHECK(result.second);
+      else CHECK(result != tree.end());
+    } else {
+      auto result = tree.emplace(typename Tree::value_type { key });
+      if constexpr (unique) CHECK(result.second);
+      else CHECK(result != tree.end());
+    }
+  }
+}
+
+template <class Tree>
+std::vector<std::pair<int, int>> merge_collect_pairs(Tree const &tree)
+{
+  std::vector<std::pair<int, int>> out;
+  for (auto const &value : tree) {
+    if constexpr (Tree::traits_type::is_map)
+      out.emplace_back(insert_key_of(value), static_cast<int>(value.second));
+    else
+      out.emplace_back(insert_key_of(value), 0);
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+template <class Tree>
+std::vector<std::pair<int, int>> merge_combined_pairs(Tree const &lhs, Tree const &rhs)
+{
+  std::vector<std::pair<int, int>> out = merge_collect_pairs(lhs);
+  auto right                           = merge_collect_pairs(rhs);
+  out.insert(out.end(), right.begin(), right.end());
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+template <class Traits, std::size_t N>
+void run_merge_alloc_throw_case(char const *name)
+{
+  using Alloc  = throwing_allocator<typename Traits::value_type>;
+  using Tree   = btree<Traits, N, std::less<typename Traits::key_type>, Alloc>;
+  using Access = btree_detail::btree_access<Tree>;
+  constexpr bool unique = Traits::key_multiplicity == btree_key_multiplicity::unique;
+
+  std::vector<int> dest_keys;
+  std::vector<int> src_keys;
+  if constexpr (unique) {
+    for (int i = 0; i < 18; ++i) dest_keys.push_back(i * 2);
+    for (int i = 0; i < 24; ++i) src_keys.push_back(i + 16);
+  } else {
+    for (int i = 0; i < 18; ++i) dest_keys.push_back(i % 7);
+    for (int i = 0; i < 24; ++i) src_keys.push_back(i % 9);
+  }
+
+  int throws_seen = 0;
+  bool completed  = false;
+  for (int fail_at = 0; fail_at < 128; ++fail_at) {
+    alloc_control::set(-1);
+    alloc_control::clear_script();
+    Tree dst(Alloc {});
+    Tree src(Alloc {});
+    int index = 0;
+    for (int key : dest_keys) merge_add_one(dst, key, key * 100 + index++);
+    index = 0;
+    for (int key : src_keys) merge_add_one(src, key, key * 100 + 500 + index++);
+    auto const original = merge_combined_pairs(dst, src);
+    CHECK_NOTHROW(Access::verify(dst));
+    CHECK_NOTHROW(Access::verify(src));
+
+    alloc_control::script(fail_at);
+    bool threw = false;
+    try {
+      dst.merge(src);
+    } catch (std::bad_alloc const &) {
+      threw = true;
+    }
+    alloc_control::clear_script();
+    alloc_control::set(-1);
+
+    if (threw) {
+      ++throws_seen;
+      CHECK(merge_combined_pairs(dst, src) == original);
+      CHECK_NOTHROW(Access::verify(dst));
+      CHECK_NOTHROW(Access::verify(src));
+
+      // The containers must remain usable after rollback and finish the merge.
+      CHECK_NOTHROW(dst.merge(src));
+      CHECK(merge_combined_pairs(dst, src) == original);
+      CHECK_NOTHROW(Access::verify(dst));
+      CHECK_NOTHROW(Access::verify(src));
+      continue;
+    }
+
+    completed = true;
+    CHECK(merge_combined_pairs(dst, src) == original);
+    CHECK_NOTHROW(Access::verify(dst));
+    CHECK_NOTHROW(Access::verify(src));
+    if constexpr (!unique) CHECK(src.empty());
+    break;
+  }
+  CHECK(throws_seen > 0);
+  CHECK(completed);
+  (void) name;
+}
+
+template <class Traits, std::size_t N, class Key = throw_key>
+void run_merge_key_copy_throw_case(char const *name)
+{
+  using Tree   = engine<Traits, N>;
+  using Access = btree_detail::btree_access<Tree>;
+  constexpr bool unique = Traits::key_multiplicity == btree_key_multiplicity::unique;
+
+  std::vector<int> dest_keys;
+  std::vector<int> src_keys;
+  if constexpr (unique) {
+    for (int i = 0; i < 20; ++i) dest_keys.push_back(i * 2);
+    for (int i = 0; i < 25; ++i) src_keys.push_back(i + 15);
+  } else {
+    for (int i = 0; i < 20; ++i) dest_keys.push_back(i % 7);
+    for (int i = 0; i < 26; ++i) src_keys.push_back(i % 9);
+  }
+
+  int throws_seen = 0;
+  bool completed  = false;
+  for (int budget = 0; budget < 512; ++budget) {
+    Key::copy_budget = -1;
+    Tree dst;
+    Tree src;
+    for (int key : dest_keys) merge_add_one(dst, key, 0);
+    for (int key : src_keys) merge_add_one(src, key, 0);
+    auto const original = merge_combined_pairs(dst, src);
+    CHECK_NOTHROW(Access::verify(dst));
+    CHECK_NOTHROW(Access::verify(src));
+
+    Key::copy_budget = budget;
+    bool threw        = false;
+    try {
+      dst.merge(src);
+    } catch (std::runtime_error const &) {
+      threw = true;
+    }
+    Key::copy_budget = -1;
+
+    if (threw) {
+      ++throws_seen;
+      CHECK(merge_combined_pairs(dst, src) == original);
+      CHECK_NOTHROW(Access::verify(dst));
+      CHECK_NOTHROW(Access::verify(src));
+
+      CHECK_NOTHROW(dst.merge(src));
+      CHECK(merge_combined_pairs(dst, src) == original);
+      CHECK_NOTHROW(Access::verify(dst));
+      CHECK_NOTHROW(Access::verify(src));
+      continue;
+    }
+
+    completed = true;
+    CHECK(merge_combined_pairs(dst, src) == original);
+    CHECK_NOTHROW(Access::verify(dst));
+    CHECK_NOTHROW(Access::verify(src));
+    if constexpr (!unique) CHECK(src.empty());
+    break;
+  }
+  Key::copy_budget = -1;
+  CHECK(throws_seen > 0);
+  CHECK(completed);
+  (void) name;
+}
+
+void test_merge_exception_safety()
+{
+  SECTION("merge: throwing allocator and B+ separator-copy failures preserve source");
+
+  run_merge_alloc_throw_case<btree_set_traits<int>, 4>("bt set alloc");
+  run_merge_alloc_throw_case<btree_set_traits<int>, 5>("bt set alloc n5");
+  run_merge_alloc_throw_case<btree_multiset_traits<int>, 4>("bt multiset alloc");
+  run_merge_alloc_throw_case<btree_map_traits<int, int>, 4>("bt map alloc");
+  run_merge_alloc_throw_case<btree_multimap_traits<int, int>, 4>("bt multimap alloc");
+
+  run_merge_alloc_throw_case<bplus_tree_set_traits<int>, 4>("bp set alloc");
+  run_merge_alloc_throw_case<bplus_tree_set_traits<int>, 5>("bp set alloc n5");
+  run_merge_alloc_throw_case<bplus_tree_multiset_traits<int>, 4>("bp multiset alloc");
+  run_merge_alloc_throw_case<bplus_tree_map_traits<int, int>, 4>("bp map alloc");
+  run_merge_alloc_throw_case<bplus_tree_multimap_traits<int, int>, 4>("bp multimap alloc");
+  run_merge_alloc_throw_case<merge_top_down_traits<bplus_tree_set_traits<int>>, 4>("bp set alloc td");
+  run_merge_alloc_throw_case<merge_top_down_traits<bplus_tree_multiset_traits<int>>, 4>(
+      "bp multiset alloc td");
+
+  run_merge_alloc_throw_case<bstar_tree_set_traits<int>, 4>("bstar set alloc");
+  run_merge_alloc_throw_case<bstar_tree_multiset_traits<int>, 4>("bstar multiset alloc");
+  run_merge_alloc_throw_case<bstarplus_tree_set_traits<int>, 4>("bstarplus set alloc");
+  run_merge_alloc_throw_case<bstarplus_tree_multiset_traits<int>, 4>("bstarplus multiset alloc");
+  run_merge_alloc_throw_case<merge_top_down_traits<bstarplus_tree_set_traits<int>>, 4>(
+      "bstarplus set alloc td");
+
+  using throw_set = bplus_tree_set_traits<throw_key>;
+  using throw_multi_set = bplus_tree_multiset_traits<throw_key>;
+  run_merge_key_copy_throw_case<throw_set, 4>("bp set key-copy");
+  run_merge_key_copy_throw_case<throw_set, 5>("bp set key-copy n5");
+  run_merge_key_copy_throw_case<throw_multi_set, 4>("bp multiset key-copy");
+  run_merge_key_copy_throw_case<merge_top_down_traits<throw_set>, 4>("bp set key-copy td");
+  run_merge_key_copy_throw_case<merge_top_down_traits<throw_multi_set>, 4>(
+      "bp multiset key-copy td");
+  run_merge_key_copy_throw_case<bstarplus_tree_set_traits<throw_key>, 4>("bstarplus set key-copy");
+  run_merge_key_copy_throw_case<merge_top_down_traits<bstarplus_tree_set_traits<throw_key>>, 4>(
+      "bstarplus set key-copy td");
+  run_merge_key_copy_throw_case<bplus_tree_set_traits<handle_probe_key>, 4, handle_probe_key>(
+      "bp set destructive-move key-copy");
+  run_merge_key_copy_throw_case<merge_top_down_traits<bplus_tree_set_traits<handle_probe_key>>, 4,
+                                handle_probe_key>("bp set td destructive-move key-copy");
+}
+
+void test_node_handles_extract_merge()
+{
+  SECTION("node handles: extract, insert, extract_and_get_next, merge");
+
+  run_unique_map_node_handle_case<btree_map<int, int, 4>>("btree_map");
+  run_unique_map_node_handle_case<btree_map<int, int, 5>>("btree_map n5");
+  run_unique_map_node_handle_case<bplus_tree_map<int, int, 4>>("bplus_tree_map");
+  run_unique_map_node_handle_case<bplus_tree_map<int, int, 5>>("bplus_tree_map n5");
+  run_unique_map_node_handle_case<bstar_tree_map<int, int, 4>>("bstar_tree_map");
+  run_unique_map_node_handle_case<bstar_tree_map<int, int, 5>>("bstar_tree_map n5");
+  run_unique_map_node_handle_case<bstarplus_tree_map<int, int, 4>>("bstarplus_tree_map");
+  run_unique_map_node_handle_case<bstarplus_tree_map<int, int, 5>>("bstarplus_tree_map n5");
+
+  run_unique_set_node_handle_case<btree_set<int, 4>>("btree_set");
+  run_unique_set_node_handle_case<btree_set<int, 5>>("btree_set n5");
+  run_unique_set_node_handle_case<bplus_tree_set<int, 4>>("bplus_tree_set");
+  run_unique_set_node_handle_case<bplus_tree_set<int, 5>>("bplus_tree_set n5");
+  run_unique_set_node_handle_case<bstar_tree_set<int, 4>>("bstar_tree_set");
+  run_unique_set_node_handle_case<bstar_tree_set<int, 5>>("bstar_tree_set n5");
+  run_unique_set_node_handle_case<bstarplus_tree_set<int, 4>>("bstarplus_tree_set");
+  run_unique_set_node_handle_case<bstarplus_tree_set<int, 5>>("bstarplus_tree_set n5");
+
+  run_multi_map_node_handle_case<btree_multimap<int, int, 4>>("btree_multimap");
+  run_multi_map_node_handle_case<btree_multimap<int, int, 5>>("btree_multimap n5");
+  run_multi_map_node_handle_case<bplus_tree_multimap<int, int, 4>>("bplus_tree_multimap");
+  run_multi_map_node_handle_case<bplus_tree_multimap<int, int, 5>>("bplus_tree_multimap n5");
+  run_multi_map_node_handle_case<bstar_tree_multimap<int, int, 4>>("bstar_tree_multimap");
+  run_multi_map_node_handle_case<bstar_tree_multimap<int, int, 5>>("bstar_tree_multimap n5");
+  run_multi_map_node_handle_case<bstarplus_tree_multimap<int, int, 4>>("bstarplus_tree_multimap");
+  run_multi_map_node_handle_case<bstarplus_tree_multimap<int, int, 5>>("bstarplus_tree_multimap n5");
+
+  run_multi_set_node_handle_case<btree_multiset<int, 4>>("btree_multiset");
+  run_multi_set_node_handle_case<btree_multiset<int, 5>>("btree_multiset n5");
+  run_multi_set_node_handle_case<bplus_tree_multiset<int, 4>>("bplus_tree_multiset");
+  run_multi_set_node_handle_case<bplus_tree_multiset<int, 5>>("bplus_tree_multiset n5");
+  run_multi_set_node_handle_case<bstar_tree_multiset<int, 4>>("bstar_tree_multiset");
+  run_multi_set_node_handle_case<bstar_tree_multiset<int, 5>>("bstar_tree_multiset n5");
+  run_multi_set_node_handle_case<bstarplus_tree_multiset<int, 4>>("bstarplus_tree_multiset");
+  run_multi_set_node_handle_case<bstarplus_tree_multiset<int, 5>>("bstarplus_tree_multiset n5");
+
+  run_unique_map_merge_case<btree_map<int, int, 4>, btree_map<int, int, 5>>("btree_map merge");
+  run_unique_map_merge_case<bplus_tree_map<int, int, 4>, bplus_tree_map<int, int, 5>>("bplus_tree_map merge");
+  run_unique_map_merge_case<bstar_tree_map<int, int, 4>, bstar_tree_map<int, int, 5>>("bstar_tree_map merge");
+  run_unique_map_merge_case<bstarplus_tree_map<int, int, 4>, bstarplus_tree_map<int, int, 5>>(
+      "bstarplus_tree_map merge");
+
+  run_unique_set_merge_case<btree_set<int, 4>, btree_set<int, 5>>("btree_set merge");
+  run_unique_set_merge_case<bplus_tree_set<int, 4>, bplus_tree_set<int, 5>>("bplus_tree_set merge");
+  run_unique_set_merge_case<bstar_tree_set<int, 4>, bstar_tree_set<int, 5>>("bstar_tree_set merge");
+  run_unique_set_merge_case<bstarplus_tree_set<int, 4>, bstarplus_tree_set<int, 5>>(
+      "bstarplus_tree_set merge");
+
+  run_multi_map_merge_case<btree_multimap<int, int, 4>, btree_multimap<int, int, 5>>("btree_multimap merge");
+  run_multi_map_merge_case<bplus_tree_multimap<int, int, 4>, bplus_tree_multimap<int, int, 5>>(
+      "bplus_tree_multimap merge");
+  run_multi_map_merge_case<bstar_tree_multimap<int, int, 4>, bstar_tree_multimap<int, int, 5>>(
+      "bstar_tree_multimap merge");
+  run_multi_map_merge_case<bstarplus_tree_multimap<int, int, 4>, bstarplus_tree_multimap<int, int, 5>>(
+      "bstarplus_tree_multimap merge");
+
+  run_multi_set_merge_case<btree_multiset<int, 4>, btree_multiset<int, 5>>("btree_multiset merge");
+  run_multi_set_merge_case<bplus_tree_multiset<int, 4>, bplus_tree_multiset<int, 5>>(
+      "bplus_tree_multiset merge");
+  run_multi_set_merge_case<bstar_tree_multiset<int, 4>, bstar_tree_multiset<int, 5>>(
+      "bstar_tree_multiset merge");
+  run_multi_set_merge_case<bstarplus_tree_multiset<int, 4>, bstarplus_tree_multiset<int, 5>>(
+      "bstarplus_tree_multiset merge");
+
+  {
+    using Traits = btree_set_traits<int>;
+    using Alloc  = erase_counting_allocator<int>;
+    using Tree   = btree<Traits, 4, std::less<int>, Alloc>;
+    erase_alloc_control::reset();
+    {
+      Tree t;
+      for (int i = 0; i < 32; ++i) CHECK(t.emplace(i).second);
+      auto nh = t.extract(5);
+      CHECK(!nh.empty());
+      CHECK(erase_alloc_control::value_constructs - erase_alloc_control::value_destroys == 32);
+      CHECK(nh.get_allocator() == t.get_allocator());
+      auto moved = std::move(nh);
+      CHECK(nh.empty() && moved.value() == 5);
+      Tree other;
+      auto ins = other.insert(std::move(moved));
+      CHECK(ins.inserted && other.size() == 1);
+      t.merge(other);
+      CHECK(other.empty() && t.size() == 32);
+      CHECK_NOTHROW(verify_tree(t));
+    }
+    CHECK(erase_alloc_control::value_constructs == erase_alloc_control::value_destroys);
+    CHECK(erase_alloc_control::allocations == erase_alloc_control::deallocations);
+  }
+
+  {
+    constexpr auto bp = btree_flavor::b_plus_tree;
+    constexpr auto bm = btree_erase_underflow_action::borrow_or_merge;
+    constexpr auto rm = btree_erase_underflow_action::redistribute_then_merge;
+    constexpr auto bu = btree_rebalance_direction::bottom_up;
+    constexpr auto td = btree_rebalance_direction::top_down;
+    constexpr auto uq = btree_key_multiplicity::unique;
+    using set_base    = btree_set_traits<throw_key>;
+
+    {
+      using Tree = engine<erase_test_traits<set_base, bp, bm, bu, uq>, 4>;
+      Tree t;
+      build_erase_bplus_fixture(t, { { 1 }, { 2 }, { 3, 4 } });
+      auto const before = collect_erase_throw_values(t);
+      throw_key::copy_budget = 0;
+      bool threw             = false;
+      try {
+        auto nh = t.extract(t.begin());
+        (void) nh;
+      } catch (std::runtime_error const &) {
+        threw = true;
+      }
+      throw_key::copy_budget = -1;
+      CHECK(threw);
+      CHECK(t.size() == before.size());
+      CHECK(collect_erase_throw_values(t) == before);
+      CHECK_NOTHROW(verify_tree(t));
+      auto nh = t.extract(t.begin());
+      CHECK(!nh.empty() && nh.value().value == before.front());
+      CHECK(t.size() + 1 == before.size());
+      CHECK_NOTHROW(verify_tree(t));
+    }
+    {
+      using Tree = engine<erase_test_traits<set_base, bp, rm, td, uq>, 4>;
+      Tree t;
+      build_erase_bplus_fixture(t, { { 1 }, { 2 }, { 3, 4 } });
+      auto const before = collect_erase_throw_values(t);
+      throw_key::copy_budget = 0;
+      bool threw             = false;
+      try {
+        auto nh = t.extract(t.begin());
+        (void) nh;
+      } catch (std::runtime_error const &) {
+        threw = true;
+      }
+      throw_key::copy_budget = -1;
+      CHECK(threw);
+      CHECK(t.size() == before.size());
+      CHECK(collect_erase_throw_values(t) == before);
+      CHECK_NOTHROW(verify_tree(t));
+      auto nh = t.extract(t.begin());
+      CHECK(!nh.empty() && nh.value().value == before.front());
+      CHECK(t.size() + 1 == before.size());
+      CHECK_NOTHROW(verify_tree(t));
+    }
+  }
+}
+
+// Contract: a failed insert(node_type&&) leaves both the container and the
+// handle unchanged. The handle stays non-empty and retains its original,
+// usable value; leaving only a moved-from value is not acceptable.
+template <class Traits, std::size_t N>
+void run_handle_insert_alloc_failure_case(char const *name)
+{
+  using Alloc  = throwing_allocator<typename Traits::value_type>;
+  using Tree   = btree<Traits, N, std::less<typename Traits::key_type>, Alloc>;
+  using Access = btree_detail::btree_access<Tree>;
+
+  alloc_control::set(-1);
+  alloc_control::clear_script();
+  handle_probe_key::copy_budget = -1;
+
+  Tree dest;
+  constexpr int full_count = static_cast<int>(Tree::max_values_per_node);
+  for (int i = 0; i < full_count; ++i) {
+    auto inserted = dest.emplace(handle_probe_key { i * 10 });
+    if constexpr (Tree::is_multi) CHECK(inserted != dest.end());
+    else CHECK(inserted.second);
+  }
+  CHECK_NOTHROW(Access::verify(dest));
+
+  int const new_key = full_count * 10 + 5;
+  Tree source;
+  {
+    auto inserted = source.emplace(handle_probe_key { new_key });
+    if constexpr (Tree::is_multi) CHECK(inserted != source.end());
+    else CHECK(inserted.second);
+  }
+  auto handle = source.extract(source.begin());
+  CHECK(!handle.empty());
+  CHECK(handle.value().value == new_key);
+  CHECK(source.empty());
+
+  std::vector<int> const before_keys = collect_handle_probe_keys(dest);
+  std::size_t const before_size     = dest.size();
+  std::size_t const before_height   = dest.height();
+  auto *const before_root           = Access::root(dest);
+
+  int throws_seen = 0;
+  bool inserted   = false;
+  for (int fail_at = 0; fail_at < 32; ++fail_at) {
+    alloc_control::script(fail_at);
+    bool threw = false;
+    bool done  = false;
+    try {
+      if constexpr (Tree::is_multi) {
+        done = dest.insert(std::move(handle)) != dest.end();
+      } else {
+        done = dest.insert(std::move(handle)).inserted;
+      }
+    } catch (std::bad_alloc const &) {
+      threw = true;
+    }
+    alloc_control::clear_script();
+
+    if (threw) {
+      ++throws_seen;
+      CHECK(dest.size() == before_size);
+      CHECK(dest.height() == before_height);
+      CHECK(collect_handle_probe_keys(dest) == before_keys);
+      CHECK(Access::root(dest) == before_root);
+      CHECK(!handle.empty());
+      CHECK(handle.value().value == new_key);
+      CHECK(handle.get_allocator() == dest.get_allocator());
+      CHECK_NOTHROW(Access::verify(dest));
+      continue;
+    }
+    CHECK(done);
+    inserted = done;
+    break;
+  }
+  alloc_control::set(-1);
+  CHECK(throws_seen > 0);
+  CHECK(inserted);
+  CHECK(handle.empty());
+  CHECK(dest.size() == before_size + 1);
+  CHECK(dest.contains(handle_probe_key { new_key }));
+  std::vector<int> expected = before_keys;
+  expected.push_back(new_key);
+  std::sort(expected.begin(), expected.end());
+  CHECK(collect_handle_probe_keys(dest) == expected);
+  CHECK_NOTHROW(Access::verify(dest));
+  (void) name;
+}
+
+template <class Tree, class Build>
+void run_handle_insert_bplus_copy_failure_case(char const *name, int inserted_key, Build build)
+{
+  using Access = btree_detail::btree_access<Tree>;
+
+  handle_probe_key::copy_budget = -1;
+  Tree dest;
+  build(dest);
+  CHECK_NOTHROW(Access::verify(dest));
+
+  Tree source;
+  CHECK(source.emplace(handle_probe_key { inserted_key }).second);
+  auto handle = source.extract(source.begin());
+  CHECK(!handle.empty());
+  CHECK(handle.value().value == inserted_key);
+  CHECK(source.empty());
+
+  std::vector<int> const before_keys = collect_handle_probe_keys(dest);
+  std::size_t const before_size     = dest.size();
+  std::size_t const before_height   = dest.height();
+  auto *const before_root           = Access::root(dest);
+
+  int throws_seen = 0;
+  bool inserted   = false;
+  for (int budget = 0; budget < 64; ++budget) {
+    handle_probe_key::copy_budget = budget;
+    bool threw                     = false;
+    bool succeeded                 = false;
+    try {
+      auto result = dest.insert(std::move(handle));
+      succeeded   = result.inserted;
+    } catch (std::runtime_error const &) {
+      threw = true;
+    }
+    handle_probe_key::copy_budget = -1;
+
+    if (threw) {
+      ++throws_seen;
+      CHECK(dest.size() == before_size);
+      CHECK(dest.height() == before_height);
+      CHECK(collect_handle_probe_keys(dest) == before_keys);
+      CHECK(Access::root(dest) == before_root);
+      CHECK(!handle.empty());
+      CHECK(handle.value().value == inserted_key);
+      CHECK(handle.get_allocator() == dest.get_allocator());
+      CHECK_NOTHROW(Access::verify(dest));
+      continue;
+    }
+    CHECK(succeeded);
+    inserted = succeeded;
+    break;
+  }
+  handle_probe_key::copy_budget = -1;
+  CHECK(throws_seen > 0);
+  CHECK(inserted);
+  CHECK(handle.empty());
+  CHECK(dest.size() == before_size + 1);
+  CHECK(dest.contains(handle_probe_key { inserted_key }));
+  std::vector<int> expected = before_keys;
+  expected.push_back(inserted_key);
+  std::sort(expected.begin(), expected.end());
+  CHECK(collect_handle_probe_keys(dest) == expected);
+  CHECK_NOTHROW(Access::verify(dest));
+  (void) name;
+}
+
+void test_node_handle_insert_exception_contract()
+{
+  SECTION("node handles: insert(node_type&&) exception contract after throws");
+
+  run_handle_insert_alloc_failure_case<btree_set_traits<handle_probe_key>, 4>("btree arena");
+  run_handle_insert_alloc_failure_case<bplus_tree_set_traits<handle_probe_key>, 4>("bplus arena");
+  run_handle_insert_alloc_failure_case<bstar_tree_set_traits<handle_probe_key>, 4>("bstar arena");
+  run_handle_insert_alloc_failure_case<bstarplus_tree_set_traits<handle_probe_key>, 4>("bstarplus arena");
+  run_handle_insert_alloc_failure_case<bplus_tree_multiset_traits<handle_probe_key>, 4>("bplus multi arena");
+
+  using bp_median = engine<bplus_tree_set_traits<handle_probe_key>, 4>;
+  using bstarplus_bp = engine<bstarplus_tree_set_traits<handle_probe_key>, 4>;
+
+  {
+    bp_median source;
+    CHECK(source.emplace(handle_probe_key { 7 }).second);
+    auto handle = source.extract(source.begin());
+    bp_median dest;
+    auto const result = dest.insert(std::move(handle));
+    CHECK(result.inserted && handle.empty());
+    CHECK(dest.size() == 1 && dest.begin()->value == 7);
+    CHECK_NOTHROW(btree_detail::btree_access<bp_median>::verify(dest));
+  }
+  {
+    bp_median source;
+    CHECK(source.emplace(handle_probe_key { 7 }).second);
+    auto handle = source.extract(source.begin());
+    bp_median dest;
+    CHECK(dest.emplace(handle_probe_key { 1 }).second);
+    auto const result = dest.insert(std::move(handle));
+    CHECK(result.inserted && handle.empty());
+    CHECK(dest.contains(handle_probe_key { 7 }));
+    CHECK_NOTHROW(btree_detail::btree_access<bp_median>::verify(dest));
+  }
+
+  auto build_full_root_leaf = [](auto &tree) {
+    for (int key : { 0, 10, 20, 30 }) CHECK(tree.emplace(handle_probe_key { key }).second);
+  };
+  run_handle_insert_bplus_copy_failure_case<bp_median>("bp median root separator", 40, build_full_root_leaf);
+  run_handle_insert_bplus_copy_failure_case<bstarplus_bp>("bstarplus root separator", 40, build_full_root_leaf);
+
+  auto build_direct_rotation = [](auto &tree) {
+    using Tree   = std::remove_cvref_t<decltype(tree)>;
+    using Access = btree_detail::btree_access<Tree>;
+    auto *root   = Access::make_internal_node(tree, nullptr, 0);
+    auto *left   = Access::make_leaf_node(tree, root, 0);
+    auto *right  = Access::make_leaf_node(tree, root, 1);
+    for (int i = 0; i < 4; ++i) Access::emplace_value(tree, left, static_cast<std::size_t>(i), handle_probe_key { i * 10 });
+    Access::set_count(left, 4);
+    Access::emplace_value(tree, right, 0, handle_probe_key { 100 });
+    Access::set_count(right, 1);
+    Access::emplace_key(tree, root, 0, handle_probe_key { 100 });
+    Access::set_count(root, 1);
+    Access::set_child(static_cast<typename Access::internal_node *>(root), 0, left);
+    Access::set_child(static_cast<typename Access::internal_node *>(root), 1, right);
+    Access::set_leaf_links(left, nullptr, right);
+    Access::set_leaf_links(right, left, nullptr);
+    Access::set_tree(tree, root, left, right, 5);
+  };
+  run_handle_insert_bplus_copy_failure_case<bp_median>("bp median direct rotation separator", 5,
+                                                       build_direct_rotation);
+
+  auto build_boundary_rotation = [](auto &tree) {
+    using Tree   = std::remove_cvref_t<decltype(tree)>;
+    using Access = btree_detail::btree_access<Tree>;
+    auto *root   = Access::make_internal_node(tree, nullptr, 0);
+    auto *l0     = Access::make_leaf_node(tree, root, 0);
+    auto *l1     = Access::make_leaf_node(tree, root, 1);
+    auto *l2     = Access::make_leaf_node(tree, root, 2);
+    Access::emplace_value(tree, l0, 0, handle_probe_key { 0 });
+    Access::set_count(l0, 1);
+    for (int i = 0; i < 4; ++i) Access::emplace_value(tree, l1, static_cast<std::size_t>(i), handle_probe_key { 10 + i * 10 });
+    Access::set_count(l1, 4);
+    Access::emplace_value(tree, l2, 0, handle_probe_key { 50 });
+    Access::set_count(l2, 1);
+    Access::emplace_key(tree, root, 0, handle_probe_key { 10 });
+    Access::emplace_key(tree, root, 1, handle_probe_key { 50 });
+    Access::set_count(root, 2);
+    Access::set_child(static_cast<typename Access::internal_node *>(root), 0, l0);
+    Access::set_child(static_cast<typename Access::internal_node *>(root), 1, l1);
+    Access::set_child(static_cast<typename Access::internal_node *>(root), 2, l2);
+    Access::set_leaf_links(l0, nullptr, l1);
+    Access::set_leaf_links(l1, l0, l2);
+    Access::set_leaf_links(l2, l1, nullptr);
+    Access::set_tree(tree, root, l0, l2, 6);
+  };
+  run_handle_insert_bplus_copy_failure_case<bp_median>(
+      "bp median direct rotation boundary separator", 15, build_boundary_rotation);
+
+  auto build_direct_split = [](auto &tree) {
+    using Tree   = std::remove_cvref_t<decltype(tree)>;
+    using Access = btree_detail::btree_access<Tree>;
+    auto *root   = Access::make_internal_node(tree, nullptr, 0);
+    auto *left   = Access::make_leaf_node(tree, root, 0);
+    auto *right  = Access::make_leaf_node(tree, root, 1);
+    for (int i = 0; i < 4; ++i) Access::emplace_value(tree, left, static_cast<std::size_t>(i), handle_probe_key { i * 10 });
+    Access::set_count(left, 4);
+    for (int i = 0; i < 4; ++i) Access::emplace_value(tree, right, static_cast<std::size_t>(i), handle_probe_key { 100 + i * 10 });
+    Access::set_count(right, 4);
+    Access::emplace_key(tree, root, 0, handle_probe_key { 100 });
+    Access::set_count(root, 1);
+    Access::set_child(static_cast<typename Access::internal_node *>(root), 0, left);
+    Access::set_child(static_cast<typename Access::internal_node *>(root), 1, right);
+    Access::set_leaf_links(left, nullptr, right);
+    Access::set_leaf_links(right, left, nullptr);
+    Access::set_tree(tree, root, left, right, 8);
+  };
+  run_handle_insert_bplus_copy_failure_case<bp_median>("bp median direct split separator", 5,
+                                                       build_direct_split);
+}
+
+// -----------------------------------------------------------------------------
+// Compare-to comparators, default string comparators, and odd fanout stress.
+// -----------------------------------------------------------------------------
+
+struct compare_to_key
+{
+  int value;
+
+  [[maybe_unused]] friend constexpr bool operator== (compare_to_key const &, compare_to_key const &) = default;
+};
+
+struct compare_to_less
+{
+  using is_transparent = void;
+  constexpr std::weak_ordering operator() (compare_to_key const &lhs, compare_to_key const &rhs) const noexcept
+  {
+    return lhs.value <=> rhs.value;
+  }
+  constexpr std::weak_ordering operator() (compare_to_key const &lhs, int rhs) const noexcept
+  {
+    return lhs.value <=> rhs;
+  }
+  constexpr std::weak_ordering operator() (int lhs, compare_to_key const &rhs) const noexcept
+  {
+    return lhs <=> rhs.value;
+  }
+};
+
+struct compare_to_linear_less : compare_to_less
+{
+  using is_linear_search_preferred = std::true_type;
+};
+
+struct bool_key_less
+{
+  using is_transparent = void;
+  constexpr bool operator() (compare_to_key const &lhs, compare_to_key const &rhs) const noexcept
+  {
+    return lhs.value < rhs.value;
+  }
+  constexpr bool operator() (compare_to_key const &lhs, int rhs) const noexcept
+  {
+    return lhs.value < rhs;
+  }
+  constexpr bool operator() (int lhs, compare_to_key const &rhs) const noexcept
+  {
+    return lhs < rhs.value;
+  }
+};
+
+template <class Container>
+int compare_key_value(typename Container::const_iterator const &it)
+{
+  if constexpr (Container::traits_type::is_map) return it->first.value;
+  else return it->value;
+}
+
+template <class Container>
+std::vector<int> collect_compare_key_values(Container const &c)
+{
+  std::vector<int> out;
+  for (auto it = c.begin(); it != c.end(); ++it) out.push_back(compare_key_value<Container>(it));
+  return out;
+}
+
+template <class Container>
+void check_compare_to_container(Container &c, std::vector<int> const &keys, bool multi)
+{
+  std::vector<int> sorted = keys;
+  std::sort(sorted.begin(), sorted.end());
+  CHECK(collect_compare_key_values(c) == sorted);
+  CHECK(c.size() == keys.size());
+  CHECK_NOTHROW(verify_tree(c));
+
+  for (int probe = -2; probe <= 42; ++probe) {
+    auto const begin = sorted.begin();
+    auto const end   = sorted.end();
+    auto const lo_it = std::lower_bound(begin, end, probe);
+    auto const hi_it = std::upper_bound(begin, end, probe);
+    std::size_t const expected_count = static_cast<std::size_t>(hi_it - lo_it);
+
+    auto const find_key = c.find(compare_to_key { probe });
+    auto const find_het = c.find(probe);
+    CHECK((find_key == c.end()) == (expected_count == 0));
+    CHECK((find_het == c.end()) == (expected_count == 0));
+    if (expected_count != 0) {
+      CHECK(compare_key_value<Container>(find_key) == probe);
+      CHECK(compare_key_value<Container>(find_het) == probe);
+      CHECK(c.contains(compare_to_key { probe }));
+      CHECK(c.contains(probe));
+    } else {
+      CHECK(!c.contains(compare_to_key { probe }));
+      CHECK(!c.contains(probe));
+    }
+    CHECK(c.count(compare_to_key { probe }) == expected_count);
+    CHECK(c.count(probe) == expected_count);
+
+    auto const lb_key = c.lower_bound(compare_to_key { probe });
+    auto const lb_het = c.lower_bound(probe);
+    auto const ub_key = c.upper_bound(compare_to_key { probe });
+    auto const ub_het = c.upper_bound(probe);
+    CHECK((lb_key == c.end()) == (lo_it == end));
+    CHECK((lb_het == c.end()) == (lo_it == end));
+    CHECK((ub_key == c.end()) == (hi_it == end));
+    CHECK((ub_het == c.end()) == (hi_it == end));
+    if (lo_it != end) CHECK(compare_key_value<Container>(lb_key) == *lo_it);
+    if (hi_it != end) CHECK(compare_key_value<Container>(ub_key) == *hi_it);
+
+    auto const range = c.equal_range(compare_to_key { probe });
+    auto const hrange = c.equal_range(probe);
+    std::size_t seen  = 0;
+    for (auto it = range.first; it != range.second; ++it) {
+      CHECK(compare_key_value<Container>(it) == probe);
+      ++seen;
+    }
+    CHECK(seen == expected_count);
+    std::size_t hseen = 0;
+    for (auto it = hrange.first; it != hrange.second; ++it) ++hseen;
+    CHECK(hseen == expected_count);
+  }
+  (void) multi;
+}
+
+template <class Container>
+void run_compare_to_case(bool multi)
+{
+  constexpr bool is_multi = Container::traits_type::key_multiplicity == btree_key_multiplicity::multi;
+  constexpr bool is_map   = Container::traits_type::is_map;
+  Container c;
+  std::vector<int> keys;
+  if constexpr (is_multi) {
+    for (int i = 0; i < 80; ++i) {
+      int const key = (i * 11 + 3) % 23;
+      keys.push_back(key);
+      if constexpr (is_map) (void) c.emplace(compare_to_key { key }, i);
+      else (void) c.emplace(compare_to_key { key });
+    }
+  } else {
+    for (int i = 0; i < 40; ++i) {
+      int const key = (i * 13 + 5) % 41;
+      keys.push_back(key);
+      if constexpr (is_map) {
+        auto r = c.emplace(compare_to_key { key }, i);
+        CHECK(r.second);
+      } else {
+        auto r = c.emplace(compare_to_key { key });
+        CHECK(r.second);
+      }
+    }
+  }
+  check_compare_to_container(c, keys, multi);
+}
+
+template <class Set>
+void check_string_set_case(std::vector<typename Set::key_type> const &keys)
+{
+  Set s;
+  for (auto const &key : keys) CHECK(s.emplace(key).second);
+  using Ref = std::set<typename Set::key_type, typename Set::key_compare>;
+  Ref ref(keys.begin(), keys.end());
+  CHECK(s.size() == ref.size());
+  auto sit = s.begin();
+  auto rit = ref.begin();
+  while (sit != s.end() && rit != ref.end()) {
+    CHECK(*sit == *rit);
+    ++sit;
+    ++rit;
+  }
+  CHECK(sit == s.end() && rit == ref.end());
+
+  std::vector<typename Set::key_type> probes = keys;
+  probes.emplace_back("a");
+  probes.emplace_back("m");
+  probes.emplace_back("zzzz");
+  for (auto const &probe : probes) {
+    auto const &sp = probe;
+    for (int mode = 0; mode < 2; ++mode) {
+      auto const rfind = ref.find(sp);
+      auto const sfind = s.find(sp);
+      CHECK((sfind == s.end()) == (rfind == ref.end()));
+      if (sfind != s.end()) CHECK(*sfind == *rfind);
+
+      auto const rlb = ref.lower_bound(sp);
+      auto const slb = s.lower_bound(sp);
+      CHECK((slb == s.end()) == (rlb == ref.end()));
+      if (slb != s.end()) CHECK(*slb == *rlb);
+
+      auto const rub = ref.upper_bound(sp);
+      auto const sub = s.upper_bound(sp);
+      CHECK((sub == s.end()) == (rub == ref.end()));
+      if (sub != s.end()) CHECK(*sub == *rub);
+
+      auto const rrange = ref.equal_range(sp);
+      auto const srange = s.equal_range(sp);
+      CHECK((srange.first == s.end()) == (rrange.first == ref.end()));
+      if (srange.first != s.end()) CHECK(*srange.first == *rrange.first);
+      CHECK((srange.second == s.end()) == (rrange.second == ref.end()));
+      if (srange.second != s.end()) CHECK(*srange.second == *rrange.second);
+    }
+  }
+  CHECK_NOTHROW(verify_tree(s));
+}
+
+void test_compare_to_and_string_orderings()
+{
+  SECTION("lookup: compare-to comparators and default string orderings");
+
+  static_assert(btree_detail::btree_is_key_compare_to_v<compare_to_less, compare_to_key>);
+  static_assert(btree_detail::btree_is_key_compare_to<compare_to_linear_less, compare_to_key>);
+  static_assert(!btree_detail::btree_is_key_compare_to_v<bool_key_less, compare_to_key>);
+  static_assert(btree_detail::btree_is_key_compare_to_v<std::less<std::string>, std::string>);
+  static_assert(btree_detail::btree_is_key_compare_to_v<std::greater<std::string>, std::string>);
+  static_assert(btree_detail::btree_is_key_compare_to_v<std::less<std::string_view>, std::string_view>);
+  static_assert(btree_detail::btree_is_key_compare_to_v<std::greater<std::string_view>, std::string_view>);
+  static_assert(!btree_detail::btree_is_key_compare_to_v<std::less<int>, int>);
+
+  run_compare_to_case<btree_set<compare_to_key, 4, compare_to_less>>(false);
+  run_compare_to_case<bplus_tree_set<compare_to_key, 5, compare_to_linear_less>>(false);
+  run_compare_to_case<bstar_tree_set<compare_to_key, 5, compare_to_less>>(false);
+  run_compare_to_case<btree_multiset<compare_to_key, 4, compare_to_less>>(true);
+  run_compare_to_case<bplus_tree_multiset<compare_to_key, 5, compare_to_linear_less>>(true);
+  run_compare_to_case<btree_map<compare_to_key, int, 4, compare_to_less>>(false);
+  run_compare_to_case<bplus_tree_map<compare_to_key, int, 5, compare_to_linear_less>>(false);
+  run_compare_to_case<btree_multimap<compare_to_key, int, 4, compare_to_less>>(true);
+  run_compare_to_case<bplus_tree_multimap<compare_to_key, int, 5, compare_to_linear_less>>(true);
+
+  static_assert(btree_detail::btree_is_key_compare_to_v<bool_key_less, compare_to_key> == false);
+  {
+    btree_set<compare_to_key, 4, bool_key_less> s;
+    for (int i = 0; i < 30; ++i) CHECK(s.emplace(compare_to_key { (i * 7) % 31 }).second);
+    CHECK(s.contains(compare_to_key { 5 }));
+    CHECK(s.find(compare_to_key { 5 }) != s.end());
+    CHECK_NOTHROW(verify_tree(s));
+  }
+
+  std::vector<std::string> strings { "delta", "alpha", "charlie", "bravo", "echo", "foxtrot", "golf" };
+  check_string_set_case<btree_set<std::string, 4>>(strings);
+  check_string_set_case<btree_set<std::string, 5, std::greater<std::string>>>(strings);
+  check_string_set_case<bplus_tree_set<std::string, 4>>(strings);
+  check_string_set_case<bplus_tree_set<std::string, 5, std::greater<std::string>>>(strings);
+
+  std::vector<std::string_view> views { "delta", "alpha", "charlie", "bravo", "echo", "foxtrot", "golf" };
+  check_string_set_case<btree_set<std::string_view, 4>>(views);
+  check_string_set_case<btree_set<std::string_view, 5, std::greater<std::string_view>>>(views);
+  check_string_set_case<bplus_tree_set<std::string_view, 4>>(views);
+  check_string_set_case<bplus_tree_set<std::string_view, 5, std::greater<std::string_view>>>(views);
+
+  {
+    using flat_map_traits = btree_map_traits<std::string, int, btree_map_value_type_kind::std_flat_map>;
+    engine<flat_map_traits, 4> m;
+    for (int i = 0; i < 60; ++i) {
+      std::string key = "key-" + std::to_string(i);
+      CHECK(m.emplace(key, i).second);
+    }
+    for (int i = 0; i < 60; ++i) {
+      std::string key = "key-" + std::to_string(i);
+      auto it         = m.find(key);
+      CHECK(it != m.end() && it->second == i);
+    }
+    CHECK_NOTHROW(verify_tree(m));
+  }
+}
+
+template <class Container>
+void run_odd_fanout_multi_case()
+{
+  Container c;
+  int const total = 420;
+  std::vector<int> keys;
+  keys.reserve(total);
+  for (int i = 0; i < total; ++i) {
+    int const key = (i * 37 + 11) % 61;
+    keys.push_back(key);
+    if constexpr (Container::traits_type::is_map) CHECK(c.emplace(key, i) != c.end());
+    else CHECK(c.emplace(key) != c.end());
+  }
+  CHECK(c.size() == static_cast<std::size_t>(total));
+  CHECK_NOTHROW(verify_tree(c));
+  std::sort(keys.begin(), keys.end());
+  CHECK(collect_keys(c) == keys);
+
+  int const target      = 17;
+  std::size_t const old = c.count(target);
+  CHECK(old > 0);
+  CHECK(c.erase(target) == old);
+  CHECK(c.count(target) == 0);
+  CHECK(c.size() == static_cast<std::size_t>(total - static_cast<int>(old)));
+  CHECK_NOTHROW(verify_tree(c));
+
+  auto first = c.begin();
+  std::advance(first, 20);
+  auto last = first;
+  std::advance(last, 35);
+  int const kept    = last == c.end() ? -1 : key_at_iter<Container>(last);
+  auto ret          = c.erase(first, last);
+  CHECK((ret == c.end() && kept == -1) || (ret != c.end() && key_at_iter<Container>(ret) == kept));
+  CHECK_NOTHROW(verify_tree(c));
+  for (auto it = c.begin(); it != c.end(); ++it) {
+    auto next = it;
+    ++next;
+    if (next != c.end()) CHECK(key_at_iter<Container>(it) <= key_at_iter<Container>(next));
+  }
+}
+
+template <class Container>
+void run_odd_fanout_unique_case()
+{
+  run_leaf_fanout_case<Container>();
+}
+
+void test_odd_fanout_stress()
+{
+  SECTION("odd fanout: 5-way B-tree/B+/B*/B*+ set/map/multi coverage");
+
+  run_odd_fanout_unique_case<btree_map<int, int, 5>>();
+  run_odd_fanout_unique_case<btree_set<int, 5>>();
+  run_odd_fanout_unique_case<bplus_tree_map<int, int, 5>>();
+  run_odd_fanout_unique_case<bplus_tree_set<int, 5>>();
+  run_odd_fanout_unique_case<bstar_tree_map<int, int, 5>>();
+  run_odd_fanout_unique_case<bstar_tree_set<int, 5>>();
+  run_odd_fanout_unique_case<bstarplus_tree_map<int, int, 5>>();
+  run_odd_fanout_unique_case<bstarplus_tree_set<int, 5>>();
+
+  run_odd_fanout_multi_case<btree_multimap<int, int, 5>>();
+  run_odd_fanout_multi_case<btree_multiset<int, 5>>();
+  run_odd_fanout_multi_case<bplus_tree_multimap<int, int, 5>>();
+  run_odd_fanout_multi_case<bplus_tree_multiset<int, 5>>();
+  run_odd_fanout_multi_case<bstar_tree_multimap<int, int, 5>>();
+  run_odd_fanout_multi_case<bstar_tree_multiset<int, 5>>();
+  run_odd_fanout_multi_case<bstarplus_tree_multimap<int, int, 5>>();
+  run_odd_fanout_multi_case<bstarplus_tree_multiset<int, 5>>();
+
+  run_odd_fanout_multi_case<btree_multiset<int, 7>>();
+  run_odd_fanout_multi_case<bstarplus_tree_multimap<int, int, 7>>();
+}
+
+template <class Tree>
+void check_bstar_root_children(std::vector<int> const &keys, std::size_t left_count, std::size_t right_count)
+{
+  using Access = btree_detail::btree_access<Tree>;
+  Tree t;
+  for (int key : keys) CHECK(t.emplace(key).second);
+  auto *root = Access::root(t);
+  CHECK(root != nullptr && !root->is_leaf());
+  if (root == nullptr || root->is_leaf()) return;
+  auto *internal = static_cast<typename Access::internal_node *>(root);
+  CHECK(static_cast<std::size_t>(root->count) == 1);
+  CHECK(static_cast<std::size_t>(internal->children[0]->count) == left_count);
+  CHECK(static_cast<std::size_t>(internal->children[1]->count) == right_count);
+  CHECK_NOTHROW(Access::verify(t));
+}
+
+template <bool BPlus>
+void run_bstar_batched_rotation_case()
+{
+  using Traits = std::conditional_t<BPlus, bstarplus_tree_set_traits<int>, bstar_tree_set_traits<int>>;
+  using Tree   = engine<Traits, 8>;
+  using Access = btree_detail::btree_access<Tree>;
+
+  {
+    Tree t;
+    auto *root  = Access::make_internal_node(t, nullptr, 0);
+    auto *left  = Access::make_leaf_node(t, root, 0);
+    auto *right = Access::make_leaf_node(t, root, 1);
+    for (int i = 0; i < 4; ++i) Access::emplace_value(t, left, static_cast<std::size_t>(i), i);
+    Access::set_count(left, 4);
+    if constexpr (BPlus) {
+      Access::emplace_key(t, root, 0, 5);
+    } else {
+      Access::emplace_value(t, root, 0, 4);
+    }
+    for (int i = 0; i < 8; ++i) Access::emplace_value(t, right, static_cast<std::size_t>(i), 5 + i);
+    Access::set_count(right, 8);
+    Access::set_count(root, 1);
+    Access::set_child(static_cast<typename Access::internal_node *>(root), 0, left);
+    Access::set_child(static_cast<typename Access::internal_node *>(root), 1, right);
+    if constexpr (BPlus) {
+      Access::set_leaf_links(left, nullptr, right);
+      Access::set_leaf_links(right, left, nullptr);
+    }
+    Access::set_tree(t, root, left, right, BPlus ? 12 : 13);
+    CHECK_NOTHROW(Access::verify(t));
+
+    CHECK(t.emplace(13).second);
+    CHECK_NOTHROW(Access::verify(t));
+    CHECK(static_cast<std::size_t>(left->count) == 8);
+    CHECK(static_cast<std::size_t>(right->count) == 5);
+  }
+
+  {
+    Tree t;
+    auto *root  = Access::make_internal_node(t, nullptr, 0);
+    auto *left  = Access::make_leaf_node(t, root, 0);
+    auto *right = Access::make_leaf_node(t, root, 1);
+    for (int i = 0; i < 8; ++i) Access::emplace_value(t, left, static_cast<std::size_t>(i), i);
+    Access::set_count(left, 8);
+    if constexpr (BPlus) {
+      Access::emplace_key(t, root, 0, 8);
+      for (int i = 0; i < 4; ++i) Access::emplace_value(t, right, static_cast<std::size_t>(i), 8 + i);
+      Access::set_count(right, 4);
+    } else {
+      Access::emplace_value(t, root, 0, 8);
+      for (int i = 0; i < 4; ++i) Access::emplace_value(t, right, static_cast<std::size_t>(i), 9 + i);
+      Access::set_count(right, 4);
+    }
+    Access::set_count(root, 1);
+    Access::set_child(static_cast<typename Access::internal_node *>(root), 0, left);
+    Access::set_child(static_cast<typename Access::internal_node *>(root), 1, right);
+    if constexpr (BPlus) {
+      Access::set_leaf_links(left, nullptr, right);
+      Access::set_leaf_links(right, left, nullptr);
+    }
+    Access::set_tree(t, root, left, right, BPlus ? 12 : 13);
+    CHECK_NOTHROW(Access::verify(t));
+
+    CHECK(t.emplace(-1).second);
+    CHECK_NOTHROW(Access::verify(t));
+    CHECK(static_cast<std::size_t>(left->count) == 5);
+    CHECK(static_cast<std::size_t>(right->count) == 8);
+  }
+}
+
+template <class Traits, std::size_t N>
+void run_bplus_insert_copy_budget_stress(std::vector<int> const &keys)
+{
+  using Tree   = engine<Traits, N>;
+  using Access = btree_detail::btree_access<Tree>;
+  Tree t;
+  std::vector<int> expected;
+  for (int key : keys) {
+    std::vector<int> const before = collect_insert_keys(t);
+    std::size_t const before_size = t.size();
+    bool inserted                 = false;
+    for (int budget = 0; budget < 64; ++budget) {
+      throw_key::copy_budget = budget;
+      bool threw             = false;
+      try {
+        throw_key k(key);
+        (void) t.emplace(std::move(k));
+      } catch (std::runtime_error const &) {
+        threw = true;
+      }
+      throw_key::copy_budget = -1;
+      if (threw) {
+        CHECK(t.size() == before_size);
+        CHECK(collect_insert_keys(t) == before);
+        CHECK_NOTHROW(Access::verify(t));
+        continue;
+      }
+      inserted = true;
+      break;
+    }
+    CHECK(inserted);
+    expected.push_back(key);
+    std::sort(expected.begin(), expected.end());
+    CHECK(collect_insert_keys(t) == expected);
+    CHECK_NOTHROW(Access::verify(t));
+  }
+  throw_key::copy_budget = -1;
+}
+
+void test_bstar_split_rotation_and_staging()
+{
+  SECTION("insert: B* biased root split, batched rotation, B+ separator staging");
+
+  std::vector<int> ascending(61);
+  std::vector<int> descending(61);
+  std::iota(ascending.begin(), ascending.end(), 0);
+  for (std::size_t i = 0; i < descending.size(); ++i) descending[i] = 60 - static_cast<int>(i);
+
+  using bt_bstar = engine<bstar_tree_set_traits<int>, 60>;
+  using bp_bstar = engine<bstarplus_tree_set_traits<int>, 60>;
+  check_bstar_root_children<bt_bstar>(ascending, 31, 29);
+  check_bstar_root_children<bt_bstar>(descending, 29, 31);
+  check_bstar_root_children<bp_bstar>(ascending, 32, 29);
+  check_bstar_root_children<bp_bstar>(descending, 29, 32);
+
+  run_bstar_batched_rotation_case<false>();
+  run_bstar_batched_rotation_case<true>();
+
+  std::vector<int> ascending_keys(96);
+  std::vector<int> descending_keys(96);
+  std::iota(ascending_keys.begin(), ascending_keys.end(), 0);
+  for (std::size_t i = 0; i < descending_keys.size(); ++i) {
+    descending_keys[i] = 95 - static_cast<int>(i);
+  }
+  std::vector<int> random_keys(160);
+  std::iota(random_keys.begin(), random_keys.end(), 0);
+  std::shuffle(random_keys.begin(), random_keys.end(), std::mt19937 { 2026 });
+  std::vector<int> multi_keys(120);
+  std::mt19937 multi_rng { 777 };
+  std::uniform_int_distribution<int> multi_dist(0, 13);
+  for (int &key : multi_keys) key = multi_dist(multi_rng);
+
+  run_bplus_insert_copy_budget_stress<bstarplus_tree_set_traits<throw_key>, 4>(ascending_keys);
+  run_bplus_insert_copy_budget_stress<bstarplus_tree_set_traits<throw_key>, 5>(descending_keys);
+  run_bplus_insert_copy_budget_stress<bstarplus_tree_set_traits<throw_key>, 5>(random_keys);
+  run_bplus_insert_copy_budget_stress<bstarplus_tree_multiset_traits<throw_key>, 5>(multi_keys);
+}
+
 } // namespace
 
 int main()
@@ -5533,6 +7102,12 @@ int main()
   test_copy_move_exception_safety();
   test_copy_move_flat_move_only_key();
   test_facade_inherited_constructors();
+  test_node_handles_extract_merge();
+  test_merge_exception_safety();
+  test_node_handle_insert_exception_contract();
+  test_compare_to_and_string_orderings();
+  test_odd_fanout_stress();
+  test_bstar_split_rotation_and_staging();
 
   std::printf("\n===============================\n");
   std::printf("PASS: %d   FAIL: %d\n", g_pass, g_fail);

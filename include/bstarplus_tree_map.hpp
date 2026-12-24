@@ -78,10 +78,9 @@ using containers_detail::is_allocator;
  *
  * @tparam KeyType    Key type.
  * @tparam MappedType Mapped type.
- * @tparam N          Maximum fanout; must be even and >= 4. The default is
- *                    derived from a 256-byte budget covering the larger of the
- *                    leaf layout (values plus sibling links) and the internal
- *                    separator/child layout.
+ * @tparam N          Maximum fanout; must be >= 4. The default is derived from a
+ *                    256-byte leaf budget (values plus sibling links); internal
+ *                    nodes use the same slot count and may exceed that budget.
  * @tparam Compare    Key comparator.
  * @tparam Allocator  Allocator; its value_type must be `value_type`.
  */
@@ -99,7 +98,7 @@ class bstarplus_tree_map
   static_assert(std::is_same_v<typename std::allocator_traits<Allocator>::value_type, typename base::value_type>,
                 "allocator value_type must match the container value_type");
 
-  static_assert(N >= 4 && N % 2 == 0, "fanout N must be even and at least 4 for a B*+ tree");
+  static_assert(N >= 4, "fanout N must be at least 4");
 
 public:
   // ---------------------------------------------------------------------------
@@ -354,7 +353,7 @@ public:
  *
  * @tparam KeyType    Key type.
  * @tparam MappedType Mapped type.
- * @tparam N          Maximum fanout; must be even and >= 4.
+ * @tparam N          Maximum fanout; must be >= 4.
  * @tparam Compare    Key comparator.
  * @tparam Allocator  Allocator; its value_type must be `value_type`.
  */
@@ -372,7 +371,7 @@ class bstarplus_tree_multimap
   static_assert(std::is_same_v<typename std::allocator_traits<Allocator>::value_type, typename base::value_type>,
                 "allocator value_type must match the container value_type");
 
-  static_assert(N >= 4 && N % 2 == 0, "fanout N must be even and at least 4 for a B*+ tree");
+  static_assert(N >= 4, "fanout N must be at least 4");
 
 public:
   // Re-exposed from `btree`; the contracts live on the base class.
@@ -464,7 +463,7 @@ public:
 // Deduction guides
 //
 // Each guide deduces Key/Mapped/Compare/Allocator and lets the class default
-// compute N from the leaf/internal node budget.
+// compute N from the leaf node budget.
 // -----------------------------------------------------------------------------
 
 template <class InputIt, std::size_t N = btree_default_fanout<bstarplus_tree_map_traits<bstarplus_tree_map_detail::iter_key_t<InputIt>, bstarplus_tree_map_detail::iter_mapped_t<InputIt>>>,

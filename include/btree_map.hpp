@@ -75,10 +75,10 @@ using containers_detail::is_allocator;
  *
  * @tparam KeyType    Key type.
  * @tparam MappedType Mapped type.
- * @tparam N          Maximum fanout; must be even and >= 4. The default is
- *                    derived from a 256-byte budget covering the larger of the
- *                    leaf and internal node layouts, so it tracks both the value
- *                    size and the child-pointer overhead.
+ * @tparam N          Maximum fanout; must be >= 4. The default is derived from a
+ *                    256-byte leaf-node budget, so it tracks the value size;
+ *                    internal nodes use the same slot count and may exceed that
+ *                    budget.
  * @tparam Compare    Key comparator.
  * @tparam Allocator  Allocator; its value_type must be `value_type`.
  */
@@ -96,7 +96,7 @@ class btree_map
   static_assert(std::is_same_v<typename std::allocator_traits<Allocator>::value_type, typename base::value_type>,
                 "allocator value_type must match the container value_type");
 
-  static_assert(N >= 4 && N % 2 == 0, "fanout N must be even and at least 4 for a median-split B-tree");
+  static_assert(N >= 4, "fanout N must be at least 4");
 
 public:
   // ---------------------------------------------------------------------------
@@ -352,8 +352,8 @@ public:
  *
  * @tparam KeyType    Key type.
  * @tparam MappedType Mapped type.
- * @tparam N          Maximum fanout; must be even and >= 4. The default follows
- *                    the same 256-byte node budget as @ref btree_map.
+ * @tparam N          Maximum fanout; must be >= 4. The default follows the same
+ *                    256-byte leaf-node budget as @ref btree_map.
  * @tparam Compare    Key comparator.
  * @tparam Allocator  Allocator; its value_type must be `value_type`.
  */
@@ -371,7 +371,7 @@ class btree_multimap
   static_assert(std::is_same_v<typename std::allocator_traits<Allocator>::value_type, typename base::value_type>,
                 "allocator value_type must match the container value_type");
 
-  static_assert(N >= 4 && N % 2 == 0, "fanout N must be even and at least 4 for a median-split B-tree");
+  static_assert(N >= 4, "fanout N must be at least 4");
 
 public:
   // Re-exposed from `btree`; the contracts live on the base class.
@@ -463,7 +463,7 @@ public:
 // Deduction guides
 //
 // Each guide deduces Key/Mapped/Compare/Allocator and lets the class default
-// compute N from the leaf/internal node budget.
+// compute N from the leaf node budget.
 // -----------------------------------------------------------------------------
 
 template <class InputIt, std::size_t N = btree_default_fanout<btree_map_traits<btree_map_detail::iter_key_t<InputIt>, btree_map_detail::iter_mapped_t<InputIt>>>,
