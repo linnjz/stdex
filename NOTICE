@@ -217,6 +217,18 @@ Boost.Scope -- include/scope.hpp
   DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
+Abseil btree -- include/btree.hpp
+  Copyright 2018 The Abseil Authors.
+  Licensed under the Apache License, Version 2.0 (see the LICENSE file).
+  https://github.com/abseil/abseil-cpp
+
+  Several design points were referenced from Abseil's btree implementation
+  (absl/container/internal/btree.h, absl/container/internal/btree_container.h):
+  the leaf-budgeted fanout, biased splits with sibling rotation, compare-to
+  and linear-search preference paths, hint-based insertion, and batched
+  erasure. The implementation is otherwise independent, not a copy or port.
+
+------------------------------------------------------------------------------
 LLVM libc++ -- include/containers_detail/try_key_extraction.hpp
   Copyright (c) 2009-2019 by the contributors listed in LLVM's CREDITS.TXT
   Licensed under the Apache License, Version 2.0 with LLVM Exceptions

@@ -33,6 +33,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <initializer_list>
 #include <iterator>
 #include <map>
@@ -62,6 +63,35 @@
 #if defined(_MSC_VER) && defined(_DEBUG)
 #include "test_runtime.hpp"
 #endif
+
+namespace btree_compare_to_test
+{
+struct specialized_less_key
+{
+  int value;
+
+  [[maybe_unused]] friend constexpr bool operator== (specialized_less_key const &,
+                                                     specialized_less_key const &) = default;
+  friend constexpr std::strong_ordering operator<=> (specialized_less_key const &lhs,
+                                                     specialized_less_key const &rhs) noexcept
+  {
+    return lhs.value <=> rhs.value;
+  }
+};
+} // namespace btree_compare_to_test
+
+namespace std
+{
+template <>
+struct less<btree_compare_to_test::specialized_less_key>
+{
+  constexpr bool operator() (btree_compare_to_test::specialized_less_key const &lhs,
+                             btree_compare_to_test::specialized_less_key const &rhs) const noexcept
+  {
+    return lhs.value > rhs.value;
+  }
+};
+} // namespace std
 
 namespace
 {
@@ -378,7 +408,7 @@ void test_node_slot_lifetime()
   leaf->leaf  = true;
   leaf->count = 2;
 
-  // emplace_value / destroy_value are the whole lifecycle contract the engine
+  // emplace_value / destroy_slot are the whole lifecycle contract the engine
   // relies on; a slot must be dead before construction, so every relocation is
   // destroy-paired.
   std::allocator<int> alloc;
@@ -389,8 +419,8 @@ void test_node_slot_lifetime()
   CHECK(bt_policy::key_at(leaf, 1) == 9);
   CHECK(leaf->values[0].get() == 7);
 
-  bt_policy::destroy_value(alloc, leaf, 0);
-  bt_policy::destroy_value(alloc, leaf, 1);
+  bt_policy::destroy_slot(alloc, bt_policy::value_slots(leaf), 0);
+  bt_policy::destroy_slot(alloc, bt_policy::value_slots(leaf), 1);
   delete leaf;
 }
 
@@ -6584,6 +6614,43 @@ struct compare_to_linear_less : compare_to_less
   using is_linear_search_preferred = std::true_type;
 };
 
+struct partial_order_key
+{
+  int value;
+
+  [[maybe_unused]] friend constexpr bool operator== (partial_order_key const &, partial_order_key const &) = default;
+  [[maybe_unused]] friend constexpr std::partial_ordering operator<=> (partial_order_key const &lhs,
+                                                                       partial_order_key const &rhs) noexcept
+  {
+    return lhs.value <=> rhs.value;
+  }
+  [[maybe_unused]] friend constexpr bool operator< (partial_order_key const &lhs,
+                                                    partial_order_key const &rhs) noexcept
+  {
+    return lhs.value < rhs.value;
+  }
+};
+
+// Deliberately inconsistent `<` (ascending) and `<=>` (descending), while both
+// remain valid strict orderings; a std::less rewrite must not silently use `<=>`.
+struct inconsistent_order_key
+{
+  int value;
+
+  [[maybe_unused]] friend constexpr bool operator== (inconsistent_order_key const &,
+                                                     inconsistent_order_key const &) = default;
+  friend constexpr bool operator< (inconsistent_order_key const &lhs,
+                                   inconsistent_order_key const &rhs) noexcept
+  {
+    return lhs.value < rhs.value;
+  }
+  [[maybe_unused]] friend constexpr std::weak_ordering operator<=> (inconsistent_order_key const &lhs,
+                                                                   inconsistent_order_key const &rhs) noexcept
+  {
+    return rhs.value <=> lhs.value;
+  }
+};
+
 struct bool_key_less
 {
   using is_transparent = void;
@@ -6765,7 +6832,17 @@ void test_compare_to_and_string_orderings()
   static_assert(btree_detail::btree_is_key_compare_to_v<std::greater<std::string>, std::string>);
   static_assert(btree_detail::btree_is_key_compare_to_v<std::less<std::string_view>, std::string_view>);
   static_assert(btree_detail::btree_is_key_compare_to_v<std::greater<std::string_view>, std::string_view>);
+  static_assert(!btree_detail::btree_is_key_compare_to_v<std::less<std::pair<int, int>>, std::pair<int, int>>);
+  static_assert(btree_detail::btree_is_key_compare_to_v<std::compare_three_way, std::pair<int, int>>);
   static_assert(!btree_detail::btree_is_key_compare_to_v<std::less<int>, int>);
+  static_assert(!btree_detail::btree_is_key_compare_to_v<std::less<int *>, int *>);
+  static_assert(!btree_detail::btree_is_key_compare_to_v<std::less<partial_order_key>, partial_order_key>);
+  static_assert(std::three_way_comparable<inconsistent_order_key>);
+  static_assert(!btree_detail::btree_is_key_compare_to_v<std::less<inconsistent_order_key>, inconsistent_order_key>);
+  static_assert(std::three_way_comparable<btree_compare_to_test::specialized_less_key>);
+  static_assert(!btree_detail::btree_is_key_compare_to_v<
+                std::less<btree_compare_to_test::specialized_less_key>,
+                btree_compare_to_test::specialized_less_key>);
 
   run_compare_to_case<btree_set<compare_to_key, 4, compare_to_less>>(false);
   run_compare_to_case<bplus_tree_set<compare_to_key, 5, compare_to_linear_less>>(false);
@@ -6783,6 +6860,30 @@ void test_compare_to_and_string_orderings()
     for (int i = 0; i < 30; ++i) CHECK(s.emplace(compare_to_key { (i * 7) % 31 }).second);
     CHECK(s.contains(compare_to_key { 5 }));
     CHECK(s.find(compare_to_key { 5 }) != s.end());
+    CHECK_NOTHROW(verify_tree(s));
+  }
+
+  {
+    btree_set<inconsistent_order_key, 4> s;
+    for (int value : { 5, 1, 4, 2, 3, 0, 6 }) CHECK(s.emplace(inconsistent_order_key { value }).second);
+    CHECK(!s.emplace(inconsistent_order_key { 4 }).second);
+    std::vector<int> const expected { 0, 1, 2, 3, 4, 5, 6 };
+    std::vector<int> seen;
+    for (auto const &key : s) seen.push_back(key.value);
+    CHECK(seen == expected);
+    CHECK(s.find(inconsistent_order_key { 4 }) != s.end());
+    CHECK_NOTHROW(verify_tree(s));
+  }
+
+  {
+    using key_type = btree_compare_to_test::specialized_less_key;
+    btree_set<key_type, 4> s;
+    for (int value : { 5, 1, 4, 2, 3 }) CHECK(s.emplace(key_type { value }).second);
+    std::vector<int> const expected { 5, 4, 3, 2, 1 };
+    std::vector<int> seen;
+    for (auto const &key : s) seen.push_back(key.value);
+    CHECK(seen == expected);
+    CHECK(s.find(key_type { 4 }) != s.end());
     CHECK_NOTHROW(verify_tree(s));
   }
 

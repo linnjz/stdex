@@ -28,7 +28,6 @@
 #include <initializer_list>
 #include <iterator>    // std::bidirectional_iterator_tag, std::input_iterator
 #include <memory>      // std::addressof
-#include <stdexcept>   // std::logic_error
 #include <string>      // std::basic_string
 #include <string_view> // std::basic_string_view
 #include <tuple>       // std::apply, std::tuple_size_v
@@ -39,9 +38,21 @@
 #include "containers_detail/container_compatible_range.hpp"
 #include "containers_detail/reference_pointer_traits.hpp"
 #include "containers_detail/synth_three_way.hpp"
+#include "containers_detail/throw_helpers.hpp"
 #include "containers_detail/try_key_extraction.hpp"
 #include "union_storage.hpp"
 #include "optional.hpp"
+
+#if defined(__clang__)
+#  pragma clang diagnostic push
+#  pragma clang diagnostic ignored "-Wattributes"
+#elif defined(__GNUC__)
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Wattributes"
+#elif defined(_MSC_VER)
+#  pragma warning(push)
+#  pragma warning(disable : 5030)
+#endif
 
 namespace stdex
 {
@@ -484,17 +495,38 @@ struct btree_is_std_basic_string<std::basic_string_view<Char, Traits>> : std::tr
 /// A comparator returning `std::weak_ordering` / `std::strong_ordering` uses
 /// its result directly. `std::less` / `std::greater` over the standard string
 /// types are also treated as compare-to through `std::compare_three_way`,
-/// because that is where the extra comparison on every unique lookup would
-/// otherwise come from. All other bool comparators keep the predicate path.
+/// eliminating the reverse equality comparison on every unique lookup.
+/// All other bool comparators keep the predicate path.
+///
+/// `std::three_way_comparable` alone is not enough to rewrite `std::less<Key>`:
+/// `std::less` is defined through `<`, while `<=>` may disagree with `<` or be
+/// bypassed by a legal `std::less<Key>` specialization. Restricting the rewrite
+/// to the standard string types keeps the comparator semantics exact.
 template <class Compare, class Key>
 inline constexpr bool btree_is_key_compare_to_v =
     btree_ordering_result_v<std::invoke_result_t<Compare const &, Key const &, Key const &>> ||
     ((std::is_same_v<Compare, std::less<Key>> || std::is_same_v<Compare, std::greater<Key>>) &&
      btree_is_std_basic_string<Key>::value);
 
-/// @brief Public protocol query mirroring Abseil's `btree_is_key_compare_to`.
+/// @brief Public protocol query: whether `Compare` supplies compare-to ordering.
 template <class Compare, class Key>
 inline constexpr bool btree_is_key_compare_to = btree_is_key_compare_to_v<Compare, Key>;
+
+/// @brief Whether `T` declares the nested `is_linear_search_preferred` marker.
+template <class T>
+inline constexpr bool has_linear_search_preference_v = requires { typename T::is_linear_search_preferred; };
+
+/// @brief Value of `T`'s linear-search marker; a bare marker means `true`.
+template <class T>
+inline constexpr bool prefers_linear_search_v = []() constexpr {
+  if constexpr (!has_linear_search_preference_v<T>) {
+    return false;
+  } else if constexpr (requires { T::is_linear_search_preferred::value; }) {
+    return static_cast<bool>(T::is_linear_search_preferred::value);
+  } else {
+    return true;
+  }
+}();
 
 // ---------------------------------------------------------------------------
 // Node layout and slot access
@@ -666,7 +698,7 @@ struct btree_node_layout<btree_flavor::b_plus_tree, Traits, N>
 /// never test `is_leaf()` per probe and no `_as<IsLeaf>` mirror of every
 /// accessor is needed.
 ///
-/// For `b_tree`, `value_slots` / `value_at` / `emplace_value` / `destroy_value`
+/// For `b_tree`, `value_slots` / `value_at` / `emplace_value` / `destroy_slot`
 /// accept `node_base *` directly: values live in the shared prefix, so both
 /// node kinds use the same offset with no downcast and no branch. For
 /// `b_plus_tree` the same functions downcast `node_base *` to `leaf_node *`;
@@ -758,12 +790,6 @@ struct btree_node_access : Layout
   [[nodiscard]] static constexpr value_type &emplace_value(Alloc &alloc, node_base *node, size_type index, Args &&...args)
   {
     return value_slots(node)[index].construct_with_allocator(alloc, std::forward<Args>(args)...);
-  }
-
-  template <class Alloc>
-  static constexpr void destroy_value(Alloc &alloc, node_base *node, size_type index) noexcept
-  {
-    value_slots(node)[index].destroy_with_allocator(alloc);
   }
 
   template <class Alloc>
@@ -1317,12 +1343,6 @@ struct btree_access
     return policy::emplace_key(tree.alloc_, node, index, std::forward<Args>(args)...);
   }
 
-  /// @brief Destroys a value slot through the node policy using the tree's allocator.
-  static void destroy_value(Tree &tree, node_base *node, std::size_t index) noexcept
-  {
-    policy::destroy_value(tree.alloc_, node, index);
-  }
-
   /// @brief Destroys a B+ separator slot through the node policy using the tree's allocator.
   static void destroy_key(Tree &tree, node_base *node, std::size_t index) noexcept
   {
@@ -1348,34 +1368,34 @@ struct btree_access
   {
     if (tree.root_ == nullptr) {
       if (tree.size_ != 0) {
-        throw std::logic_error("btree::verify: empty tree with non-zero size");
+        containers_detail::throw_logic_error("btree::verify: empty tree with non-zero size");
       }
       if (tree.leftmost_ != nullptr || tree.rightmost_ != nullptr) {
-        throw std::logic_error("btree::verify: empty tree with non-null cached leaves");
+        containers_detail::throw_logic_error("btree::verify: empty tree with non-null cached leaves");
       }
       return;
     }
     if (tree.size_ == 0) {
-      throw std::logic_error("btree::verify: empty tree with non-null root");
+      containers_detail::throw_logic_error("btree::verify: empty tree with non-null root");
     }
     if (tree.leftmost_ == nullptr || tree.rightmost_ == nullptr) {
-      throw std::logic_error("btree::verify: non-empty tree without cached leaves");
+      containers_detail::throw_logic_error("btree::verify: non-empty tree without cached leaves");
     }
 
     size_type counted    = 0;
     size_type leaf_depth = 0;
     bool have_leaf       = false;
     if (!verify_node_(tree, tree.root_, nullptr, nullptr, 0, leaf_depth, have_leaf, counted)) {
-      throw std::logic_error("btree::verify: node invariant violated");
+      containers_detail::throw_logic_error("btree::verify: node invariant violated");
     }
     if (counted != tree.size_) {
-      throw std::logic_error("btree::verify: cached size does not match element count");
+      containers_detail::throw_logic_error("btree::verify: cached size does not match element count");
     }
     if (policy::subtree_leftmost(tree.root_) != tree.leftmost_) {
-      throw std::logic_error("btree::verify: stale leftmost cache");
+      containers_detail::throw_logic_error("btree::verify: stale leftmost cache");
     }
     if (policy::subtree_rightmost(tree.root_) != tree.rightmost_) {
-      throw std::logic_error("btree::verify: stale rightmost cache");
+      containers_detail::throw_logic_error("btree::verify: stale rightmost cache");
     }
 
     if constexpr (policy::leaf_linked) verify_leaf_chain_(tree);
@@ -1501,21 +1521,21 @@ private:
       // Every valid leaf holds at least one element, so more leaves than
       // elements means the chain cycles instead of reaching rightmost_.
       if (++visited > static_cast<size_type>(tree.size_)) {
-        throw std::logic_error("btree::verify: B+ leaf chain contains a cycle");
+        containers_detail::throw_logic_error("btree::verify: B+ leaf chain contains a cycle");
       }
-      if (leaf->prev_leaf != prev) throw std::logic_error("btree::verify: broken B+ leaf prev link");
+      if (leaf->prev_leaf != prev) containers_detail::throw_logic_error("btree::verify: broken B+ leaf prev link");
       if (prev != nullptr && prev->count > 0 && leaf->count > 0) {
         key_type const &prev_last = policy::key_at(prev, static_cast<size_type>(prev->count) - 1);
         key_type const &first     = policy::key_at(leaf, 0);
         bool const ordered        = Tree::key_multiplicity == btree_key_multiplicity::multi
                                       ? !tree.key_less_(first, prev_last)
                                       : tree.key_less_(prev_last, first);
-        if (!ordered) throw std::logic_error("btree::verify: B+ leaf chain not ordered");
+        if (!ordered) containers_detail::throw_logic_error("btree::verify: B+ leaf chain not ordered");
       }
       prev = leaf;
       leaf = leaf->next_leaf;
     }
-    if (prev != tree.rightmost_) throw std::logic_error("btree::verify: B+ leaf chain does not end at rightmost cache");
+    if (prev != tree.rightmost_) containers_detail::throw_logic_error("btree::verify: B+ leaf chain does not end at rightmost cache");
   }
 };
 } // namespace btree_detail
@@ -1918,98 +1938,41 @@ private:
   static constexpr bool value_slot_byte_relocatable = slot_byte_relocatable_<value_slot_type, value_type>();
   static constexpr bool key_slot_byte_relocatable   = slot_byte_relocatable_<key_slot_type, key_type>();
 
-  ///< A comparator or key may opt in/out of linear search through either the
-  ///< local `is_linear_search_preferred` protocol or Abseil's
-  ///< `absl_btree_prefer_linear_node_search`; the nested type's boolean value
-  ///< is honoured so `std::false_type` can explicitly opt out.
-  template <class T, class = void>
-  struct has_linear_search_preference : std::false_type
-  {
-  };
-  template <class T>
-  struct has_linear_search_preference<T, std::void_t<typename T::is_linear_search_preferred>> : std::true_type
-  {
-  };
-
-  template <class T, class = void>
-  struct has_absl_linear_search_preference : std::false_type
-  {
-  };
-  template <class T>
-  struct has_absl_linear_search_preference<T, std::void_t<typename T::absl_btree_prefer_linear_node_search>> : std::true_type
-  {
-  };
-
-  template <class T, class = void>
-  struct prefers_linear_search : std::false_type
-  {
-  };
-  template <class T, class = void>
-  struct linear_search_preference_value : std::true_type
-  {
-  };
-  template <class T>
-  struct linear_search_preference_value<T, std::void_t<decltype(T::is_linear_search_preferred::value)>>
-      : std::bool_constant<static_cast<bool>(T::is_linear_search_preferred::value)>
-  {
-  };
-  template <class T>
-  struct prefers_linear_search<T, std::void_t<typename T::is_linear_search_preferred>>
-      : linear_search_preference_value<T>
-  {
-  };
-
-  template <class T, class = void>
-  struct prefers_absl_linear_search : std::false_type
-  {
-  };
-  template <class T>
-  struct prefers_absl_linear_search<T, std::void_t<typename T::absl_btree_prefer_linear_node_search>>
-      : T::absl_btree_prefer_linear_node_search
-  {
-  };
-
-  template <class T>
-  static constexpr bool has_linear_search_preference_v =
-      has_linear_search_preference<T>::value || has_absl_linear_search_preference<T>::value;
-
-  template <class T>
-  static constexpr bool prefers_linear_search_v =
-      has_linear_search_preference<T>::value
-          ? prefers_linear_search<T>::value
-          : (has_absl_linear_search_preference<T>::value ? prefers_absl_linear_search<T>::value : false);
-
-  ///< Comparator/key preferences win; otherwise arithmetic keys paired with
-  ///< `std::less`/`std::greater` always use linear search, matching Abseil's
-  ///< rule instead of switching algorithms at an arbitrary node size.
+  ///< A comparator or key may opt in/out of linear search with a nested
+  ///< `is_linear_search_preferred` marker. `std::true_type` enables it,
+  ///< `std::false_type` disables it, and a bare marker type enables it.
   static constexpr bool use_linear_search =
-      has_linear_search_preference_v<key_compare>
-          ? prefers_linear_search_v<key_compare>
-          : (has_linear_search_preference_v<key_type>
-                 ? prefers_linear_search_v<key_type>
+      btree_detail::has_linear_search_preference_v<key_compare>
+          ? btree_detail::prefers_linear_search_v<key_compare>
+          : (btree_detail::has_linear_search_preference_v<key_type>
+                 ? btree_detail::prefers_linear_search_v<key_type>
                  : (std::is_arithmetic_v<key_type> &&
                     (std::is_same_v<std::less<key_type>, key_compare> ||
                      std::is_same_v<std::greater<key_type>, key_compare>)));
 
-  ///< A compare-to comparator exposes equality in one three-way result, so
-  ///< unique searches can stop at an equal internal value and skip the reverse
-  ///< equality confirmation that a bool predicate needs.
-  static constexpr bool use_compare_to =
-      btree_detail::btree_is_key_compare_to_v<key_compare, key_type>;
+  ///< A compare-to comparator or a std::less/std::greater key with spaceship
+  ///< exposes equality in one three-way result, so unique searches can stop at
+  ///< an equal internal value and skip the reverse equality confirmation.
+  static constexpr bool use_compare_to = btree_detail::btree_is_key_compare_to_v<key_compare, key_type>;
   static constexpr bool use_std_string_compare_to =
+      use_compare_to &&
       (std::is_same_v<key_compare, std::less<key_type>> ||
        std::is_same_v<key_compare, std::greater<key_type>>) &&
       btree_detail::btree_is_std_basic_string<key_type>::value;
 
   template <class A, class B>
-  [[nodiscard]] constexpr auto compare_three_(A const &lhs, B const &rhs) const
+  [[nodiscard]] constexpr auto compare_key_(A const &lhs, B const &rhs) const
   {
     if constexpr (use_std_string_compare_to) {
-      auto result = std::compare_three_way {}(lhs, rhs);
-      if constexpr (std::is_same_v<key_compare, std::greater<key_type>>) {
-        return 0 <=> result;
+      if constexpr (requires { std::compare_three_way {}(lhs, rhs); }) {
+        auto const result = std::compare_three_way {}(lhs, rhs);
+        if constexpr (std::is_same_v<key_compare, std::greater<key_type>>) {
+          return 0 <=> result;
+        } else {
+          return result;
+        }
       } else {
-        return result;
+        return comp_(lhs, rhs);
       }
     } else {
       return comp_(lhs, rhs);
@@ -2019,60 +1982,32 @@ private:
   template <class A, class B>
   [[nodiscard]] constexpr bool key_less_(A const &lhs, B const &rhs) const
   {
-    if constexpr (use_compare_to) {
-      auto const result = compare_three_(lhs, rhs);
-      if constexpr (btree_detail::btree_ordering_result_v<decltype(result)>) {
-        return result < 0;
-      } else {
-        return static_cast<bool>(result);
-      }
+    auto const result = compare_key_(lhs, rhs);
+    if constexpr (btree_detail::btree_ordering_result_v<decltype(result)>) {
+      return result < 0;
     } else {
-      auto const result = comp_(lhs, rhs);
-      if constexpr (btree_detail::btree_ordering_result_v<decltype(result)>) {
-        return result < 0;
-      } else {
-        return static_cast<bool>(result);
-      }
+      return static_cast<bool>(result);
     }
   }
 
   template <class A, class B>
   [[nodiscard]] constexpr bool key_less_equal_(A const &lhs, B const &rhs) const
   {
-    if constexpr (use_compare_to) {
-      auto const result = compare_three_(lhs, rhs);
-      if constexpr (btree_detail::btree_ordering_result_v<decltype(result)>) {
-        return result <= 0;
-      } else {
-        return !comp_(rhs, lhs);
-      }
+    if constexpr (btree_detail::btree_ordering_result_v<decltype(compare_key_(lhs, rhs))>) {
+      return compare_key_(lhs, rhs) <= 0;
     } else {
-      auto const result = comp_(lhs, rhs);
-      if constexpr (btree_detail::btree_ordering_result_v<decltype(result)>) {
-        return result <= 0;
-      } else {
-        return !comp_(rhs, lhs);
-      }
+      return !comp_(rhs, lhs);
     }
   }
 
   template <class A, class B>
   [[nodiscard]] constexpr bool key_equal_(A const &lhs, B const &rhs) const
   {
-    if constexpr (use_compare_to) {
-      auto const result = compare_three_(lhs, rhs);
-      if constexpr (btree_detail::btree_ordering_result_v<decltype(result)>) {
-        return result == 0;
-      } else {
-        return !comp_(lhs, rhs) && !comp_(rhs, lhs);
-      }
+    auto const result = compare_key_(lhs, rhs);
+    if constexpr (btree_detail::btree_ordering_result_v<decltype(result)>) {
+      return result == 0;
     } else {
-      auto const result = comp_(lhs, rhs);
-      if constexpr (btree_detail::btree_ordering_result_v<decltype(result)>) {
-        return result == 0;
-      } else {
-        return !comp_(lhs, rhs) && !comp_(rhs, lhs);
-      }
+      return !static_cast<bool>(result) && !comp_(rhs, lhs);
     }
   }
 
@@ -3178,7 +3113,7 @@ private:
       return { pos, pos < count && key_equal_(key, node_key_at_<IsLeaf>(node, pos)) };
     } else {
       auto const compare_at = [&](size_type i) constexpr {
-        return compare_three_(node_key_at_<IsLeaf>(node, i), key);
+        return compare_key_(node_key_at_<IsLeaf>(node, i), key);
       };
       if constexpr (use_linear_search) {
         if (count != 0) {
@@ -3642,34 +3577,6 @@ private:
     }
 
     constexpr void dismiss() noexcept { node_ = nullptr; }
-  };
-
-  /** @brief Rolls back an already-inserted leaf element if staging throws. */
-  struct value_rollback_guard
-  {
-    btree &tree_;
-    node_base *node_;
-    size_type index_;
-    bool active_ = true;
-
-    constexpr value_rollback_guard(btree &tree, node_base *node, size_type index) noexcept
-        : tree_ { tree }
-        , node_ { node }
-        , index_ { index }
-    {
-    }
-
-    value_rollback_guard(value_rollback_guard const &)             = delete;
-    value_rollback_guard(value_rollback_guard &&)                  = delete;
-    value_rollback_guard &operator= (value_rollback_guard const &) = delete;
-    value_rollback_guard &operator= (value_rollback_guard &&)      = delete;
-
-    constexpr ~value_rollback_guard() noexcept
-    {
-      if (active_) [[unlikely]] tree_.remove_value_at_(node_, index_);
-    }
-
-    constexpr void dismiss() noexcept { active_ = false; }
   };
 
   /** @brief Fixed-capacity stack arena for split/redistribution nodes.
@@ -4419,52 +4326,6 @@ private:
     new_root->parent      = nullptr;
     new_root->position    = 0;
     root_                 = new_root;
-  }
-
-  // ---- Cursor repair across splits ------------------------------------------
-
-  constexpr void adjust_cursor_after_nonroot_split_(insert_cursor &cursor, node_base *node, node_base *right,
-                                                    size_type left_count, internal_node *parent, size_type child_index) const noexcept
-  {
-    if (cursor.node != node) return;
-    if constexpr (node_policy::values_in_internal_nodes) {
-      size_type const pos = cursor.position;
-      if (pos < left_count) return;
-      if (pos == left_count) {
-        cursor.node     = parent;
-        cursor.position = child_index;
-        return;
-      }
-      cursor.node     = right;
-      cursor.position = pos - left_count - 1;
-    } else if (node->is_leaf()) {
-      if (cursor.position >= left_count) {
-        cursor.node = right;
-        cursor.position -= left_count;
-      }
-    }
-  }
-
-  constexpr void adjust_cursor_after_root_split_(insert_cursor &cursor, node_base *node, node_base *right,
-                                                 size_type left_count, internal_node *new_root) const noexcept
-  {
-    if (cursor.node != node) return;
-    if constexpr (node_policy::values_in_internal_nodes) {
-      size_type const pos = cursor.position;
-      if (pos < left_count) return;
-      if (pos == left_count) {
-        cursor.node     = new_root;
-        cursor.position = 0;
-        return;
-      }
-      cursor.node     = right;
-      cursor.position = pos - left_count - 1;
-    } else if (node->is_leaf()) {
-      if (cursor.position >= left_count) {
-        cursor.node = right;
-        cursor.position -= left_count;
-      }
-    }
   }
 
   // ---- B* redistribution primitives -----------------------------------------
@@ -5493,11 +5354,86 @@ private:
     parent.count                     = count + 1;
   }
 
-  /** @brief Plans and commits a pre-insertion split/rotation insertion under the median_split policy. */
+  /** @brief Applies a planned structural pass after every staged key copy succeeded. */
+  template <bool AllowPair>
+#if !defined(DEBUG) && !defined(_DEBUG)
+  [[msvc::forceinline, gnu::always_inline]]
+#endif
+  constexpr void commit_prep_ops_(prep_op_record const *ops, size_type op_count,
+                                  std::array<stdex::optional<key_type>, staged_array_capacity> &staged)
+  {
+    stdex::optional<key_type> dummy;
+    for (size_type i = 0; i < op_count; ++i) {
+      prep_op_record const &op = ops[i];
+      switch (op.kind) {
+      case prep_op_kind::root_split : {
+        split_node_(op.parent, op.right, op.left_count, op.right_count);
+        if constexpr (!node_policy::values_in_internal_nodes) {
+          if (op.parent->is_leaf()) {
+            assert(op.stage1 != no_prep_stage);
+            link_split_root_(op.parent, op.right, op.left_count, op.new_root, staged[op.stage1]);
+            break;
+          }
+        }
+        link_split_root_(op.parent, op.right, op.left_count, op.new_root, dummy);
+        break;
+      }
+      case prep_op_kind::child_split : {
+        auto *const parent     = static_cast<internal_node *>(op.parent);
+        node_base *const child = op.node;
+        split_node_(child, op.right, op.left_count, op.right_count);
+        if constexpr (!node_policy::values_in_internal_nodes) {
+          if (child->is_leaf()) {
+            assert(op.stage1 != no_prep_stage);
+            promote_split_into_parent_(parent, op.index, child, op.right, op.left_count, staged[op.stage1]);
+            break;
+          }
+        }
+        promote_split_into_parent_(parent, op.index, child, op.right, op.left_count, dummy);
+        break;
+      }
+      case prep_op_kind::rotate : {
+        auto *const parent = static_cast<internal_node *>(op.parent);
+        if constexpr (!node_policy::values_in_internal_nodes) {
+          if (parent->children[op.index]->is_leaf()) {
+            assert(op.stage1 != no_prep_stage);
+            rotate_node_(parent, op.index, op.side, op.move_count, staged[op.stage1], nullptr);
+            break;
+          }
+        }
+        rotate_node_(parent, op.index, op.side, op.move_count, dummy, nullptr);
+        break;
+      }
+      case prep_op_kind::pair : {
+        if constexpr (AllowPair) {
+          auto *const parent = static_cast<internal_node *>(op.parent);
+          if constexpr (!node_policy::values_in_internal_nodes) {
+            if (parent->children[op.index]->is_leaf()) {
+              assert(op.stage1 != no_prep_stage && op.stage2 != no_prep_stage);
+              pair_redistribute_node_(parent, op.index, op.middle, staged[op.stage1], staged[op.stage2], nullptr);
+              break;
+            }
+          }
+          pair_redistribute_node_(parent, op.index, op.middle, dummy, dummy, nullptr);
+        } else {
+          assert(false && "median insertion plan cannot contain a pair operation");
+        }
+        break;
+      }
+      }
+    }
+  }
+
   template <class... Args>
   [[nodiscard]] constexpr insert_result_type insert_median_planned_(location const &loc, Args &&...args)
   {
     staged_value_slot staged_value { *this, std::forward<Args>(args)... };
+    return insert_median_planned_core_(loc, staged_value);
+  }
+
+  /** @brief Plans and commits a pre-insertion split/rotation insertion under the median_split policy. */
+  [[nodiscard]] constexpr insert_result_type insert_median_planned_core_(location const &loc, staged_value_slot &staged_value)
+  {
     key_type const &insert_key = traits_type::key_of(staged_value.get());
 
     auto finish_leaf_insert = [&](node_base *leaf, size_type index, stdex::optional<key_type> *boundary) constexpr -> insert_result_type {
@@ -5590,6 +5526,20 @@ private:
         return finish_leaf_insert(right, leaf_index - left_count, nullptr);
       }
     }
+
+    return insert_median_planned_deep_(loc, staged_value);
+  }
+
+  /** @brief Cold path for a full leaf whose parent is also full, or the root is full. */
+#if defined (__GNUC__) || defined(__clang__)
+  [[gnu::cold]]
+#endif
+  [[nodiscard]] constexpr insert_result_type insert_median_planned_deep_(location const &loc, staged_value_slot &staged_value)
+  {
+    key_type const &insert_key = traits_type::key_of(staged_value.get());
+    size_type leaf_index       = static_cast<size_type>(loc.position);
+    assert(loc.node != nullptr && loc.node->is_leaf());
+    assert(static_cast<size_type>(loc.node->count) == max_values_per_node);
 
     insert_arena arena { *this };
     std::array<prep_op_record, insertion_op_capacity> ops;
@@ -5843,54 +5793,7 @@ private:
       for (size_type i = 0; i < stage_count; ++i) staged[i].emplace(*stage_ptrs[i]);
     }
 
-    stdex::optional<key_type> dummy;
-    for (size_type i = 0; i < op_count; ++i) {
-      prep_op_record const &op = ops[i];
-      switch (op.kind) {
-      case prep_op_kind::root_split : {
-        split_node_(op.parent, op.right, op.left_count, op.right_count);
-        if constexpr (!node_policy::values_in_internal_nodes) {
-          if (op.parent->is_leaf()) {
-            assert(op.stage1 != no_prep_stage);
-            link_split_root_(op.parent, op.right, op.left_count, op.new_root, staged[op.stage1]);
-            break;
-          }
-        }
-        link_split_root_(op.parent, op.right, op.left_count, op.new_root, dummy);
-        break;
-      }
-      case prep_op_kind::child_split : {
-        auto *const parent     = static_cast<internal_node *>(op.parent);
-        node_base *const child = op.node;
-        split_node_(child, op.right, op.left_count, op.right_count);
-        if constexpr (!node_policy::values_in_internal_nodes) {
-          if (child->is_leaf()) {
-            assert(op.stage1 != no_prep_stage);
-            promote_split_into_parent_(parent, op.index, child, op.right, op.left_count, staged[op.stage1]);
-            break;
-          }
-        }
-        promote_split_into_parent_(parent, op.index, child, op.right, op.left_count, dummy);
-        break;
-      }
-      case prep_op_kind::rotate : {
-        auto *const parent = static_cast<internal_node *>(op.parent);
-        if constexpr (!node_policy::values_in_internal_nodes) {
-          if (parent->children[op.index]->is_leaf()) {
-            assert(op.stage1 != no_prep_stage);
-            rotate_node_(parent, op.index, op.side, op.move_count, staged[op.stage1], nullptr);
-            break;
-          }
-        }
-        rotate_node_(parent, op.index, op.side, op.move_count, dummy, nullptr);
-        break;
-      }
-      case prep_op_kind::pair : {
-        assert(false && "median insertion plan cannot contain a pair operation");
-        break;
-      }
-      }
-    }
+    commit_prep_ops_<false>(ops.data(), op_count, staged);
     arena.dismiss();
 
     size_type const count = static_cast<size_type>(target_leaf->count);
@@ -5928,7 +5831,7 @@ private:
     auto add_op = [&]() constexpr -> prep_op_record & {
       assert(op_count < insertion_op_capacity);
       if (op_count >= insertion_op_capacity) [[unlikely]] {
-        throw std::logic_error("btree: insertion plan capacity exceeded");
+        containers_detail::throw_logic_error("btree: insertion plan capacity exceeded");
       }
       ops[op_count] = prep_op_record {};
       return ops[op_count++];
@@ -5937,7 +5840,7 @@ private:
     auto add_stage = [&](key_type const *staged_key) constexpr -> prep_stage_type {
       assert(stage_count < staged_key_capacity);
       if (stage_count >= staged_key_capacity) [[unlikely]] {
-        throw std::logic_error("btree: staged separator capacity exceeded");
+        containers_detail::throw_logic_error("btree: staged separator capacity exceeded");
       }
       stage_ptrs[stage_count] = staged_key;
       return static_cast<prep_stage_type>(stage_count++);
@@ -6202,10 +6105,16 @@ private:
   template <class... Args>
   [[nodiscard]] constexpr insert_result_type insert_bstar_planned_(location const &loc, Args &&...args)
   {
-    // Materialize the value before planning so a throwing construct leaves the
-    // tree untouched; take the routing key from the staged copy because moving
-    // the caller's value may have already invalidated the original key view.
+    // Materialize once so every argument signature shares one planning/commit
+    // body instead of instantiating the full B* plan per Args pack.
     staged_value_slot staged_value { *this, std::forward<Args>(args)... };
+    return insert_bstar_planned_core_(loc, staged_value);
+  }
+
+  [[nodiscard]] constexpr insert_result_type insert_bstar_planned_core_(location const &loc, staged_value_slot &staged_value)
+  {
+    // Take the routing key from the staged copy because moving the caller's
+    // value may have already invalidated the original key view.
     key_type const &routing_key = traits_type::key_of(staged_value.get());
     stdex::optional<key_type> boundary_key;
     if constexpr (!node_policy::values_in_internal_nodes) {
@@ -6232,62 +6141,7 @@ private:
       for (size_type i = 0; i < stage_count; ++i) staged[i].emplace(*stage_ptrs[i]);
     }
 
-    stdex::optional<key_type> dummy;
-    for (size_type i = 0; i < op_count; ++i) {
-      prep_op_record const &op = ops[i];
-      switch (op.kind) {
-      case prep_op_kind::root_split: {
-        split_node_(op.parent, op.right, op.index, op.right_count);
-        if constexpr (!node_policy::values_in_internal_nodes) {
-          if (op.parent->is_leaf()) {
-            assert(op.stage1 != no_prep_stage);
-            link_split_root_(op.parent, op.right, op.index, op.new_root, staged[op.stage1]);
-            break;
-          }
-        }
-        link_split_root_(op.parent, op.right, op.index, op.new_root, dummy);
-        break;
-      }
-      case prep_op_kind::child_split: {
-        auto *const parent = static_cast<internal_node *>(op.parent);
-        node_base *const child = op.node;
-        split_node_(child, op.right, op.left_count, op.right_count);
-        if constexpr (!node_policy::values_in_internal_nodes) {
-          if (child->is_leaf()) {
-            assert(op.stage1 != no_prep_stage);
-            promote_split_into_parent_(parent, op.index, child, op.right, op.left_count, staged[op.stage1]);
-            break;
-          }
-        }
-        promote_split_into_parent_(parent, op.index, child, op.right, op.left_count, dummy);
-        break;
-      }
-      case prep_op_kind::rotate: {
-        auto *const parent = static_cast<internal_node *>(op.parent);
-        if constexpr (!node_policy::values_in_internal_nodes) {
-          if (parent->children[op.index]->is_leaf()) {
-            assert(op.stage1 != no_prep_stage);
-            rotate_node_(parent, op.index, op.side, op.move_count, staged[op.stage1], nullptr);
-            break;
-          }
-        }
-        rotate_node_(parent, op.index, op.side, op.move_count, dummy, nullptr);
-        break;
-      }
-      case prep_op_kind::pair: {
-        auto *const parent = static_cast<internal_node *>(op.parent);
-        if constexpr (!node_policy::values_in_internal_nodes) {
-          if (parent->children[op.index]->is_leaf()) {
-            assert(op.stage1 != no_prep_stage && op.stage2 != no_prep_stage);
-            pair_redistribute_node_(parent, op.index, op.middle, staged[op.stage1], staged[op.stage2], nullptr);
-            break;
-          }
-        }
-        pair_redistribute_node_(parent, op.index, op.middle, dummy, dummy, nullptr);
-        break;
-      }
-      }
-    }
+    commit_prep_ops_<true>(ops.data(), op_count, staged);
     arena.dismiss();
 
     size_type const count = static_cast<size_type>(leaf->count);
@@ -6490,7 +6344,7 @@ private:
     constexpr void stage(key_type const &key)
     {
       if (staged >= erase_staged_key_capacity) [[unlikely]] {
-        throw std::logic_error("btree: erase staged key capacity exceeded");
+        containers_detail::throw_logic_error("btree: erase staged key capacity exceeded");
       }
       keys[staged].emplace(key);
       ++staged;
@@ -7020,7 +6874,7 @@ private:
         ++child_index;
       }
       if (child_index > static_cast<size_type>(cur_model.count)) [[unlikely]] {
-        throw std::logic_error("btree: erase plan lost its target child");
+        containers_detail::throw_logic_error("btree: erase plan lost its target child");
       }
       size_type const child_count = static_cast<size_type>(expected_child->count);
       assert(child_count >= min_values_per_node);
@@ -7881,7 +7735,7 @@ private:
       cursor.index                    = 0;
     }
 
-    node_policy::destroy_value(alloc_, node, position);
+    node_policy::destroy_slot(alloc_, node_policy::value_slots(node), position);
     relocate_value_(node, position, predecessor_leaf, predecessor_pos);
     predecessor_leaf->count = static_cast<node_count_type>(predecessor_pos);
     --size_;
@@ -8669,7 +8523,7 @@ private:
         leaf_node *const predecessor_leaf = prepare_extreme_path_(left, true);
         size_type const predecessor_pos   = static_cast<size_type>(predecessor_leaf->count) - 1;
         assert(static_cast<size_type>(predecessor_leaf->count) > min_values_per_node);
-        node_policy::destroy_value(alloc_, current, pos);
+        node_policy::destroy_slot(alloc_, node_policy::value_slots(current), pos);
         relocate_value_(current, pos, predecessor_leaf, predecessor_pos);
         predecessor_leaf->count = static_cast<node_count_type>(predecessor_pos);
         --size_;
@@ -8684,7 +8538,7 @@ private:
         leaf_node *const successor_leaf = prepare_extreme_path_(right, false);
         size_type const old_count       = static_cast<size_type>(successor_leaf->count);
         assert(old_count > min_values_per_node);
-        node_policy::destroy_value(alloc_, current, pos);
+        node_policy::destroy_slot(alloc_, node_policy::value_slots(current), pos);
         relocate_value_(current, pos, successor_leaf, 0);
         if (old_count > 1) close_value_hole_(successor_leaf, 0, old_count - 1);
         successor_leaf->count = static_cast<node_count_type>(old_count - 1);
@@ -9141,3 +8995,11 @@ typename btree<Traits, N, Compare, Allocator>::size_type erase_if(btree<Traits, 
   return container.erase_if_impl_(pred);
 }
 } // namespace stdex
+
+#if defined(__clang__)
+#  pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#  pragma GCC diagnostic pop
+#elif defined(_MSC_VER)
+#  pragma warning(pop)
+#endif

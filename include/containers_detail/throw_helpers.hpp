@@ -18,7 +18,8 @@
 
 #include <cstdlib>   // std::abort
 #include <stdexcept> // std::bad_alloc, std::invalid_argument, std::length_error,
-                     // std::out_of_range, std::overflow_error, std::runtime_error
+                     // std::logic_error, std::out_of_range, std::overflow_error,
+                     // std::runtime_error
 #include <utility>   // std::forward
 
 namespace stdex::containers_detail
@@ -66,6 +67,11 @@ template <class Exception, class... Args>
 [[noreturn]] inline void throw_length_error(char const *what)
 {
   throw_exception<std::length_error>(what);
+}
+
+[[noreturn]] inline void throw_logic_error(char const *what)
+{
+  throw_exception<std::logic_error>(what);
 }
 
 [[noreturn]] inline void throw_bad_alloc()
