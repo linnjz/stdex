@@ -16,7 +16,7 @@
 
 #pragma once
 
-#include <algorithm>   // std::adjacent_find, std::ranges::reverse
+#include <algorithm>   // std::is_sorted, std, std::ranges::reverse
 #include <bit>         // std::bit_width
 #include <cassert>     // assert
 #include <cstddef>     // std::ptrdiff_t, std::size_t
@@ -36,19 +36,18 @@ namespace sort_detail
 {
 inline constexpr std::size_t kTukeyNintherThreshold { 128 };
 inline constexpr std::size_t kBranchlessPartitionThreshold { 64 };
+inline constexpr std::size_t kBlockPartitionSize { 64 };
 
-template <std::random_access_iterator RandIt, class Compare>
-constexpr void compare_swap(RandIt a, RandIt b, Compare comp)
-{
-  if (comp(*b, *a)) std::ranges::iter_swap(a, b);
-}
+inline constexpr std::size_t kNearlySortedSampleCount { 256 };
+inline constexpr std::size_t kNearlySortedExactDescentDivisor { 8 };
+inline constexpr std::size_t kNearlySortedSampleDescentDivisor { 4 };
 
 template <std::random_access_iterator RandIt, class Compare>
 constexpr RandIt median_of_three(RandIt first, RandIt mid, RandIt last, Compare comp)
 {
-  compare_swap(first, mid, comp);
-  compare_swap(mid, last, comp);
-  compare_swap(first, mid, comp);
+  if (comp(*mid, *first)) std::ranges::iter_swap(first, mid);
+  if (comp(*last, *mid)) std::ranges::iter_swap(mid, last);
+  if (comp(*mid, *first)) std::ranges::iter_swap(first, mid);
   return mid;
 }
 
@@ -70,9 +69,9 @@ constexpr RandIt tukey_ninther(RandIt first, RandIt last, Compare comp)
 template <std::random_access_iterator RandIt, class Compare>
 constexpr void sort_three_in_place(RandIt a, RandIt b, RandIt c, Compare comp)
 {
-  compare_swap(a, b, comp);
-  compare_swap(b, c, comp);
-  compare_swap(a, b, comp);
+  if (comp(*b, *a)) std::ranges::iter_swap(a, b);
+  if (comp(*c, *b)) std::ranges::iter_swap(b, c);
+  if (comp(*b, *a)) std::ranges::iter_swap(a, b);
 }
 
 template <std::random_access_iterator RandIt, class Compare>
@@ -166,13 +165,67 @@ constexpr auto find_monotonic_run(RandIt first, RandIt last, Compare comp)
     -> std::pair<RandIt, bool>
 {
   assert(last - first > 1 && "find_monotonic_run requires the range to contain at least 2 elements");
-  bool const is_descending = comp(first[1], first[0]);
+  auto const ascending_end = std::is_sorted_until(first, last, comp);
+  if (ascending_end == last) return { last, false };
 
-  auto const boundary_point = is_descending
-                                ? std::adjacent_find(first + 1, last, [&](auto const &left, auto const &right) { return !comp(right, left); })
-                                : std::adjacent_find(first + 1, last, [&](auto const &left, auto const &right) { return comp(right, left); });
+  using value_type = std::iter_value_t<RandIt>;
+  // is_sorted_until proved [first, ascending_end) is nondecreasing. A
+  // nonincreasing range can only continue from there if that whole prefix is
+  // equivalent; for a nondecreasing prefix that reduces to comparing its ends.
+  bool const prefix_equivalent = !comp(*first, *(ascending_end - 1)) && !comp(*(ascending_end - 1), *first);
+  if (!prefix_equivalent) return { ascending_end, false };
 
-  return { boundary_point, is_descending };
+  constexpr bool is_default_less     = std::is_same_v<Compare, std::less<>> ||
+                                       std::is_same_v<Compare, std::less<value_type>> ||
+                                       std::is_same_v<Compare, std::ranges::less>;
+  constexpr bool has_builtin_greater = std::is_arithmetic_v<value_type> || std::is_pointer_v<value_type>;
+  if constexpr (is_default_less && has_builtin_greater) {
+    // std::greater is one of the comparators (like MSVC) whose is_sorted path vectorizes.
+    if (std::is_sorted(ascending_end, last, std::greater<> {})) return { last, true };
+  } else {
+    auto const reversed = [&](auto const &left, auto const &right) { return comp(right, left); };
+    if (std::is_sorted(ascending_end, last, reversed)) return { last, true };
+  }
+  return { ascending_end, false };
+}
+
+
+/// @brief Counts adjacent pairs where the next element compares before the previous one.
+template <std::random_access_iterator RandIt, class Compare>
+constexpr std::size_t count_adjacent_descents(RandIt first, RandIt last, Compare comp)
+{
+  std::size_t count = 0;
+  for (auto it = first + 1; it != last; ++it) {
+    count += static_cast<std::size_t>(comp(*it, *(it - 1)));
+  }
+  return count;
+}
+
+/// @brief Samples whether `[first, last)` is dominated by an already sorted order.
+///
+/// @details
+/// A full disorder count would add a linear pass to every random sort, so large
+/// ranges sample kNearlySortedSampleCount evenly spaced adjacent pairs. Both
+/// thresholds are empirical, not statistical bounds: exact counting (n <= 256)
+/// accepts at most 1/8 adjacent descents, sampling at most 1/4. Measured descent
+/// rates are ~1% (Partial99), ~9.5% (Partial90), ~37.5% (Partial50) and ~50%
+/// (random). A wrong answer only picks a different partition policy, never
+/// changes the sort result.
+template <std::random_access_iterator RandIt, class Compare>
+constexpr bool is_likely_nearly_sorted(RandIt first, RandIt last, Compare comp)
+{
+  using difference_type       = std::iter_difference_t<RandIt>;
+  difference_type const count = last - first;
+  if (count <= static_cast<difference_type>(kNearlySortedSampleCount)) {
+    return count_adjacent_descents(first, last, comp) * kNearlySortedExactDescentDivisor <= static_cast<std::size_t>(count);
+  }
+
+  std::size_t descents = 0;
+  for (std::size_t sample = 0; sample < kNearlySortedSampleCount; ++sample) {
+    auto const i = 1 + static_cast<difference_type>((static_cast<std::size_t>(count) - 1) * sample / kNearlySortedSampleCount);
+    descents += static_cast<std::size_t>(comp(first[i], first[i - 1]));
+  }
+  return descents * kNearlySortedSampleDescentDivisor <= kNearlySortedSampleCount;
 }
 
 template <class RandIt, class T>
@@ -358,17 +411,133 @@ constexpr std::pair<RandIt, bool> partition_lomuto_branchless_cyclic(RandIt firs
 template <std::random_access_iterator RandIt, class Compare>
 constexpr std::pair<RandIt, bool> partition_pivot(RandIt first, RandIt last, Compare comp)
 {
-  if constexpr (sizeof(std::iter_value_t<RandIt>) <= kBranchlessPartitionThreshold) {
+  // partition only moves elements, so trivial move operations (not a trivial
+  // copy path) are what makes the branchless permutation cheap.
+  if constexpr (std::is_trivially_move_constructible_v<std::iter_value_t<RandIt>>
+                && std::is_trivially_move_assignable_v<std::iter_value_t<RandIt>>
+                && std::is_trivially_destructible_v<std::iter_value_t<RandIt>>
+                && sizeof(std::iter_value_t<RandIt>) <= kBranchlessPartitionThreshold) {
     return partition_lomuto_branchless_cyclic(first, last, comp);
   } else {
     return partition_hoare_branchy_cyclic(first, last, comp);
   }
 }
 
+template <std::random_access_iterator RandIt>
+constexpr void swap_block_offsets(RandIt first, RandIt last, unsigned char const *offsets_l, unsigned char const *offsets_r, std::size_t num, bool use_swaps)
+{
+  if (use_swaps) {
+    for (std::size_t i = 0; i < num; ++i) {
+      std::ranges::iter_swap(first + offsets_l[i], last - offsets_r[i]);
+    }
+  } else if (num > 0) {
+    auto l   = first + offsets_l[0];
+    auto r   = last - offsets_r[0];
+    auto tmp = std::ranges::iter_move(l);
+    *l       = std::ranges::iter_move(r);
+    for (std::size_t i = 1; i < num; ++i) {
+      l  = first + offsets_l[i];
+      *r = std::ranges::iter_move(l);
+      r  = last - offsets_r[i];
+      *l = std::ranges::iter_move(r);
+    }
+    *r = std::move(tmp);
+  }
+}
+
+/// @brief BlockQuicksort partition (pdqsort's block partition), for nearly sorted ranges.
+///
+/// @details
+/// Collects the offsets of out-of-order elements in small stack buffers so the
+/// comparison loop stays branchless without paying the cyclic-Lomuto cost of
+/// moving every element unconditionally. This is the partition that makes the
+/// pdqsort loop fast on almost-sorted data.
+template <std::random_access_iterator RandIt, class Compare>
+constexpr std::pair<RandIt, bool> partition_block_branchless(RandIt first, RandIt last, Compare comp)
+{
+  using value_type = std::iter_value_t<RandIt>;
+  if (last - first < 2) return { first, true };
+  auto const begin = first;
+  value_type pivot = std::ranges::iter_move(first);
+
+  auto left = first + 1;
+  while (left < last && comp(*left, pivot)) ++left;
+
+  if (left - 1 == begin) {
+    while (left < last && !comp(*--last, pivot));
+  } else {
+    while (!comp(*--last, pivot));
+  }
+  bool const already_partitioned = left >= last;
+  if (!already_partitioned) {
+    std::ranges::iter_swap(left, last);
+    ++left;
+
+    alignas(64) unsigned char offsets_l_storage[kBlockPartitionSize];
+    alignas(64) unsigned char offsets_r_storage[kBlockPartitionSize];
+    unsigned char *offsets_l = offsets_l_storage;
+    unsigned char *offsets_r = offsets_r_storage;
+    auto offsets_l_base      = left;
+    auto offsets_r_base      = last;
+    std::size_t num_l = 0, num_r = 0, start_l = 0, start_r = 0;
+
+    while (left < last) {
+      std::size_t const num_unknown = static_cast<std::size_t>(last - left);
+      std::size_t const left_split  = num_l == 0 ? (num_r == 0 ? num_unknown / 2 : num_unknown) : 0;
+      std::size_t const right_split = num_r == 0 ? num_unknown - left_split : 0;
+      std::size_t const left_count  = std::min(left_split, kBlockPartitionSize);
+      std::size_t const right_count = std::min(right_split, kBlockPartitionSize);
+
+      for (std::size_t i = 0; i < left_count; ++i) {
+        offsets_l[num_l] = static_cast<unsigned char>(i);
+        num_l += static_cast<std::size_t>(!comp(*left, pivot));
+        ++left;
+      }
+      for (std::size_t i = 0; i < right_count;) {
+        offsets_r[num_r] = static_cast<unsigned char>(++i);
+        num_r += static_cast<std::size_t>(comp(*--last, pivot));
+      }
+
+      std::size_t const num = num_l < num_r ? num_l : num_r;
+      swap_block_offsets(offsets_l_base, offsets_r_base, offsets_l + start_l, offsets_r + start_r, num, num_l == num_r);
+      num_l -= num;
+      num_r -= num;
+      start_l += num;
+      start_r += num;
+
+      if (num_l == 0) {
+        start_l        = 0;
+        offsets_l_base = left;
+      }
+      if (num_r == 0) {
+        start_r        = 0;
+        offsets_r_base = last;
+      }
+    }
+
+    if (num_l != 0) {
+      offsets_l += start_l;
+      while (num_l-- != 0) std::ranges::iter_swap(offsets_l_base + offsets_l[num_l], --last);
+      left = last;
+    }
+    if (num_r != 0) {
+      offsets_r += start_r;
+      while (num_r-- != 0) std::ranges::iter_swap(offsets_r_base - offsets_r[num_r], left), ++left;
+      last = left;
+    }
+  }
+
+  auto const pivot_pos = left - 1;
+  *begin               = std::ranges::iter_move(pivot_pos);
+  *pivot_pos           = std::move(pivot);
+  return { pivot_pos, already_partitioned };
+}
+
 template <std::random_access_iterator RandIt, class Compare>
 requires std::sortable<RandIt, Compare>
 constexpr void ipnsort(RandIt first, RandIt last, Compare comp,
                        int recursion_limit,
+                       bool use_block_partition = false,
                        bool has_sentinel = false,
                        bool has_ancestor_pivot = false)
 {
@@ -405,9 +574,12 @@ constexpr void ipnsort(RandIt first, RandIt last, Compare comp,
       // (> pivot) without recursing.
       if (!comp(*(first - 1), *pivot)) {
         std::ranges::iter_swap(first, pivot);
-        auto const pivot_after_partition = partition_pivot(first, last, [&](auto &&left, auto &&right) {
-          return !comp(right, left);
-        }).first;
+        auto const partition_pred = [&](auto &&left, auto &&right) { return !comp(right, left); };
+        auto const pivot_after_partition =
+            (!use_block_partition
+                 ? partition_pivot(first, last, partition_pred)
+                 : partition_block_branchless(first, last, partition_pred))
+                .first;
         auto const less_count = static_cast<std::size_t>(pivot_after_partition - first);
         first += static_cast<std::ptrdiff_t>(less_count + 1);
         size -= less_count + 1;
@@ -417,7 +589,9 @@ constexpr void ipnsort(RandIt first, RandIt last, Compare comp,
       }
     }
     std::ranges::iter_swap(first, pivot);
-    auto const [pivot_after_partition, already_partitioned] = partition_pivot(first, last, comp);
+    auto const [pivot_after_partition, already_partitioned] = !use_block_partition
+                                                                ? partition_pivot(first, last, comp)
+                                                                : partition_block_branchless(first, last, comp);
     auto const less_count { static_cast<std::size_t>(pivot_after_partition - first) };
 
     // A partition that moved nothing means the slice was already partitioned
@@ -448,7 +622,7 @@ constexpr void ipnsort(RandIt first, RandIt last, Compare comp,
     // The left interval with less_count <= 1 is already sorted,
     // skipping recursion and moving on to the threshold check call.
     if (less_count > 1) [[likely]] {
-      ipnsort(first, pivot_after_partition, comp, recursion_limit, has_sentinel, has_ancestor_pivot);
+      ipnsort(first, pivot_after_partition, comp, recursion_limit, use_block_partition, has_sentinel, has_ancestor_pivot);
     }
 
     // Recurse only into the left side; continue the loop on the right, which
@@ -468,9 +642,11 @@ constexpr void ipnsort(RandIt first, RandIt last, Compare comp,
  * Pattern-defeating quicksort. Trivial and small ranges are handled by
  * insertion sort, an already sorted (or monotonically descending)
  * range is detected and returned (or reversed) without a full sort,
- * and everything else goes through `sort_detail::ipnsort` with a depth
- * budget of `2 * log2(n)` that degrades to heap sort rather than
- * quadratic behavior on adversarial inputs.
+ * a sampled descent count selects the block partition for nearly
+ * sorted ranges, and everything else goes through
+ * `sort_detail::ipnsort` with a depth budget of `2 * log2(n)` that
+ * degrades to heap sort rather than quadratic behavior on adversarial
+ * inputs.
  *
  * Element movement goes through `std::ranges::iter_move` and
  * `std::ranges::iter_swap`, and the pivot is addressed by iterator rather
@@ -491,7 +667,7 @@ constexpr void sort(RandIt first, RandIt last, Compare comp = {})
 {
   auto const size = static_cast<std::size_t>(last - first);
   if (size <= insertion_sort_threshold<std::iter_value_t<RandIt>>) {
-    insertion_sort(first, last, comp);
+    insertion_sort(first, last, std::move(comp));
     return;
   }
   if (auto const [boundary_point, is_descending] = sort_detail::find_monotonic_run(first, last, comp);
@@ -499,7 +675,17 @@ constexpr void sort(RandIt first, RandIt last, Compare comp = {})
     if (is_descending) std::ranges::reverse(first, last);
     return;
   }
-  sort_detail::ipnsort(first, last, comp, 2 * (std::bit_width(size) - 1));
+  // Branchless Lomuto partition wins by removing random-data branch
+  // mispredictions; on a nearly sorted range its unconditional rotations cost
+  // more than the block partition whose offset buffers only touch misplaced
+  // elements.
+  if constexpr (std::is_reference_v<std::iter_reference_t<RandIt>>) {
+    if (sort_detail::is_likely_nearly_sorted(first, last, comp)) {
+      sort_detail::ipnsort(first, last, std::move(comp), 2 * (std::bit_width(size) - 1), true);
+      return;
+    }
+  }
+  sort_detail::ipnsort(first, last, std::move(comp), 2 * (std::bit_width(size) - 1));
 }
 
 template <std::random_access_iterator RandIt, class Compare = std::less<>>

@@ -16,16 +16,61 @@
 
 #pragma once
 
-#include <cstddef>    // std::size_t
-#include <functional> // std::ranges::less
-#include <iterator>   // std::bidirectional_iterator, std::indirect_strict_weak_order,
-                      // std::iter_value_t, std::next, std::prev, std::ranges::iter_move
-#include <utility>    // std::move
+#include <cstddef>     // std::size_t
+#include <functional>  // std::ranges::less
+#include <iterator>    // std::bidirectional_iterator, std::indirect_strict_weak_order,
+                       // std::iter_value_t, std::next, std::prev, std::ranges::iter_move
+#include <type_traits> // std::is_trivially_copyable_v, std::is_nothrow_move_constructible_v,
+                       // std::is_nothrow_move_assignable_v
+#include <utility>     // std::move
 
 namespace stdex
 {
+namespace insertion_sort_detail
+{
+/// @brief Compile-time lookup used by insertion_sort_threshold.
+///
+/// @details
+/// Thresholds come from a cost model plus measurements over element sizes,
+/// array lengths and input distributions: moving a trivially copyable
+/// element costs about sizeof(T) bytes, so the threshold falls as the
+/// element grows; an element with a non-trivial move cannot be assumed to
+/// be a plain byte copy and gets a conservative threshold.
 template <class T>
-inline constexpr std::size_t insertion_sort_threshold = sizeof(T) <= 8 ? 32 : 16;
+constexpr std::size_t insertion_sort_threshold_value() noexcept
+{
+  if constexpr (!std::is_trivially_copyable_v<T>) {
+    if constexpr (std::is_nothrow_move_constructible_v<T> && std::is_nothrow_move_assignable_v<T>) {
+      return 16;
+    } else {
+      return 8;
+    }
+  } else if constexpr (sizeof(T) <= 8) {
+    return 32;
+  } else if constexpr (sizeof(T) <= 24) {
+    return 24;
+  } else if constexpr (sizeof(T) <= 64) {
+    return 16;
+  } else {
+    return 8;
+  }
+}
+} // namespace insertion_sort_detail
+
+/**
+ * @brief Threshold below which insertion sort is preferred.
+ *
+ * @details
+ * Compile-time heuristic threshold derived from the element's move cost:
+ * trivially copyable elements (move cost grows with sizeof(T)) use a
+ * size-graded threshold (32 for <= 8 bytes, 24 for <= 24, 16 for <= 64,
+ * 8 above); non-trivial movable elements get the conservative 16, or 8
+ * when their move is not noexcept. The values are the plateau centers
+ * measured with insertion_sort against the surrounding sort on arrays of
+ * 8..64 elements and all common input distributions.
+ */
+template <class T>
+inline constexpr std::size_t insertion_sort_threshold = insertion_sort_detail::insertion_sort_threshold_value<T>();
 
 /**
  * @brief Insertion sort over a bidirectional iterator range `[first, last)`.

@@ -777,7 +777,7 @@ int main()
   test_random();
   test_patterns();
   test_parallel_sort();
-  //test_counting_comparisons();
+  test_counting_comparisons();
   test_move_only();
   test_greater_comparator();
   test_floating_point();

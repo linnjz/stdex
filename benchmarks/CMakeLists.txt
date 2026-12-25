@@ -102,6 +102,15 @@ endfunction()
 stdex_add_bench(bench_radix_sort bench_radix_sort.cpp
     OWN_MAIN
 )
+
+stdex_add_bench(bench_sort bench_sort.cpp
+    OWN_MAIN
+)
+
+stdex_add_bench(bench_insertion_threshold bench_insertion_threshold.cpp
+    OWN_MAIN
+)
+
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT COMPILER_MSVC_LIKE)
     # Clang modules can bake _PSTL_PAR_BACKEND_TBB from a sibling target that
     # sees Boost's bundled TBB headers, while this target links no TBB.
