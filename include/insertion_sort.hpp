@@ -16,11 +16,11 @@
 
 #pragma once
 
-#include <cstddef>     // std::size_t
-#include <functional>  // std::ranges::less
-#include <iterator>    // std::bidirectional_iterator, std::indirect_strict_weak_order,
-                       // std::iter_value_t, std::next, std::prev, std::ranges::iter_move
-#include <utility>     // std::move
+#include <cstddef>    // std::size_t
+#include <functional> // std::ranges::less
+#include <iterator>   // std::bidirectional_iterator, std::indirect_strict_weak_order,
+                      // std::iter_value_t, std::next, std::prev, std::ranges::iter_move
+#include <utility>    // std::move
 
 namespace stdex
 {
@@ -49,18 +49,68 @@ template <
 requires std::sortable<BiIter, Compare>
 constexpr void insertion_sort(BiIter first, BiIter last, Compare comp = {})
 {
-  if (first == last) [[unlikely]] return;
+  if (first == last) return;
 
-  using value_type = std::iter_value_t<BiIter>;
   for (auto current = std::next(first); current != last; ++current) {
-    value_type value = std::move(*current);
-    auto hole        = current;
-    auto prev        = hole;
-    while (prev != first && comp(value, *std::prev(prev))) {
-      --prev;
+    auto prev = std::prev(current);
+    if (!comp(*current, *prev)) continue;
+
+    std::iter_value_t<BiIter> value = std::ranges::iter_move(current);
+    auto hole { current };
+    do {
+      *hole = std::ranges::iter_move(prev);
+      hole  = prev;
+    } while (hole != first && (--prev, comp(value, *prev)));
+    *hole = std::move(value);
+  }
+}
+
+/**
+ * @brief Insertion sort over a bidirectional iterator range `[first, last)`
+ *        using a sentinel element.
+ *
+ * @details
+ * Same algorithm as `insertion_sort`, but the inner loop omits the
+ * boundary comparison against `first`. Dropping that check saves one
+ * comparison per inner-loop iteration and can be measurably faster
+ * for small ranges.
+ *
+ * @warning
+ * **Caller precondition:** `first - 1` must be a valid iterator
+ * (the element immediately before `first` must exist) and its value
+ * must not be greater than any element in `[first, last)` according
+ * to `comp`. The sentinel acts as a lower bound that stops the inner
+ * loop, so violating this precondition reads out of bounds and is
+ * undefined behavior.
+ *
+ * @pre The caller guarantees that `first - 1` exists and compares not greater
+ *      than every element in `[first, last)`.
+ *
+ * @tparam BiIter  Bidirectional iterator type.
+ * @tparam Compare Strict weak ordering callable (default: `std::ranges::less`).
+ * @param first    Inclusive start of the range.
+ * @param last     Exclusive end of the range.
+ * @param comp     Comparison functor returning `true` when the first argument
+ *                 is ordered before the second.
+ */
+template <
+    std::bidirectional_iterator BiIter,
+    std::indirect_strict_weak_order<BiIter> Compare = std::ranges::less>
+constexpr void insertion_sort_unguarded(BiIter first, BiIter last, Compare comp = {})
+{
+  if (first == last) return;
+
+  for (auto current = std::next(first); current != last; ++current) {
+    auto prev = std::prev(current);
+    if (!comp(*current, *prev)) continue;
+
+    std::iter_value_t<BiIter> value = std::move(*current);
+    auto hole { current };
+    do {
       *hole = std::move(*prev);
       hole  = prev;
-    }
+      --prev;
+    } while (comp(value, *prev));
     *hole = std::move(value);
   }
 }
