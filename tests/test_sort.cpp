@@ -786,7 +786,7 @@ int main()
   test_large_element_type();
   test_fancy_pointer_iterator();
   test_vector_bool_proxy();
-  //test_proxy_iterator();
+  test_proxy_iterator();
   test_heapsort_fallback();
 
   std::printf("\n===============================\n");

@@ -16,7 +16,7 @@
 
 #pragma once
 
-#include <algorithm>   // std::is_sorted, std, std::ranges::reverse
+#include <algorithm>   // std::is_sorted, std::ranges::reverse
 #include <bit>         // std::bit_width
 #include <cassert>     // assert
 #include <cstddef>     // std::ptrdiff_t, std::size_t
@@ -30,6 +30,17 @@
 #include "heap_algorithms.hpp"
 #include "insertion_sort.hpp"
 
+#if defined(__clang__)
+#  pragma clang diagnostic push
+#  pragma clang diagnostic ignored "-Wattributes"
+#elif defined(__GNUC__)
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Wattributes"
+#elif defined(_MSC_VER)
+#  pragma warning(push)
+#  pragma warning(disable : 5030)
+#endif
+
 namespace stdex
 {
 namespace sort_detail
@@ -37,9 +48,8 @@ namespace sort_detail
 inline constexpr std::size_t kTukeyNintherThreshold { 128 };
 inline constexpr std::size_t kBranchlessPartitionThreshold { 64 };
 inline constexpr std::size_t kBlockPartitionSize { 64 };
-
+inline constexpr std::size_t kSmallPartitionThreshold { 256 };
 inline constexpr std::size_t kNearlySortedSampleCount { 256 };
-inline constexpr std::size_t kNearlySortedExactDescentDivisor { 8 };
 inline constexpr std::size_t kNearlySortedSampleDescentDivisor { 4 };
 
 template <std::random_access_iterator RandIt, class Compare>
@@ -52,6 +62,9 @@ constexpr RandIt median_of_three(RandIt first, RandIt mid, RandIt last, Compare 
 }
 
 template <std::random_access_iterator RandIt, class Compare>
+#if !defined(DEBUG) && !defined(_DEBUG)
+[[msvc::flatten, gnu::flatten]]
+#endif
 constexpr RandIt tukey_ninther(RandIt first, RandIt last, Compare comp)
 {
   std::iter_difference_t<RandIt> const count    = last - first;
@@ -106,20 +119,31 @@ constexpr void sort_five_in_place(RandIt a, RandIt b, RandIt c, RandIt d, RandIt
 /// @brief Bounded insertion sort that reports whether it finished the range.
 ///
 /// @details
-/// Ranges of up to five elements are sorted exactly by the hand-written
-/// networks above. Longer ranges run a bounded insertion sort that
-/// gives up after moving eight elements: once eight moves have
-/// happened the range is no longer a cheap cleanup candidate, so the
-/// remaining work is handed back to the caller's real sort. Aborting
-/// on the eighth move is what keeps this helper linear for the
-/// already-mostly-sorted partitions that `ipnsort` produces.
+/// Ported from libc++'s `__insertion_sort_incomplete`. Ranges of up to five
+/// elements are sorted exactly by the hand-written networks above. Longer
+/// ranges first sort their first three elements, then run a linear insertion
+/// pass that gives up after shifting eight elements: at that point the range
+/// is no longer a cheap cleanup candidate and the remaining work is handed
+/// back to the caller's real sort. Aborting on the eighth shift is what
+/// keeps this helper linear for the already-mostly-sorted partitions that
+/// `ipnsort` produces.
+///
+/// @tparam RandIt   Random-access iterator type.
+/// @tparam Compare  Strict weak ordering callable.
+/// @param first     Inclusive start of the range.
+/// @param last      Exclusive end of the range.
+/// @param comp      Comparison functor.
 ///
 /// @return `true` when the range is now fully sorted, `false` when the move
 ///         budget was exhausted before the range was finished.
 template <std::random_access_iterator RandIt, class Compare>
+#if !defined(DEBUG) && !defined(_DEBUG)
+[[msvc::flatten, gnu::flatten]]
+#endif
 constexpr bool insertion_sort_incomplete(RandIt first, RandIt last, Compare comp)
 {
   auto const count = last - first;
+  // Sizes up to five are finished by the dedicated sorting networks.
   switch (count) {
   case 0 :
   case 1 :
@@ -138,6 +162,7 @@ constexpr bool insertion_sort_incomplete(RandIt first, RandIt last, Compare comp
     return true;
   }
 
+  // Seed the sorted prefix with the first three elements; `j` is its tail.
   auto j = first + 2;
   sort_three_in_place(first, first + 1, j, comp);
   unsigned moved_count = 0;
@@ -155,20 +180,46 @@ constexpr bool insertion_sort_incomplete(RandIt first, RandIt last, Compare comp
       // Budget exhausted: bail out and let the caller keep sorting.
       if (++moved_count == 8) [[unlikely]] return ++i == last;
     }
+    // Whether a shift happened or not, the scanned element is the new prefix tail.
     j = i;
   }
   return true;
 }
 
+/// @brief Finds whether the whole range is monotonic and in which direction.
+///
+/// @details
+/// `std::is_sorted_until` first finds the end of the nondecreasing prefix.
+/// Reaching `last` means the whole range is already sorted. Otherwise a
+/// nonincreasing range can only continue past that point if the entire
+/// nondecreasing prefix is equivalent to `first` (the repeated leading 5s
+/// of 5,5,4,3,...); comparing the two ends of the prefix checks this with
+/// two comparisons. The suffix is then checked with the reversed comparator.
+/// This is what lets a non-strictly descending range such as 5,5,4,3 be
+/// recognised and reversed instead of sorted from scratch.
+///
+/// @tparam RandIt   Random-access iterator type.
+/// @tparam Compare  Strict weak ordering callable.
+/// @param first     Inclusive start of the range. Requires `last - first > 1`.
+/// @param last      Exclusive end of the range.
+/// @param comp      Comparison functor.
+///
+/// @return `{boundary_point, is_descending}`. `boundary_point == last` means
+///         the whole range is monotonic, and `is_descending` tells whether it
+///         must be reversed to become ascending. Otherwise `boundary_point`
+///         is the first element that breaks the nondecreasing prefix.
 template <std::random_access_iterator RandIt, class Compare>
-constexpr auto find_monotonic_run(RandIt first, RandIt last, Compare comp)
-    -> std::pair<RandIt, bool>
+#if !defined(DEBUG) && !defined(_DEBUG)
+[[msvc::flatten, gnu::flatten]]
+#endif
+constexpr std::pair<RandIt, bool> find_monotonic_run(RandIt first, RandIt last, Compare comp)
 {
+  using value_type = std::iter_value_t<RandIt>;
   assert(last - first > 1 && "find_monotonic_run requires the range to contain at least 2 elements");
   auto const ascending_end = std::is_sorted_until(first, last, comp);
+  // The common case: the whole range is nondecreasing.
   if (ascending_end == last) return { last, false };
 
-  using value_type = std::iter_value_t<RandIt>;
   // is_sorted_until proved [first, ascending_end) is nondecreasing. A
   // nonincreasing range can only continue from there if that whole prefix is
   // equivalent; for a nondecreasing prefix that reduces to comparing its ends.
@@ -180,45 +231,22 @@ constexpr auto find_monotonic_run(RandIt first, RandIt last, Compare comp)
                                        std::is_same_v<Compare, std::ranges::less>;
   constexpr bool has_builtin_greater = std::is_arithmetic_v<value_type> || std::is_pointer_v<value_type>;
   if constexpr (is_default_less && has_builtin_greater) {
-    // std::greater is one of the comparators (like MSVC) whose is_sorted path vectorizes.
+    // std::greater lets the standard library use its vectorized is_sorted path.
     if (std::is_sorted(ascending_end, last, std::greater<> {})) return { last, true };
   } else {
-    auto const reversed = [&](auto const &left, auto const &right) { return comp(right, left); };
+    auto const reversed = [&](auto &&left, auto &&right) { return comp(right, left); };
     if (std::is_sorted(ascending_end, last, reversed)) return { last, true };
   }
   return { ascending_end, false };
 }
 
-
-/// @brief Counts adjacent pairs where the next element compares before the previous one.
-template <std::random_access_iterator RandIt, class Compare>
-constexpr std::size_t count_adjacent_descents(RandIt first, RandIt last, Compare comp)
-{
-  std::size_t count = 0;
-  for (auto it = first + 1; it != last; ++it) {
-    count += static_cast<std::size_t>(comp(*it, *(it - 1)));
-  }
-  return count;
-}
-
-/// @brief Samples whether `[first, last)` is dominated by an already sorted order.
-///
-/// @details
-/// A full disorder count would add a linear pass to every random sort, so large
-/// ranges sample kNearlySortedSampleCount evenly spaced adjacent pairs. Both
-/// thresholds are empirical, not statistical bounds: exact counting (n <= 256)
-/// accepts at most 1/8 adjacent descents, sampling at most 1/4. Measured descent
-/// rates are ~1% (Partial99), ~9.5% (Partial90), ~37.5% (Partial50) and ~50%
-/// (random). A wrong answer only picks a different partition policy, never
-/// changes the sort result.
 template <std::random_access_iterator RandIt, class Compare>
 constexpr bool is_likely_nearly_sorted(RandIt first, RandIt last, Compare comp)
 {
-  using difference_type       = std::iter_difference_t<RandIt>;
+  using difference_type = std::iter_difference_t<RandIt>;
+
   difference_type const count = last - first;
-  if (count <= static_cast<difference_type>(kNearlySortedSampleCount)) {
-    return count_adjacent_descents(first, last, comp) * kNearlySortedExactDescentDivisor <= static_cast<std::size_t>(count);
-  }
+  if (count <= static_cast<difference_type>(kSmallPartitionThreshold)) return false;
 
   std::size_t descents = 0;
   for (std::size_t sample = 0; sample < kNearlySortedSampleCount; ++sample) {
@@ -231,8 +259,8 @@ constexpr bool is_likely_nearly_sorted(RandIt first, RandIt last, Compare comp)
 template <class RandIt, class T>
 struct partition_gap_guard
 {
-  RandIt const *position = nullptr; ///< Local gap iterator; null once restored or unused.
-  T *value = nullptr;               ///< The value that was moved out of `**position`.
+  RandIt const *position = nullptr;
+  T *value               = nullptr;
 
   constexpr ~partition_gap_guard()
   {
@@ -240,197 +268,35 @@ struct partition_gap_guard
   }
 };
 
-/// @brief Partitions `[first, last)` around `*pivot` using a branchy Hoare
-///        scheme with a single parked gap element.
+/// @brief Exchanges the out-of-place elements named by a block partition's offset pair.
 ///
 /// @details
-/// Classic two-pointer Hoare partition: `left_index` advances over
-/// elements `< pivot` and `right_index` retreats over elements
-/// `>= pivot`; the two are then swapped. Unlike the textbook version,
-/// one slot is always kept free as a move buffer (`gap_value` /
-/// `gap_it`) so that each swap is one move instead of three.
+/// `offsets_l[i]` is an index forward from `first`; `offsets_r[i]` is an
+/// index backward from `last`. Only the first `num` entries of each list
+/// are paired. With `use_swaps` every pair is a plain `iter_swap`; without
+/// it the pairs are folded into one cyclic rotation around a single saved
+/// value, costing one move per element instead of a three-move swap. The
+/// caller passes `use_swaps` when both sides have equally many offsets.
 ///
-/// The pivot element itself is not part of this range; the caller
-/// owns it and places the pivot afterwards. This is why the pivot is
-/// addressed by iterator and its element is never moved: the slot it
-/// refers to stays stable even while the range churns beneath it. A
-/// proxy reference cannot be addressed with a raw pointer, so using
-/// the iterator keeps this path uniform for plain, fancy, and proxy
-/// iterators without copying the pivot value.
-///
-/// @param first  Inclusive start of the range to partition.
-/// @param last   Exclusive end of the range to partition.
-/// @param pivot  Iterator to the pivot value; must point outside `[first, last)`.
-/// @param comp   Strict weak ordering callable.
-///
-/// @return The number of elements `< *pivot`, and whether the range turned out
-///         to already be partitioned (no element moved), which lets the caller
-///         skip work on a nearly sorted input.
-template <std::random_access_iterator RandIt, class Compare>
-constexpr auto partition_hoare_branchy_cyclic_without_pivot(RandIt first, RandIt last, RandIt pivot, Compare comp)
-    -> std::pair<std::size_t, bool>
-{
-  using value_type      = std::iter_value_t<RandIt>;
-  using difference_type = std::iter_difference_t<RandIt>;
-
-  difference_type const count = last - first;
-  if (count == 0) [[unlikely]] return { 0, true };
-
-  difference_type left_index = 0, right_index = count;
-  while (left_index < right_index && comp(first[left_index], *pivot)) ++left_index;
-  do {
-    --right_index;
-  } while (left_index < right_index && !comp(first[right_index], *pivot));
-
-  // No swap needed: the range is already partitioned and no value was moved.
-  if (left_index >= right_index) [[unlikely]] return { static_cast<std::size_t>(left_index), true };
-
-  // Park the first left element once; the loop below then only rotates through
-  // the gap without a per-iteration engaged check.
-  value_type gap_value = std::ranges::iter_move(first + left_index);
-  RandIt gap_it        = first + right_index;
-  partition_gap_guard<RandIt, value_type> guard { &gap_it, std::addressof(gap_value) };
-  first[left_index] = std::ranges::iter_move(gap_it);
-  ++left_index;
-
-  while (true) {
-    while (left_index < right_index && comp(first[left_index], *pivot)) ++left_index;
-    do {
-      --right_index;
-    } while (left_index < right_index && !comp(first[right_index], *pivot));
-
-    if (left_index >= right_index) [[unlikely]] break;
-
-    // Park the left element in the free slot, then refill that slot with the
-    // right element; the right slot becomes the new free slot next iteration.
-    *gap_it = std::ranges::iter_move(first + left_index);
-    RandIt const right_it = first + right_index;
-    gap_it = right_it;
-    first[left_index] = std::ranges::iter_move(right_it);
-    ++left_index;
-  }
-
-  // Write the parked element back into the gap.
-  *gap_it        = std::move(gap_value);
-  guard.position = nullptr;
-  return { static_cast<std::size_t>(left_index), false };
-}
-
-template <std::random_access_iterator RandIt, class Compare>
-constexpr auto partition_hoare_branchy_cyclic(RandIt first, RandIt last, Compare comp)
-    -> std::pair<RandIt, bool>
-{
-  auto const count = last - first;
-  if (count < 2) [[unlikely]] return { first, true };
-
-  auto const [less_count, already_partitioned] = partition_hoare_branchy_cyclic_without_pivot(first + 1, last, first, comp);
-  auto const pivot_position { first + static_cast<std::iter_difference_t<RandIt>>(less_count) };
-  std::ranges::iter_swap(first, pivot_position);
-  return { pivot_position, already_partitioned };
-}
-
-/// @brief Partitions `[first, last)` around `*pivot` branchlessly (Lomuto,
-///        cyclic).
-///
-/// @details
-/// The loop body has no data-dependent branch: every iteration moves
-/// two elements and updates the running counts unconditionally, which
-/// keeps the branch predictor out of the picture. `less_count` counts
-/// elements `< *pivot` seen so far; `*gap_it` is the free slot that a
-/// cyclic rotation keeps refilling.
-///
-/// `first[less_count]` is the next position an element `< pivot`
-/// belongs in, so each iteration rotates the gap element through it.
-/// The parked element lives in `gap_value`, and `partition_gap_guard`
-/// guarantees it is written back even if `comp` throws.
-///
-/// `max_less_index` records the highest index that held an element
-/// `< pivot`; if it equals the final count minus one, the range was
-/// already partitioned and the caller can skip work.
-///
-/// @param first  Inclusive start of the range to partition.
-/// @param last   Exclusive end of the range to partition.
-/// @param pivot  Iterator to the pivot value; must point outside `[first, last)`.
-/// @param comp   Strict weak ordering callable.
-///
-/// @return The number of elements `< *pivot`, and whether the range turned out
-///         to already be partitioned.
-template <std::random_access_iterator RandIt, class Compare>
-constexpr auto partition_lomuto_branchless_cyclic_without_pivot(RandIt first, RandIt last, RandIt pivot, Compare comp)
-    -> std::pair<std::size_t, bool>
-{
-  using value_type      = std::iter_value_t<RandIt>;
-  using difference_type = std::iter_difference_t<RandIt>;
-
-  difference_type const count = last - first;
-  if (count == 0) [[unlikely]] return { 0, true };
-
-  // Declare the gap iterator and parked value before the guard so the guard's
-  // destructor can safely read both if the comparator or a move throws.
-  RandIt gap_it        = first;
-  value_type gap_value = std::ranges::iter_move(first);
-  partition_gap_guard<RandIt, value_type> guard { &gap_it, std::addressof(gap_value) };
-
-  difference_type less_count = 0, max_less_index = 0;
-  for (difference_type right_index = 1; right_index < count; ++right_index) {
-    RandIt const right_it = first + right_index;
-    bool const right_is_less { comp(*right_it, *pivot) };
-    RandIt const left_it = first + less_count;
-    // Rotate: move the slot-`less_count` value into the gap, bring the scanned
-    // value into slot `less_count`, then record `right_it` as the new gap.
-    *gap_it = std::ranges::iter_move(left_it);
-    *left_it = std::ranges::iter_move(right_it);
-    gap_it   = right_it;
-    less_count += static_cast<difference_type>(right_is_less);
-    max_less_index = right_is_less ? right_index : max_less_index;
-  }
-
-  // Place the parked element: it is `< pivot` exactly when it lands at the
-  // boundary `less_count`, so the count is bumped instead of branching.
-  bool const gap_is_less { comp(gap_value, *pivot) };
-  RandIt const left_it = first + less_count;
-  *gap_it        = std::ranges::iter_move(left_it);
-  *left_it       = std::move(gap_value);
-  guard.position = nullptr;
-  less_count += static_cast<difference_type>(gap_is_less);
-  return { static_cast<std::size_t>(less_count), less_count == 0 || max_less_index == less_count - 1 };
-}
-
-template <std::random_access_iterator RandIt, class Compare>
-constexpr std::pair<RandIt, bool> partition_lomuto_branchless_cyclic(RandIt first, RandIt last, Compare comp)
-{
-  auto const count = last - first;
-  if (count < 2) [[unlikely]] return { first, true };
-
-  auto const [less_count, already_partitioned] = partition_lomuto_branchless_cyclic_without_pivot(first + 1, last, first, comp);
-  auto const pivot_position { first + static_cast<std::iter_difference_t<RandIt>>(less_count) };
-  std::ranges::iter_swap(first, pivot_position);
-  return { pivot_position, already_partitioned };
-}
-
-template <std::random_access_iterator RandIt, class Compare>
-constexpr std::pair<RandIt, bool> partition_pivot(RandIt first, RandIt last, Compare comp)
-{
-  // partition only moves elements, so trivial move operations (not a trivial
-  // copy path) are what makes the branchless permutation cheap.
-  if constexpr (std::is_trivially_move_constructible_v<std::iter_value_t<RandIt>>
-                && std::is_trivially_move_assignable_v<std::iter_value_t<RandIt>>
-                && std::is_trivially_destructible_v<std::iter_value_t<RandIt>>
-                && sizeof(std::iter_value_t<RandIt>) <= kBranchlessPartitionThreshold) {
-    return partition_lomuto_branchless_cyclic(first, last, comp);
-  } else {
-    return partition_hoare_branchy_cyclic(first, last, comp);
-  }
-}
-
+/// @tparam RandIt    Random-access iterator type.
+/// @param first      Left base iterator the left offsets index from.
+/// @param last       Right base iterator the right offsets count back from.
+/// @param offsets_l  Pointer to the next left offset entry.
+/// @param offsets_r  Pointer to the next right offset entry.
+/// @param num        Number of pairs to exchange.
+/// @param use_swaps  Whether to use one iter_swap per pair.
 template <std::random_access_iterator RandIt>
-constexpr void swap_block_offsets(RandIt first, RandIt last, unsigned char const *offsets_l, unsigned char const *offsets_r, std::size_t num, bool use_swaps)
+constexpr void swap_block_offsets(RandIt first, RandIt last,
+                                  unsigned char const *offsets_l, unsigned char const *offsets_r,
+                                  std::size_t num, bool use_swaps)
 {
+  // Equal-sized buffers: a plain swap per pair.
   if (use_swaps) {
     for (std::size_t i = 0; i < num; ++i) {
       std::ranges::iter_swap(first + offsets_l[i], last - offsets_r[i]);
     }
   } else if (num > 0) {
+    // Unequal buffers: one saved value threads the holes through all pairs.
     auto l   = first + offsets_l[0];
     auto r   = last - offsets_r[0];
     auto tmp = std::ranges::iter_move(l);
@@ -445,34 +311,62 @@ constexpr void swap_block_offsets(RandIt first, RandIt last, unsigned char const
   }
 }
 
-/// @brief BlockQuicksort partition (pdqsort's block partition), for nearly sorted ranges.
+/// @brief Partitions `[first, last)` around its first element with the pdqsort block partition.
 ///
 /// @details
-/// Collects the offsets of out-of-order elements in small stack buffers so the
-/// comparison loop stays branchless without paying the cyclic-Lomuto cost of
-/// moving every element unconditionally. This is the partition that makes the
-/// pdqsort loop fast on almost-sorted data.
+/// BlockQuicksort-style partition (the block partition used by pdqsort).
+/// Instead of moving every element like the branchless Lomuto partition,
+/// it scans up to `kBlockPartitionSize` elements per side and records only
+/// the offsets of out-of-place elements in two small stack buffers: left
+/// offsets for elements not less than the pivot, right offsets for elements
+/// less than the pivot found from the back. The comparison loops stay
+/// branchless, and `swap_block_offsets` pairs the two lists once both
+/// buffers have entries. This is the partition for large or non-trivially
+/// relocatable value types with reference-returning iterators, where
+/// unconditional moves are expensive.
+///
+/// `*first` is the pivot. It is parked in a local before any element moves;
+/// `partition_gap_guard` restores it to `first` if the comparator throws.
+///
+/// @tparam RandIt   Random-access iterator type.
+/// @tparam Compare  Strict weak ordering callable.
+/// @param first     Inclusive start of the range; also holds the pivot.
+/// @param last      Exclusive end of the range. Requires `last - first >= 2`.
+/// @param comp      Comparison functor.
+///
+/// @return `{pivot_position, already_partitioned}`: every element before
+///         `pivot_position` compares less than the pivot and every element
+///         after it does not; `already_partitioned` is true when the initial
+///         scans crossed without moving any element.
 template <std::random_access_iterator RandIt, class Compare>
-constexpr std::pair<RandIt, bool> partition_block_branchless(RandIt first, RandIt last, Compare comp)
+constexpr std::pair<RandIt, bool> partition_block_branchless_cyclic(RandIt first, RandIt last, Compare comp)
 {
   using value_type = std::iter_value_t<RandIt>;
-  if (last - first < 2) return { first, true };
+  // `last` is consumed as a scan cursor, so remember the pivot slot in `begin`.
   auto const begin = first;
+  // Park the pivot in a local; the guard restores it to `first` on a throwing exit.
   value_type pivot = std::ranges::iter_move(first);
+  partition_gap_guard<RandIt, value_type> pivot_guard { &first, std::addressof(pivot) };
 
+  // Walk the leading elements that are less than the pivot and the trailing
+  // elements that are not: the first pair out of order is swapped below.
   auto left = first + 1;
   while (left < last && comp(*left, pivot)) ++left;
 
+  // left == first + 1 means no left element is less than the pivot, so the
+  // right scan needs its own bound; otherwise left already guards it.
   if (left - 1 == begin) {
     while (left < last && !comp(*--last, pivot));
   } else {
     while (!comp(*--last, pivot));
   }
+
   bool const already_partitioned = left >= last;
   if (!already_partitioned) {
     std::ranges::iter_swap(left, last);
     ++left;
 
+    // Two byte-sized offset buffers hold up to kBlockPartitionSize entries each.
     alignas(64) unsigned char offsets_l_storage[kBlockPartitionSize];
     alignas(64) unsigned char offsets_r_storage[kBlockPartitionSize];
     unsigned char *offsets_l = offsets_l_storage;
@@ -483,11 +377,14 @@ constexpr std::pair<RandIt, bool> partition_block_branchless(RandIt first, RandI
 
     while (left < last) {
       std::size_t const num_unknown = static_cast<std::size_t>(last - left);
+      // Refill whichever buffer is empty; when both are, split the unknown range in half.
       std::size_t const left_split  = num_l == 0 ? (num_r == 0 ? num_unknown / 2 : num_unknown) : 0;
       std::size_t const right_split = num_r == 0 ? num_unknown - left_split : 0;
       std::size_t const left_count  = std::min(left_split, kBlockPartitionSize);
       std::size_t const right_count = std::min(right_split, kBlockPartitionSize);
 
+      // Record the offset before testing, then add the predicate's bool: the
+      // hot scan stays branchless.
       for (std::size_t i = 0; i < left_count; ++i) {
         offsets_l[num_l] = static_cast<unsigned char>(i);
         num_l += static_cast<std::size_t>(!comp(*left, pivot));
@@ -499,12 +396,14 @@ constexpr std::pair<RandIt, bool> partition_block_branchless(RandIt first, RandI
       }
 
       std::size_t const num = num_l < num_r ? num_l : num_r;
+      // Pair the out-of-place elements found so far; leftovers stay buffered.
       swap_block_offsets(offsets_l_base, offsets_r_base, offsets_l + start_l, offsets_r + start_r, num, num_l == num_r);
       num_l -= num;
       num_r -= num;
       start_l += num;
       start_r += num;
 
+      // A drained side restarts its buffer at the current boundary.
       if (num_l == 0) {
         start_l        = 0;
         offsets_l_base = left;
@@ -515,6 +414,7 @@ constexpr std::pair<RandIt, bool> partition_block_branchless(RandIt first, RandI
       }
     }
 
+    // Flush whichever side still has unmatched offsets across the remaining gap.
     if (num_l != 0) {
       offsets_l += start_l;
       while (num_l-- != 0) std::ranges::iter_swap(offsets_l_base + offsets_l[num_l], --last);
@@ -527,18 +427,233 @@ constexpr std::pair<RandIt, bool> partition_block_branchless(RandIt first, RandI
     }
   }
 
-  auto const pivot_pos = left - 1;
-  *begin               = std::ranges::iter_move(pivot_pos);
-  *pivot_pos           = std::move(pivot);
-  return { pivot_pos, already_partitioned };
+  // Put the pivot into the slot at the meeting point and disarm the guard.
+  auto const pivot_position = left - 1;
+  *begin                    = std::ranges::iter_move(pivot_position);
+  *pivot_position           = std::move(pivot);
+  pivot_guard.position      = nullptr;
+  return { pivot_position, already_partitioned };
 }
 
+/// @brief Partitions `[first, last)` around its first element with a branchy Hoare scan.
+///
+/// @details
+/// Classic two-pointer Hoare partition: `left` advances over elements less
+/// than the pivot and `right` retreats over elements greater than or equal
+/// to it; every pair found is exchanged. The exchange is cyclic: one value
+/// is parked in a local gap and each later move fills a hole and creates
+/// the next one, so a pair costs two moves instead of a three-move swap.
+/// It serves small ranges, the caller's nearly-sorted hint, and proxy
+/// iterators, where the other partition paths are not usable.
+///
+/// `*first` is the pivot. It is parked in a local before any element moves;
+/// `partition_gap_guard` restores it to `first` if the comparator throws.
+///
+/// @tparam RandIt   Random-access iterator type.
+/// @tparam Compare  Strict weak ordering callable.
+/// @param first     Inclusive start of the range; also holds the pivot.
+/// @param last      Exclusive end of the range. Requires `last - first >= 2`.
+/// @param comp      Comparison functor.
+///
+/// @return `{pivot_position, already_partitioned}`: every element before
+///         `pivot_position` compares less than the pivot and every element
+///         after it does not; `already_partitioned` is true when the initial
+///         scans crossed without moving any element.
+template <std::random_access_iterator RandIt, class Compare>
+constexpr std::pair<RandIt, bool> partition_hoare_branchy_cyclic(RandIt first, RandIt last, Compare comp)
+{
+  using value_type = std::iter_value_t<RandIt>;
+
+  // Park the pivot in a local; the guard restores it to `first` on a throwing exit.
+  value_type pivot = std::ranges::iter_move(first);
+  partition_gap_guard<RandIt, value_type> pivot_guard { &first, std::addressof(pivot) };
+  auto left  = first;
+  auto right = last;
+
+  // Skip the leading run already less than the pivot.
+  do {
+    ++left;
+  } while (left != last && comp(*left, pivot));
+
+  // left == first + 1 means no left element is less than the pivot, so the
+  // right scan needs its own bound; otherwise left already guards it.
+  if (left - 1 == first) {
+    while (left < right && !comp(*--right, pivot));
+  } else {
+    while (!comp(*--right, pivot));
+  }
+
+  bool const already_partitioned = left >= right;
+  if (!already_partitioned) [[likely]] {
+    // Park *left as the first gap; filling it from the right opens the next gap.
+    value_type gap_value = std::ranges::iter_move(left);
+    RandIt gap_it        = right;
+    partition_gap_guard<RandIt, value_type> gap_guard { &gap_it, std::addressof(gap_value) };
+    *left = std::ranges::iter_move(right);
+    ++left;
+
+    // Alternate the two scans and move the next misplaced value into the gap.
+    while (left < right) {
+      while (left < right && comp(*left, pivot)) ++left;
+      do {
+        --right;
+      } while (left < right && !comp(*right, pivot));
+      if (left >= right) [[unlikely]] break;
+
+      *gap_it = std::ranges::iter_move(left);
+      gap_it  = right;
+      *left   = std::ranges::iter_move(right);
+      ++left;
+    }
+    *gap_it            = std::move(gap_value);
+    gap_guard.position = nullptr;
+  }
+
+  // Put the pivot into the hole at the meeting point and disarm the guard.
+  auto const pivot_position = left - 1;
+  *first                    = std::ranges::iter_move(pivot_position);
+  *pivot_position           = std::move(pivot);
+  pivot_guard.position      = nullptr;
+  return { pivot_position, already_partitioned };
+}
+
+/// @brief Partitions `[first, last)` around its first element with a branchless cyclic Lomuto scan.
+///
+/// @details
+/// The main loop has no data-dependent branch: every iteration moves two
+/// values through a one-slot gap unconditionally and updates the running
+/// counts with arithmetic on a `bool`. `less_count` is the number of elements
+/// known to be less than the pivot, so `data_first + less_count` is the next
+/// slot a less element belongs in; `gap_it` is the hole the cyclic move
+/// leaves behind and `gap_value` the value parked in it. `max_less_index`
+/// records the highest scanned index that held a less element, maintained
+/// with a branchless ternary: `less_count == 0 || max_less_index ==
+/// less_count - 1` after the pass means the input was already partitioned.
+///
+/// This is the Rust ipnsort branchless Lomuto partition shape. It pays two
+/// moves per element unconditionally, so it is only chosen for small,
+/// trivially relocatable value types.
+///
+/// @tparam RandIt   Random-access iterator type.
+/// @tparam Compare  Strict weak ordering callable.
+/// @param first     Inclusive start of the range; also holds the pivot.
+/// @param last      Exclusive end of the range. Requires `last - first >= 2`.
+/// @param comp      Comparison functor.
+///
+/// @return `{pivot_position, already_partitioned}`: every element before
+///         `pivot_position` compares less than the pivot and every element
+///         after it does not; `already_partitioned` is true when the input
+///         was already partitioned.
+template <std::random_access_iterator RandIt, class Compare>
+constexpr std::pair<RandIt, bool> partition_lomuto_branchless_cyclic(RandIt first, RandIt last, Compare comp)
+{
+  using value_type      = std::iter_value_t<RandIt>;
+  using difference_type = std::iter_difference_t<RandIt>;
+
+  // Index 0 holds the pivot; data_first points at the rest of the range to scan.
+  difference_type const count      = last - first;
+  RandIt const data_first          = first + 1;
+  difference_type const data_count = count - 1;
+
+  // Park the first data value; gap_it is the hole that cycles through the range.
+  RandIt gap_it        = data_first;
+  value_type gap_value = std::ranges::iter_move(data_first);
+  partition_gap_guard<RandIt, value_type> guard { &gap_it, std::addressof(gap_value) };
+
+  difference_type less_count = 0, max_less_index = 0;
+  for (difference_type right_index = 1; right_index < data_count; ++right_index) {
+    RandIt const right_it { data_first + right_index };
+    bool const right_is_less { comp(*right_it, *first) };
+    RandIt const left_it { data_first + less_count };
+    // Rotate the gap through left_it: move its value into the gap, put the
+    // scanned value into left_it, then right_it becomes the new gap.
+    *gap_it  = std::ranges::iter_move(left_it);
+    *left_it = std::ranges::iter_move(right_it);
+    gap_it   = right_it;
+    less_count += static_cast<difference_type>(right_is_less);
+    max_less_index = right_is_less ? right_index : max_less_index;
+  }
+
+  // Place the parked element: it is < pivot exactly when it lands at the
+  // boundary less_count, so the count is bumped instead of branching.
+  bool const gap_is_less { comp(gap_value, *first) };
+  RandIt const left_it { data_first + less_count };
+  *gap_it        = std::ranges::iter_move(left_it);
+  *left_it       = std::move(gap_value);
+  guard.position = nullptr;
+  less_count += static_cast<difference_type>(gap_is_less);
+
+  // Move the pivot from index 0 to its partition point.
+  RandIt const pivot_position { first + less_count };
+  std::ranges::iter_swap(first, pivot_position);
+  return { pivot_position, less_count == 0 || max_less_index == less_count - 1 };
+}
+
+template <std::random_access_iterator RandIt, class Compare>
+#if !defined(DEBUG) && !defined(_DEBUG)
+[[msvc::flatten, gnu::flatten]]
+#endif
+constexpr std::pair<RandIt, bool> partition_pivot(RandIt first, RandIt last, Compare comp, bool use_branchy_partition)
+{
+  assert(last - first >= 2 && "partition_pivot requires at least 2 elements");
+
+  using value_type = std::iter_value_t<RandIt>;
+  constexpr bool is_trivially_relocatable =
+      std::is_trivially_move_constructible_v<value_type> &&
+      std::is_trivially_move_assignable_v<value_type> &&
+      std::is_trivially_destructible_v<value_type>;
+  constexpr bool use_small_branchless = is_trivially_relocatable && sizeof(value_type) < kBranchlessPartitionThreshold;
+
+  std::size_t const count = static_cast<std::size_t>(last - first);
+  if (use_branchy_partition || count <= kSmallPartitionThreshold) {
+    return partition_hoare_branchy_cyclic(first, last, comp);
+  }
+
+  if constexpr (use_small_branchless) {
+    return partition_lomuto_branchless_cyclic(first, last, comp);
+  } else {
+    if constexpr (std::is_reference_v<std::iter_reference_t<RandIt>>) {
+      // If the data distribution has long common prefix strings, block might be over 10% slower than hoare.
+      return partition_block_branchless_cyclic(first, last, comp);
+    }
+    return partition_hoare_branchy_cyclic(first, last, comp);
+  }
+}
+
+/// @brief Introsort-style quicksort kernel: partition in a loop and fall back to heap sort.
+///
+/// @details
+/// Drives one quicksort partition chain over `[first, last)`. Small ranges go
+/// to `insertion_sort`; after `recursion_limit` partition levels the range
+/// falls back to `heap_sort` so the worst case stays O(n log n). Pivot choice
+/// is `median_of_three` up to `kTukeyNintherThreshold` and `tukey_ninther`
+/// (ninther of nine) above.
+///
+/// The loop recurses into the smaller partition and continues iteratively
+/// with the larger one, which bounds the stack depth at O(log n). When
+/// `has_ancestor_pivot` is set, the element at `first - 1` is the pivot of
+/// the enclosing partition: a new pivot equivalent to it lets the whole
+/// equal block be partitioned off with the reversed comparator in one pass.
+/// After a partition that reports `already_partitioned`, both sides get a
+/// cheap `insertion_sort_incomplete` attempt before any real recursion.
+/// `use_branchy_partition` forwards the caller's nearly-sorted hint to
+/// `partition_pivot`.
+///
+/// @tparam RandIt   Random-access iterator type.
+/// @tparam Compare  Strict weak ordering callable.
+/// @param first     Inclusive start of the range.
+/// @param last      Exclusive end of the range.
+/// @param comp      Comparison functor.
+/// @param recursion_limit  Remaining partition budget; zero hands the range
+///                         to `heap_sort`.
+/// @param use_branchy_partition  Prefer the branchy Hoare partition (set for
+///                               possibly nearly sorted input).
+/// @param has_ancestor_pivot     Whether `first - 1` is the enclosing pivot.
 template <std::random_access_iterator RandIt, class Compare>
 requires std::sortable<RandIt, Compare>
 constexpr void ipnsort(RandIt first, RandIt last, Compare comp,
                        int recursion_limit,
-                       bool use_block_partition = false,
-                       bool has_sentinel = false,
+                       bool use_branchy_partition = false,
                        bool has_ancestor_pivot = false)
 {
   using value_type      = std::iter_value_t<RandIt>;
@@ -547,20 +662,19 @@ constexpr void ipnsort(RandIt first, RandIt last, Compare comp,
   auto size = static_cast<difference_type>(last - first);
   while (true) {
     if (static_cast<std::size_t>(size) <= insertion_sort_threshold<value_type>) {
-      if (has_sentinel) [[likely]] {
-        insertion_sort_unguarded(first, last, comp);
-      } else {
-        insertion_sort(first, last, comp);
-      }
+      // Small ranges are finished by insertion sort (the recursion base case).
+      insertion_sort(first, last, comp);
       return;
     }
 
     if (recursion_limit == 0) [[unlikely]] {
+      // Depth budget exhausted: heapsort caps the worst case at O(n log n).
       heap_sort(first, last, comp);
       return;
     }
     --recursion_limit;
 
+    // Median-of-three for short ranges, Tukey ninther (median of nine) for long ones.
     RandIt pivot = static_cast<std::size_t>(size) <= kTukeyNintherThreshold
                      ? median_of_three(first, first + (size / 2), last - 1, comp)
                      : tukey_ninther(first, last, comp);
@@ -574,63 +688,59 @@ constexpr void ipnsort(RandIt first, RandIt last, Compare comp,
       // (> pivot) without recursing.
       if (!comp(*(first - 1), *pivot)) {
         std::ranges::iter_swap(first, pivot);
-        auto const partition_pred = [&](auto &&left, auto &&right) { return !comp(right, left); };
-        auto const pivot_after_partition =
-            (!use_block_partition
-                 ? partition_pivot(first, last, partition_pred)
-                 : partition_block_branchless(first, last, partition_pred))
-                .first;
-        auto const less_count = static_cast<std::size_t>(pivot_after_partition - first);
+        auto const partition_pred        = [&](auto &&left, auto &&right) { return !comp(right, left); };
+        auto const pivot_after_partition = partition_pivot(first, last, partition_pred, use_branchy_partition).first;
+        auto const less_count            = static_cast<std::size_t>(pivot_after_partition - first);
         first += static_cast<std::ptrdiff_t>(less_count + 1);
         size -= less_count + 1;
         has_ancestor_pivot = false;
-        has_sentinel       = true;
         continue;
       }
     }
     std::ranges::iter_swap(first, pivot);
-    auto const [pivot_after_partition, already_partitioned] = !use_block_partition
-                                                                ? partition_pivot(first, last, comp)
-                                                                : partition_block_branchless(first, last, comp);
+    auto const [pivot_after_partition, already_partitioned] = partition_pivot(first, last, comp, use_branchy_partition);
     auto const less_count { static_cast<std::size_t>(pivot_after_partition - first) };
 
-    // A partition that moved nothing means the slice was already partitioned
-    // around the pivot: try to finish both sides with insertion sort and only
-    // recurse where that cheap pass gave up. This is the adaptive path for
-    // nearly sorted inputs.
+    // already_partitioned means the partition moved nothing: try to finish
+    // both sides with bounded insertion sort and only recurse where it gave up.
     if (already_partitioned) [[unlikely]] {
       bool const left_sorted  = insertion_sort_incomplete(first, pivot_after_partition, comp);
       bool const right_sorted = insertion_sort_incomplete(pivot_after_partition + 1, last, comp);
       if (left_sorted && right_sorted) return;
       if (left_sorted) {
-        // Left half done: recurse into the right half, keeping the pivot as
-        // the sentinel/ancestor bound for it.
+        // Left side done: continue with the right side in this loop.
         first = pivot_after_partition + 1;
         size -= less_count + 1;
         has_ancestor_pivot = true;
-        has_sentinel       = true;
         continue;
       }
       if (right_sorted) {
-        // Right half done: keep sorting the left half in this loop.
+        // Right side done: continue with the left side in this loop.
         last = pivot_after_partition;
         size = static_cast<difference_type>(less_count);
         continue;
       }
     }
 
-    // The left interval with less_count <= 1 is already sorted,
-    // skipping recursion and moving on to the threshold check call.
-    if (less_count > 1) [[likely]] {
-      ipnsort(first, pivot_after_partition, comp, recursion_limit, use_block_partition, has_sentinel, has_ancestor_pivot);
-    }
+    auto const left_size  = static_cast<difference_type>(less_count);
+    auto const right_size = size - left_size - 1;
 
-    // Recurse only into the left side; continue the loop on the right, which
-    // bounds stack depth by the recursion rather than the range length.
-    first = pivot_after_partition + 1;
-    size -= less_count + 1;
-    has_ancestor_pivot = true;
-    has_sentinel       = true;
+    // Recurse into the smaller partition and loop on the larger one: this is
+    // the tail-recursion elimination that keeps stack depth logarithmic.
+    if (left_size <= right_size) {
+      if (left_size > 1) [[likely]] {
+        ipnsort(first, pivot_after_partition, comp, recursion_limit, use_branchy_partition, has_ancestor_pivot);
+      }
+      first              = pivot_after_partition + 1;
+      size               = right_size;
+      has_ancestor_pivot = true;
+    } else {
+      if (right_size > 1) [[likely]] {
+        ipnsort(pivot_after_partition + 1, last, comp, recursion_limit, use_branchy_partition, true);
+      }
+      last = pivot_after_partition;
+      size = left_size;
+    }
   }
 }
 } // namespace sort_detail
@@ -639,20 +749,19 @@ constexpr void ipnsort(RandIt first, RandIt last, Compare comp,
  * @brief Sorts `[first, last)` in ascending order.
  *
  * @details
- * Pattern-defeating quicksort. Trivial and small ranges are handled by
- * insertion sort, an already sorted (or monotonically descending)
- * range is detected and returned (or reversed) without a full sort,
- * a sampled descent count selects the block partition for nearly
- * sorted ranges, and everything else goes through
- * `sort_detail::ipnsort` with a depth budget of `2 * log2(n)` that
- * degrades to heap sort rather than quadratic behavior on adversarial
- * inputs.
+ * In-place, unstable introsort-style sort. Ranges no larger than
+ * `insertion_sort_threshold<value_type>` go straight to `insertion_sort`.
+ * A monotonic run covering the whole range is detected and returned
+ * (reversed when descending); otherwise `sort_detail::ipnsort` runs with a
+ * depth budget of `2 * (std::bit_width(size) - 1)` and falls back to
+ * `heap_sort` instead of taking quadratic time. A sampled descent count
+ * (`is_likely_nearly_sorted`) tells `ipnsort` to prefer the branchy Hoare
+ * partition for nearly sorted input.
  *
- * Element movement goes through `std::ranges::iter_move` and
- * `std::ranges::iter_swap`, and the pivot is addressed by iterator rather
- * than by pointer. Proxy references (such as `std::vector<bool>::reference`)
- * and fancy iterators therefore work without flattening elements into
- * extra copies.
+ * All element access goes through `std::ranges::iter_move` and
+ * `std::ranges::iter_swap` (the pivot is held by value, never by address),
+ * so proxy references (such as `std::vector<bool>::reference`) and fancy
+ * iterators work without flattening elements into extra copies.
  *
  * @tparam RandIt  Random-access iterator type.
  * @tparam Compare Strict weak ordering callable (default: `std::less<>`).
@@ -667,27 +776,39 @@ constexpr void sort(RandIt first, RandIt last, Compare comp = {})
 {
   auto const size = static_cast<std::size_t>(last - first);
   if (size <= insertion_sort_threshold<std::iter_value_t<RandIt>>) {
+    // Small ranges: insertion sort has lower overhead than a partition.
     insertion_sort(first, last, std::move(comp));
     return;
   }
-  if (auto const [boundary_point, is_descending] = sort_detail::find_monotonic_run(first, last, comp);
-      boundary_point == last) {
+  auto const [boundary_point, is_descending] = sort_detail::find_monotonic_run(first, last, comp);
+  if (boundary_point == last) {
+    // The whole range is monotonic: only a descending run needs reversing.
     if (is_descending) std::ranges::reverse(first, last);
     return;
   }
-  // Branchless Lomuto partition wins by removing random-data branch
-  // mispredictions; on a nearly sorted range its unconditional rotations cost
-  // more than the block partition whose offset buffers only touch misplaced
-  // elements.
-  if constexpr (std::is_reference_v<std::iter_reference_t<RandIt>>) {
-    if (sort_detail::is_likely_nearly_sorted(first, last, comp)) {
-      sort_detail::ipnsort(first, last, std::move(comp), 2 * (std::bit_width(size) - 1), true);
-      return;
-    }
-  }
-  sort_detail::ipnsort(first, last, std::move(comp), 2 * (std::bit_width(size) - 1));
+  // Sample descents so nearly sorted input gets the cheaper branchy Hoare path.
+  bool const is_almost_sorted = sort_detail::is_likely_nearly_sorted(first, last, comp);
+  // 2 * floor(log2(size)) partition levels before the heapsort fallback.
+  sort_detail::ipnsort(first, last, std::move(comp), 2 * (std::bit_width(size) - 1), is_almost_sorted);
 }
 
+/**
+ * @brief Sorts `[first, last)` in ascending order through the parallel-sort entry point.
+ *
+ * @details
+ * The ordering contract is the same as `sort`. Proxy-reference ranges
+ * (such as `std::vector<bool>`) are rejected by a `static_assert`: their
+ * bit-packed words cannot safely be written in parallel. This implementation
+ * currently forwards to the serial `sort` kernel.
+ *
+ * @tparam RandIt  Random-access iterator type; its reference type must be a
+ *                 real reference.
+ * @tparam Compare Strict weak ordering callable (default: `std::less<>`).
+ * @param first    Inclusive start of the range.
+ * @param last     Exclusive end of the range.
+ * @param comp     Comparison functor returning `true` when the first argument
+ *                 is ordered before the second.
+ */
 template <std::random_access_iterator RandIt, class Compare = std::less<>>
 requires std::sortable<RandIt, Compare>
 void parallel_sort(RandIt first, RandIt last, Compare comp = {})
@@ -695,6 +816,15 @@ void parallel_sort(RandIt first, RandIt last, Compare comp = {})
   static_assert(std::is_reference_v<std::iter_reference_t<RandIt>>,
                 "Proxy references (like std::vector<bool>) cannot safely "
                 "be written in parallel through their bit-packed words.");
+  // The parallel entry point currently uses the serial kernel.
   sort(first, last, std::move(comp));
 }
 } // namespace stdex
+
+#if defined(__clang__)
+#  pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#  pragma GCC diagnostic pop
+#elif defined(_MSC_VER)
+#  pragma warning(pop)
+#endif

@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <algorithm>   // std::ranges::move_backward
 #include <cstddef>     // std::size_t
 #include <functional>  // std::ranges::less
 #include <iterator>    // std::bidirectional_iterator, std::indirect_strict_weak_order,
@@ -76,10 +77,15 @@ inline constexpr std::size_t insertion_sort_threshold = insertion_sort_detail::i
  * @brief Insertion sort over a bidirectional iterator range `[first, last)`.
  *
  * @details
- * Sorts the elements in `[first, last)` in ascending order according
- * to `comp` using the classic insertion sort algorithm. Each element
- * is moved into its correct position relative to the already-sorted
- * prefix.
+ * An in-place, stable insertion sort. If the last element compares less
+ * than the first, the leading strictly descending run is scanned and
+ * reversed in place; the rest is then handled by the regular insertion
+ * pass, so a fully reverse-sorted range is linear. An already-sorted
+ * range only pays one comparison per element. In the main loop each
+ * element is moved into its position in the already-sorted prefix: an
+ * element that belongs at the front shifts the whole prefix with
+ * `std::ranges::move_backward` (or an iterator loop for proxy
+ * references), while the others fill the hole left by an ordinary shift.
  *
  * @tparam BiIter  Bidirectional iterator type.
  * @tparam Compare Strict weak ordering callable (default: `std::ranges::less`).
@@ -96,66 +102,43 @@ constexpr void insertion_sort(BiIter first, BiIter last, Compare comp = {})
 {
   if (first == last) return;
 
-  for (auto current = std::next(first); current != last; ++current) {
-    auto prev = std::prev(current);
-    if (!comp(*current, *prev)) continue;
+  BiIter current { std::next(first) };
+  if (current == last) return;
 
-    std::iter_value_t<BiIter> value = std::ranges::iter_move(current);
-    auto hole { current };
+  BiIter prev { first };
+  if (BiIter tail { std::prev(last) }; comp(*tail, *first)) {
+    for (; current != last && comp(*current, *prev); prev = current, ++current);
+
+    std::ranges::reverse(first, current);
+    if (current == last) return;
+  }
+
+  for (; current != last; prev = current, ++current) {
+    if (!comp(*current, *prev)) continue;
+    std::iter_value_t<BiIter> value { std::ranges::iter_move(current) };
+    if (comp(value, *first)) {
+      constexpr bool is_proxy_iterator_v =
+          !std::is_reference_v<std::iter_reference_t<BiIter>> ||
+          !std::is_same_v<std::remove_cvref_t<std::iter_reference_t<BiIter>>, std::iter_value_t<BiIter>>;
+
+      if constexpr (!is_proxy_iterator_v) {
+        std::ranges::move_backward(first, current, std::next(current));
+      } else {
+        for (BiIter dest = current; dest != first;) {
+          BiIter source { std::prev(dest) };
+          *dest = std::ranges::iter_move(source);
+          dest  = source;
+        }
+      }
+      *first = std::move(value);
+      continue;
+    }
+
+    BiIter hole { current };
     do {
       *hole = std::ranges::iter_move(prev);
       hole  = prev;
-    } while (hole != first && (--prev, comp(value, *prev)));
-    *hole = std::move(value);
-  }
-}
-
-/**
- * @brief Insertion sort over a bidirectional iterator range `[first, last)`
- *        using a sentinel element.
- *
- * @details
- * Same algorithm as `insertion_sort`, but the inner loop omits the
- * boundary comparison against `first`. Dropping that check saves one
- * comparison per inner-loop iteration and can be measurably faster
- * for small ranges.
- *
- * @warning
- * **Caller precondition:** `first - 1` must be a valid iterator
- * (the element immediately before `first` must exist) and its value
- * must not be greater than any element in `[first, last)` according
- * to `comp`. The sentinel acts as a lower bound that stops the inner
- * loop, so violating this precondition reads out of bounds and is
- * undefined behavior.
- *
- * @pre The caller guarantees that `first - 1` exists and compares not greater
- *      than every element in `[first, last)`.
- *
- * @tparam BiIter  Bidirectional iterator type.
- * @tparam Compare Strict weak ordering callable (default: `std::ranges::less`).
- * @param first    Inclusive start of the range.
- * @param last     Exclusive end of the range.
- * @param comp     Comparison functor returning `true` when the first argument
- *                 is ordered before the second.
- */
-template <
-    std::bidirectional_iterator BiIter,
-    std::indirect_strict_weak_order<BiIter> Compare = std::ranges::less>
-constexpr void insertion_sort_unguarded(BiIter first, BiIter last, Compare comp = {})
-{
-  if (first == last) return;
-
-  for (auto current = std::next(first); current != last; ++current) {
-    auto prev = std::prev(current);
-    if (!comp(*current, *prev)) continue;
-
-    std::iter_value_t<BiIter> value = std::move(*current);
-    auto hole { current };
-    do {
-      *hole = std::move(*prev);
-      hole  = prev;
-      --prev;
-    } while (comp(value, *prev));
+    } while (comp(value, *--prev));
     *hole = std::move(value);
   }
 }

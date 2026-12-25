@@ -229,7 +229,8 @@ Abseil btree -- include/btree.hpp
   erasure. The implementation is otherwise independent, not a copy or port.
 
 ------------------------------------------------------------------------------
-LLVM libc++ -- include/containers_detail/try_key_extraction.hpp
+LLVM libc++ -- include/containers_detail/try_key_extraction.hpp,
+               include/sort.hpp, include/heap_algorithms.hpp
   Copyright (c) 2009-2019 by the contributors listed in LLVM's CREDITS.TXT
   Licensed under the Apache License, Version 2.0 with LLVM Exceptions
   (Apache-2.0 text in the LICENSE file; the exception follows).
@@ -248,6 +249,57 @@ LLVM libc++ -- include/containers_detail/try_key_extraction.hpp
   prospectively choose to deem waived or otherwise exclude such Section(s) of
   the License, but only in their entirety and only with respect to the Combined
   Software.
+
+  include/sort.hpp's insertion_sort_incomplete and its sort_three_in_place /
+  sort_four_in_place / sort_five_in_place sorting networks are adapted from
+  libc++'s __algorithm/sort.h (__insertion_sort_incomplete, __sort3, __sort4,
+  __sort5).
+  include/heap_algorithms.hpp's heap_sift_down_impl and
+  heap_floyd_sift_down_impl are adapted from libc++'s __algorithm/sift_down.h.
+
+------------------------------------------------------------------------------
+Microsoft STL -- include/heap_algorithms.hpp
+  Copyright (c) Microsoft Corporation.
+  Licensed under the Apache License, Version 2.0 with LLVM Exceptions
+  (see the LLVM libc++ entry above for the exception text).
+  https://github.com/microsoft/STL
+
+  include/heap_algorithms.hpp's heap_pop and heap_push are adapted from
+  _Pop_heap_hole_by_index and _Push_heap_by_index in __msvc_heap_algorithms.hpp.
+
+------------------------------------------------------------------------------
+ipnsort (sort-research-rs) -- include/sort.hpp
+  Copyright (c) Lukas Bergdoll
+  Licensed under the Apache License, Version 2.0 (see the LICENSE file).
+  https://github.com/Voultapher/sort-research-rs
+
+  The branchless cyclic Lomuto partition and branchy cyclic Hoare partition,
+  including their gap-guard cyclic permutation structure, are adapted from
+  ipnsort's quicksort.rs; the quicksort partition flow follows that source.
+
+------------------------------------------------------------------------------
+pdqsort -- include/sort.hpp
+  Copyright (c) 2021 Orson Peters
+  Licensed under the zlib License.
+
+  This software is provided 'as-is', without any express or implied warranty. In no event will the
+  authors be held liable for any damages arising from the use of this software.
+
+  Permission is granted to anyone to use this software for any purpose, including commercial
+  applications, and to alter it and redistribute it freely, subject to the following restrictions:
+
+  1. The origin of this software must not be misrepresented; you must not claim that you wrote the
+     original software. If you use this software in a product, an acknowledgment in the product
+     documentation would be appreciated but is not required.
+
+  2. Altered source versions must be plainly marked as such, and must not be misrepresented as
+     being the original software.
+
+  3. This notice may not be removed or altered from any source distribution.
+
+  The block partition in include/sort.hpp (swap_block_offsets and
+  partition_block_branchless_cyclic) is adapted from pdqsort.h's
+  swap_offsets and partition_right_branchless.
 
 ==============================================================================
 Design references (no code copied)
@@ -290,3 +342,10 @@ Design references (no code copied)
   std::dynamic_bitset); only the API declarations were referenced, no
   implementation code was copied.
   https://github.com/pinam45/dynamic_bitset
+
+  The introsort design (insertion sort + quicksort + heapsort) of
+  include/sort.hpp and the heap algorithm interfaces of
+  include/heap_algorithms.hpp were informed by std::sort and the std heap
+  algorithms as implemented by MSVC STL (algorithm,
+  __msvc_heap_algorithms.hpp) and LLVM libc++ (__algorithm). Portions adapted
+  from these implementations are recorded in Third-party components above.
