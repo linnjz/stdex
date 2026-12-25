@@ -251,9 +251,26 @@ private:
   [[nodiscard]] static constexpr ptr_hash_storage_type make_ptr_hash_storage_(
       Iterator first, Sentinel last, hasher const &hash, allocator_type const &alloc)
   {
-    auto keys = std::views::transform(
-      std::ranges::subrange { std::move(first), std::move(last) },
-      [] (value_type const &value) -> key_type const & { return Traits::key_of(value); });
+    using source_reference = std::iter_reference_t<Iterator>;
+    // Only a real value_type lvalue can be projected by reference. A proxy or
+    // converting reference materializes a temporary in the transform call, so
+    // returning key_type const& from it would dangle; return the key by value
+    // for that case instead.
+    constexpr bool stable_lvalue_source =
+        std::is_lvalue_reference_v<source_reference> &&
+        std::same_as<std::remove_cvref_t<source_reference>, value_type>;
+
+    auto keys = [&] {
+      if constexpr (stable_lvalue_source) {
+        return std::views::transform(
+          std::ranges::subrange { std::move(first), std::move(last) },
+          [] (value_type const &value) -> key_type const & { return Traits::key_of(value); });
+      } else {
+        return std::views::transform(
+          std::ranges::subrange { std::move(first), std::move(last) },
+          [] (value_type const &value) -> key_type { return Traits::key_of(value); });
+      }
+    }();
 
     if constexpr (storage_policy == ptr_hash_storage_policy::heap) {
       return ptr_hash_storage_type { std::ranges::begin(keys), std::ranges::end(keys), hash, alloc };

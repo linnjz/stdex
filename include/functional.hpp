@@ -265,10 +265,10 @@ class function_base
 
   struct function_vtable
   {
-    invoke_function_pointer invoke;
-    destroy_function_pointer destroy;
-    move_function_pointer move;
-    copy_function_pointer copy;
+    invoke_function_pointer invoke   = nullptr;
+    destroy_function_pointer destroy = nullptr;
+    move_function_pointer move       = nullptr;
+    copy_function_pointer copy       = nullptr;
   };
 
   union storage_type

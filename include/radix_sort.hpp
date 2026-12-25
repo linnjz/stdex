@@ -51,6 +51,7 @@
 
 #include "bit.hpp" // unsigned_of_bits_t, highest_one_bit_index
 #include "hybrid_alloc.hpp" // HYBRID_ALIGNED_ALLOC_THRESHOLD, hybrid_free
+#include "insertion_sort.hpp"
 #include "uninitialized_algorithms.hpp"
 
 #pragma push_macro("RADIX_SORT_RESTRICT")
@@ -271,10 +272,6 @@ enum class radix_nans_pos_handling
   at_last
 };
 
-/// Maximum element count for which insertion sort is used instead of radix
-/// sort.
-inline constexpr std::size_t kRadixSortThreshold = 64U;
-
 /**
  * @brief Complete set of compile-time options for radix sort.
  */
@@ -289,7 +286,7 @@ struct radix_sort_options
   radix_nans_pos_handling nans_pos_handling           = radix_nans_pos_handling::unhandled;
 
   /// MSD sub-problem size below which LSD is used
-  std::size_t msd_fallback_to_lsd_threshold = sort_stability == radix_sort_stability::stable ? 64U * 1024U : kRadixSortThreshold;
+  std::size_t msd_fallback_to_lsd_threshold = sort_stability == radix_sort_stability::stable ? 64U * 1024U : insertion_sort_threshold<std::uint64_t>;
   /// Stack-allocate histogram if under this
   std::size_t histogram_stack_threshold_bytes = 16U * 1024U;
 };
@@ -861,29 +858,6 @@ void sort_bool(std::execution::parallel_policy, RandIter first, RandIter last)
     std::partition(first, last, [](bool x) { return x == Descending; });
   }
 #endif
-}
-
-/// Insertion sort over a bidirectional iterator range.
-template <
-    std::bidirectional_iterator BiIter,
-    std::indirect_strict_weak_order<BiIter> Compare = std::ranges::less>
-constexpr void insertion_sort(BiIter first, BiIter last, Compare comp = {})
-{
-  if (first == last) [[unlikely]]
-    return;
-
-  using value_type = std::iter_value_t<BiIter>;
-  for (auto current = std::next(first); current != last; ++current) {
-    value_type value = std::move(*current);
-    auto hole        = current;
-    auto prev        = hole;
-    while (prev != first && comp(value, *std::prev(prev))) {
-      --prev;
-      *hole = std::move(*prev);
-      hole  = prev;
-    }
-    *hole = std::move(value);
-  }
 }
 
 /// Fallback LSD radix sort used by MSD for small sub-problems.
@@ -2045,7 +2019,7 @@ constexpr void radix_sort_impl(RandIter first, RandIter last, Projection proj, A
         "Unstable sort is only implemented for MSD radix sort.");
 
     // 2. Small-array fallback: insertion sort avoids radix-sort overhead.
-    if (size <= kRadixSortThreshold) [[unlikely]] {
+    if (size <= insertion_sort_threshold<std::iter_value_t<RandIter>>) {
       // Use projection as key extractor; compare according to sort_order.
       insertion_sort(first, last, [proj = std::move(proj)](auto const &a, auto const &b) {
         if constexpr (is_ascending) {

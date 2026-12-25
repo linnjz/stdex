@@ -86,6 +86,9 @@ concept iterator_is_volatile = std::is_volatile_v<std::remove_reference_t<iter_r
 template <class Iter1, class Iter2>
 concept iterators_are_contiguous = iterator_is_contiguous<Iter1> && iterator_is_contiguous<Iter2>;
 
+template <class Iter>
+concept iterator_yields_mutable_value_reference = std::same_as<iter_ref_t<Iter>, iter_value_t<Iter>&>;
+
 template <class Source, class Dest, class SourceRef, class DestRef>
 struct trivial_category
 {
@@ -416,7 +419,8 @@ private:
 
 template <std::input_iterator InIt, std::sentinel_for<InIt> InSent,
           std::forward_iterator OutIt, std::sentinel_for<OutIt> OutSent>
-requires std::constructible_from<std::iter_value_t<OutIt>, std::iter_rvalue_reference_t<InIt>>
+requires std::constructible_from<std::iter_value_t<OutIt>, std::iter_rvalue_reference_t<InIt>> &&
+         uninitialized_detail::iterator_yields_mutable_value_reference<OutIt>
 constexpr auto uninitialized_move(InIt first, InSent last, OutIt dest_first, OutSent dest_last)
     -> std::ranges::in_out_result<InIt, OutIt>
 {
@@ -480,7 +484,8 @@ constexpr auto uninitialized_move(InIt first, InSent last, OutIt dest_first, Out
 
 template <std::input_iterator InIt,
           std::forward_iterator OutIt, std::sentinel_for<OutIt> OutSent>
-requires std::constructible_from<std::iter_value_t<OutIt>, std::iter_rvalue_reference_t<InIt>>
+requires std::constructible_from<std::iter_value_t<OutIt>, std::iter_rvalue_reference_t<InIt>> &&
+         uninitialized_detail::iterator_yields_mutable_value_reference<OutIt>
 constexpr auto uninitialized_move_n(InIt first, std::iter_difference_t<InIt> count,
                                     OutIt dest_first, OutSent dest_last)
     -> std::ranges::uninitialized_move_n_result<InIt, OutIt>
@@ -538,7 +543,8 @@ constexpr auto uninitialized_move_n(InIt first, std::iter_difference_t<InIt> cou
 
 template <std::input_iterator InIt, std::sentinel_for<InIt> InSent,
           std::forward_iterator OutIt, std::sentinel_for<OutIt> OutSent>
-requires std::constructible_from<std::iter_value_t<OutIt>, std::iter_reference_t<InIt>>
+requires std::constructible_from<std::iter_value_t<OutIt>, std::iter_reference_t<InIt>> &&
+         uninitialized_detail::iterator_yields_mutable_value_reference<OutIt>
 constexpr auto uninitialized_copy(InIt first, InSent last, OutIt dest_first, OutSent dest_last)
     -> std::ranges::uninitialized_copy_result<InIt, OutIt>
 {
@@ -601,7 +607,8 @@ constexpr auto uninitialized_copy(InIt first, InSent last, OutIt dest_first, Out
 
 template <std::input_iterator InIt,
           std::forward_iterator OutIt, std::sentinel_for<OutIt> OutSent>
-requires std::constructible_from<std::iter_value_t<OutIt>, std::iter_reference_t<InIt>>
+requires std::constructible_from<std::iter_value_t<OutIt>, std::iter_reference_t<InIt>> &&
+         uninitialized_detail::iterator_yields_mutable_value_reference<OutIt>
 constexpr auto uninitialized_copy_n(InIt first, std::iter_difference_t<InIt> count,
                                     OutIt dest_first, OutSent dest_last)
     -> std::ranges::uninitialized_copy_n_result<InIt, OutIt>
@@ -658,7 +665,8 @@ constexpr auto uninitialized_copy_n(InIt first, std::iter_difference_t<InIt> cou
 }
 
 template <std::forward_iterator OutIt, std::sentinel_for<OutIt> OutSent, class T>
-requires std::constructible_from<std::iter_value_t<OutIt>, T const &>
+requires std::constructible_from<std::iter_value_t<OutIt>, T const &> &&
+         uninitialized_detail::iterator_yields_mutable_value_reference<OutIt>
 constexpr OutIt uninitialized_fill(OutIt dest_first, OutSent dest_last, T const &val)
 {
   constexpr bool sized      = std::sized_sentinel_for<OutSent, OutIt>;
@@ -741,7 +749,8 @@ constexpr OutIt uninitialized_fill(OutIt dest_first, OutSent dest_last, T const 
 }
 
 template <std::forward_iterator OutIt, class T>
-requires std::constructible_from<std::iter_value_t<OutIt>, T const &>
+requires std::constructible_from<std::iter_value_t<OutIt>, T const &> &&
+         uninitialized_detail::iterator_yields_mutable_value_reference<OutIt>
 constexpr OutIt uninitialized_fill_n(OutIt dest_first, std::iter_difference_t<OutIt> count, T const &val)
 {
   if (count <= 0) [[unlikely]] {
@@ -816,7 +825,8 @@ constexpr OutIt uninitialized_fill_n(OutIt dest_first, std::iter_difference_t<Ou
 }
 
 template <std::forward_iterator OutIt, std::sentinel_for<OutIt> OutSent>
-requires std::default_initializable<std::iter_value_t<OutIt>>
+requires std::default_initializable<std::iter_value_t<OutIt>> &&
+         uninitialized_detail::iterator_yields_mutable_value_reference<OutIt>
 constexpr OutIt uninitialized_default_construct(OutIt dest_first, OutSent dest_last)
 {
   if constexpr (std::is_trivially_default_constructible_v<std::iter_value_t<OutIt>>) {
@@ -854,7 +864,8 @@ constexpr OutIt uninitialized_default_construct(OutIt dest_first, OutSent dest_l
 }
 
 template <std::forward_iterator OutIt>
-requires std::default_initializable<std::iter_value_t<OutIt>>
+requires std::default_initializable<std::iter_value_t<OutIt>> &&
+         uninitialized_detail::iterator_yields_mutable_value_reference<OutIt>
 constexpr OutIt uninitialized_default_construct_n(OutIt dest_first, std::iter_difference_t<OutIt> count)
 {
   if (count <= 0) [[unlikely]] {
@@ -901,7 +912,8 @@ constexpr OutIt uninitialized_default_construct_n(OutIt dest_first, std::iter_di
 }
 
 template <std::forward_iterator OutIt, std::sentinel_for<OutIt> OutSent>
-requires std::default_initializable<std::iter_value_t<OutIt>>
+requires std::default_initializable<std::iter_value_t<OutIt>> &&
+         uninitialized_detail::iterator_yields_mutable_value_reference<OutIt>
 constexpr OutIt uninitialized_value_construct(OutIt dest_first, OutSent dest_last)
 {
   constexpr bool sized     = std::sized_sentinel_for<OutSent, OutIt>;
@@ -954,7 +966,8 @@ constexpr OutIt uninitialized_value_construct(OutIt dest_first, OutSent dest_las
 }
 
 template <std::forward_iterator OutIt>
-requires std::default_initializable<std::iter_value_t<OutIt>>
+requires std::default_initializable<std::iter_value_t<OutIt>> &&
+         uninitialized_detail::iterator_yields_mutable_value_reference<OutIt>
 constexpr OutIt uninitialized_value_construct_n(OutIt dest_first, std::iter_difference_t<OutIt> count)
 {
   if (count <= 0) [[unlikely]] {

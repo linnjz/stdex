@@ -368,7 +368,7 @@ template <byte_sized_scalar Byte, hash_mode Mode>
 
   using traits = hash_detail::mode_traits<std::remove_cvref_t<Mode>>;
 
-  if (remaining > traits::stripe) [[unlikely]] {
+  if (remaining > traits::stripe) {
     std::array<std::uint64_t, 7> lane { seed, seed, seed, seed, seed, seed, seed };
     do {
       for (std::size_t index = 0; index < traits::lane_count; ++index) {

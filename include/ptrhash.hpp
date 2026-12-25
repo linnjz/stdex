@@ -465,7 +465,7 @@ public:
 
   constexpr void clear_pilots(std::uint32_t const bucket_count) noexcept
   {
-    std::fill_n(bytes_.data(), bucket_count, 0);
+    std::fill_n(bytes_.data(), bucket_count, std::uint8_t { 0 });
   }
 
   [[nodiscard]] constexpr std::uint32_t remap(std::uint32_t const index) const noexcept
@@ -496,7 +496,7 @@ public:
   }
 
   [[nodiscard]] constexpr std::uint8_t const * data() const noexcept { return bytes_.data(); }
-  [[nodiscard]] constexpr std::size_t size() const noexcept { return bytes_.size(); }
+  [[nodiscard]] constexpr std::size_t size() const noexcept { return logical_bytes_; }
   [[nodiscard]] constexpr std::size_t remap_offset() const noexcept { return remap_offset_; }
   [[nodiscard]] constexpr std::size_t fingerprint_offset() const noexcept { return fingerprint_offset_; }
 
@@ -510,8 +510,12 @@ private:
   ///< Total blob size; one byte when empty so `std::array` stays valid.
   static constexpr std::size_t total_bytes_ = fingerprint_offset_ +
                                               (has_fingerprint ? static_cast<std::size_t>(FingerprintBytes) * MaxKeyCount : 0);
+  ///< Logical byte count exposed by `size()`.
+  static constexpr std::size_t logical_bytes_ = total_bytes_ == 0 ? 1 : total_bytes_;
+  ///< Padded to the class alignment so the array ends on an 8-byte boundary.
+  static constexpr std::size_t storage_bytes_ = align_up(logical_bytes_, 8);
 
-  std::array<std::uint8_t, total_bytes_ == 0 ? 1 : total_bytes_> bytes_ {}; ///< Packed index bytes.
+  std::array<std::uint8_t, storage_bytes_> bytes_ {}; ///< Packed index bytes.
 };
 
 /// @brief Allocator-backed, growable array of copy-constructible objects.
@@ -1679,7 +1683,7 @@ private:
     // Fixed-capacity storage has no allocator-backed fallback, so it always
     // provides the explicit radix buffer instead of letting the sorter
     // allocate.
-    bool const uses_external_radix_buffer = (storage_policy == ptr_hash_storage_policy::stack) || key_count_ > kRadixSortThreshold;
+    bool const uses_external_radix_buffer = (storage_policy == ptr_hash_storage_policy::stack) || key_count_ > insertion_sort_threshold<std::uint64_t>;
     hash_buffer_type radix_sort_buffer = make_hash_buffer_(uses_external_radix_buffer ? key_count_ : std::uint32_t { 0 });
 
     splitmix64 seed_eng(161803); // PI: 314159 / PHI: 161803
