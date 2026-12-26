@@ -97,9 +97,14 @@ inline constexpr std::size_t insertion_sort_threshold = insertion_sort_detail::i
 template <
     std::bidirectional_iterator BiIter,
     std::indirect_strict_weak_order<BiIter> Compare = std::ranges::less>
-requires std::sortable<BiIter, Compare>
 constexpr void insertion_sort(BiIter first, BiIter last, Compare comp = {})
 {
+  using value_type = std::iter_value_t<BiIter>;
+
+  constexpr bool is_proxy_iterator =
+      !std::is_reference_v<std::iter_reference_t<BiIter>> ||
+      !std::is_same_v<std::remove_cvref_t<std::iter_reference_t<BiIter>>, std::iter_value_t<BiIter>>;
+
   if (first == last) return;
 
   BiIter current { std::next(first) };
@@ -109,19 +114,22 @@ constexpr void insertion_sort(BiIter first, BiIter last, Compare comp = {})
   if (BiIter tail { std::prev(last) }; comp(*tail, *first)) {
     for (; current != last && comp(*current, *prev); prev = current, ++current);
 
-    std::ranges::reverse(first, current);
+    if constexpr (!is_proxy_iterator) {
+      std::ranges::reverse(first, current);
+    } else {
+      for (BiIter a = first, b = current; a != b && a != --b;) {
+        std::ranges::iter_swap(a, b);
+        ++a;
+      }
+    }
     if (current == last) return;
   }
 
   for (; current != last; prev = current, ++current) {
     if (!comp(*current, *prev)) continue;
-    std::iter_value_t<BiIter> value { std::ranges::iter_move(current) };
+    value_type value { std::ranges::iter_move(current) };
     if (comp(value, *first)) {
-      constexpr bool is_proxy_iterator_v =
-          !std::is_reference_v<std::iter_reference_t<BiIter>> ||
-          !std::is_same_v<std::remove_cvref_t<std::iter_reference_t<BiIter>>, std::iter_value_t<BiIter>>;
-
-      if constexpr (!is_proxy_iterator_v) {
+      if constexpr (!is_proxy_iterator) {
         std::ranges::move_backward(first, current, std::next(current));
       } else {
         for (BiIter dest = current; dest != first;) {
