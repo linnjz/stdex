@@ -722,11 +722,11 @@ public:
 
 /** @brief Per-enum flag basis test used by `flag_enumeration`. */
 template <enumeration E>
-inline constexpr bool is_flag_enum = traits<E>::is_flags;
+inline constexpr bool is_flag_enum_v = traits<E>::is_flags;
 
 /** @brief Enumeration whose reflected values form a flag bit basis. */
 template <class E>
-concept flag_enumeration = enumeration<E> && is_flag_enum<E>;
+concept flag_enumeration = enumeration<E> && is_flag_enum_v<E>;
 
 // -----------------------------------------------------------------------------
 // Flag sets

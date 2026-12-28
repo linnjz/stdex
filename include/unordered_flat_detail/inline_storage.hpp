@@ -28,7 +28,7 @@
 #include <type_traits> // std::is_same_v, std::add_pointer_t
 
 #if defined(_MSC_VER)
-#  include <intrin.h> // _mm_prefetch
+#  include <intrin.h> // _mm_prefetch, __prefetch
 #endif
 
 #include "group15.hpp"
@@ -632,10 +632,15 @@ template <bool EarlyExit, class Fn>
         if (int fingerprint_mask = group_ptr->fingerprint_mask(hash)) {
           value_type *const element_ptr = elements_ptr + position * group_size_();
           if (!std::is_constant_evaluated()) {
-#if defined(_MSC_VER)
+#if defined(__clang__) || defined(__GNUC__)
+            // clang-cl also defines _MSC_VER, and MinGW's GCC/Clang frontends provide this builtin.
+            __builtin_prefetch(static_cast<void const *>(element_ptr), 0, 3);
+#elif defined(_MSC_VER)
+#  if defined(_M_ARM64) || defined(_M_ARM64EC) || defined(_M_HYBRID_X86_ARM64)
+            __prefetch(static_cast<void const *>(element_ptr));
+#  elif defined(_M_X64) || defined(_M_AMD64) || defined(_M_IX86)
             _mm_prefetch(static_cast<char const *>(static_cast<void const *>(element_ptr)), _MM_HINT_T0);
-#elif defined(__GNUC__) || defined(__clang__)
-            __builtin_prefetch(element_ptr, 0, 3);
+#  endif
 #endif
           }
           do {

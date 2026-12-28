@@ -155,14 +155,14 @@ void test_concepts_and_entry()
   static_assert(stdex::underlying_unsigned_enumeration<perm>);
   static_assert(!stdex::underlying_unsigned_enumeration<signed_values>);
 
-  static_assert(stdex::enums::is_flag_enum<perm>);
-  static_assert(stdex::enums::is_flag_enum<bits>);
-  static_assert(stdex::enums::is_flag_enum<color>);
-  static_assert(stdex::enums::is_flag_enum<bool_enum>);
-  static_assert(!stdex::enums::is_flag_enum<sparse>);
-  static_assert(!stdex::enums::is_flag_enum<duplicates>);
-  static_assert(!stdex::enums::is_flag_enum<signed_values>);
-  static_assert(!stdex::enums::is_flag_enum<empty>);
+  static_assert(stdex::enums::is_flag_enum_v<perm>);
+  static_assert(stdex::enums::is_flag_enum_v<bits>);
+  static_assert(stdex::enums::is_flag_enum_v<color>);
+  static_assert(stdex::enums::is_flag_enum_v<bool_enum>);
+  static_assert(!stdex::enums::is_flag_enum_v<sparse>);
+  static_assert(!stdex::enums::is_flag_enum_v<duplicates>);
+  static_assert(!stdex::enums::is_flag_enum_v<signed_values>);
+  static_assert(!stdex::enums::is_flag_enum_v<empty>);
   static_assert(stdex::enums::flag_enumeration<perm>);
   static_assert(!stdex::enums::flag_enumeration<sparse>);
 

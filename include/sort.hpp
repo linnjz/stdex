@@ -28,7 +28,7 @@
 #include <utility>     // std::move, std::pair
 
 #if defined(_MSC_VER)
-#  include <intrin.h> // _mm_prefetch
+#  include <intrin.h> // _mm_prefetch, __prefetch
 #endif
 
 #include "heap_algorithms.hpp"
@@ -493,18 +493,24 @@ constexpr void swap_block_offsets(RandIt first, RandIt last,
 // the element headers are streamed sequentially but that backing storage is
 // not, so warming it ahead of the comparison hides the cache-miss latency.
 template <class T>
-constexpr void prefetch_compare_value(T const &value)
+constexpr void prefetch_compare_value(T const &value) noexcept
 {
   (void)value;
-  if constexpr (requires(T const &item) {
-                  { item.data() } noexcept;
-                }) {
-    if constexpr (std::is_pointer_v<decltype(std::declval<T const &>().data())>) {
+  if constexpr (requires(T const &item) { { item.data() } noexcept; }) {
+    using data_pointer = decltype(std::declval<T const &>().data());
+    if constexpr (std::is_pointer_v<data_pointer> &&
+                  std::is_convertible_v<data_pointer, void const *>) {
       if (!std::is_constant_evaluated()) {
-#if defined(_MSC_VER)
-        _mm_prefetch(static_cast<char const *>(static_cast<void const *>(value.data())), _MM_HINT_T0);
-#elif defined(__clang__) || defined(__GNUC__)
-        __builtin_prefetch(static_cast<void const *>(value.data()), 0, 3);
+        void const *const data_ptr = static_cast<void const *>(value.data());
+#if defined(__clang__) || defined(__GNUC__)
+        // clang-cl also defines _MSC_VER, and MinGW's GCC/Clang frontends provide this builtin.
+        __builtin_prefetch(data_ptr, 0, 3);
+#elif defined(_MSC_VER)
+#  if defined(_M_ARM64) || defined(_M_ARM64EC) || defined(_M_HYBRID_X86_ARM64)
+        __prefetch(data_ptr);
+#  elif defined(_M_X64) || defined(_M_AMD64) || defined(_M_IX86)
+        _mm_prefetch(static_cast<char const *>(data_ptr), _MM_HINT_T0);
+#  endif
 #endif
       }
     }
