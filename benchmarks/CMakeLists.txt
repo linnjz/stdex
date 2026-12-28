@@ -94,7 +94,7 @@ function(stdex_add_bench target source)
     endif()
 
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        target_compile_options(${target} PRIVATE "-Wno-error=#warnings")
+        target_compile_options(${target} PRIVATE "-Wno-error=#warnings" "-Wno-error=c2y-extensions")
     endif()
 endfunction()
 
@@ -108,6 +108,10 @@ stdex_add_bench(bench_sort bench_sort.cpp
 )
 
 stdex_add_bench(bench_insertion_threshold bench_insertion_threshold.cpp
+    OWN_MAIN
+)
+
+stdex_add_bench(bench_insertion_sort bench_insertion_sort.cpp
     OWN_MAIN
 )
 

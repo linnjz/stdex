@@ -230,7 +230,7 @@ Abseil btree -- include/btree.hpp
 
 ------------------------------------------------------------------------------
 LLVM libc++ -- include/containers_detail/try_key_extraction.hpp,
-               include/sort.hpp, include/heap_algorithms.hpp
+               include/sort.hpp, include/small_sort.hpp, include/heap_algorithms.hpp
   Copyright (c) 2009-2019 by the contributors listed in LLVM's CREDITS.TXT
   Licensed under the Apache License, Version 2.0 with LLVM Exceptions
   (Apache-2.0 text in the LICENSE file; the exception follows).
@@ -250,10 +250,8 @@ LLVM libc++ -- include/containers_detail/try_key_extraction.hpp,
   the License, but only in their entirety and only with respect to the Combined
   Software.
 
-  include/sort.hpp's insertion_sort_incomplete and its sort_three_in_place /
-  sort_four_in_place / sort_five_in_place sorting networks are adapted from
-  libc++'s __algorithm/sort.h (__insertion_sort_incomplete, __sort3, __sort4,
-  __sort5).
+  include/sort.hpp's insertion_sort_incomplete is adapted from libc++'s
+  __algorithm/sort.h (__insertion_sort_incomplete).
   include/heap_algorithms.hpp's heap_sift_down_impl and
   heap_floyd_sift_down_impl are adapted from libc++'s __algorithm/sift_down.h.
 

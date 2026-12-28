@@ -43,7 +43,7 @@
 #include <type_traits>
 #include <vector>
 
-#include "insertion_sort.hpp"
+#include "small_sort.hpp"
 #include "sort.hpp"
 
 namespace

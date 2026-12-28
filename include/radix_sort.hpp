@@ -51,7 +51,7 @@
 
 #include "bit.hpp" // unsigned_of_bits_t, highest_one_bit_index
 #include "hybrid_alloc.hpp" // HYBRID_ALIGNED_ALLOC_THRESHOLD, hybrid_free
-#include "insertion_sort.hpp"
+#include "small_sort.hpp"
 #include "uninitialized_algorithms.hpp"
 
 #pragma push_macro("RADIX_SORT_RESTRICT")

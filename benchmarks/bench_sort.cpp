@@ -16,7 +16,7 @@
 // bench_sort.cpp
 //
 // Compares stdex::sort against std::sort for the same input data.
-// Types: int32_t, double, std::string, and a 64-byte BigObject.
+// Types: int32_t, double, std::string, and a 64-byte PodBigObject.
 // Distributions: sorted, reverse sorted, partially sorted (50%, 90%, 99%
 // elements kept in place), and random.
 // Sizes: 10, 100, 1k, 10k, 100k, 1M.
@@ -80,18 +80,37 @@ enum class Algorithm
   StdexSort,
 };
 
-struct alignas(64) BigObject
+struct alignas(64) PodBigObject
 {
   std::uint64_t key = 0;
   std::array<std::uint64_t, 7> payload {};
 
-  friend constexpr bool operator< (BigObject const &lhs, BigObject const &rhs) noexcept
+  friend constexpr bool operator< (PodBigObject const &lhs, PodBigObject const &rhs) noexcept
   {
     return lhs.key < rhs.key;
   }
 };
 
-static_assert(sizeof(BigObject) == 64, "BigObject is intended to model a cache-line-sized element");
+static_assert(sizeof(PodBigObject) == 64, "PodBigObject is intended to model a cache-line-sized element");
+
+// GCC's early-inlining budget (--param early-inlining-insns=6) can afford to
+// inline std::less through std::sort's short template chain but not through
+// stdex::sort's deeper one. Force the comparator inline on both sides so the
+// benchmark compares algorithms rather than inliner budgets.
+struct LessCompare
+{
+#if !defined(DEBUG) && !defined(_DEBUG)
+#  if defined(_MSC_VER) && !defined(__clang__)
+  [[msvc::forceinline]]
+#  elif defined(__GNUC__) || defined(__clang__)
+  [[gnu::always_inline]]
+#  endif
+#endif
+  constexpr bool operator()(const auto &lhs, const auto &rhs) const noexcept(noexcept(lhs < rhs))
+  {
+    return lhs < rhs;
+  }
+};
 
 constexpr double orderedRatio(Distribution dist)
 {
@@ -130,8 +149,8 @@ std::vector<T> makeRandomData(std::size_t n)
       for (char &ch : value) ch = alphabet[char_dist(rng)];
     }
   } else {
-    static_assert(std::is_same_v<T, BigObject>, "unsupported benchmark type");
-    for (BigObject &value : data) {
+    static_assert(std::is_same_v<T, PodBigObject>, "unsupported benchmark type");
+    for (PodBigObject &value : data) {
       value.key = rng();
       for (std::uint64_t &word : value.payload) word = rng();
     }
@@ -189,8 +208,8 @@ char const *typeTag()
   } else if constexpr (std::is_same_v<T, std::string>) {
     return "String";
   } else {
-    static_assert(std::is_same_v<T, BigObject>, "unsupported benchmark type");
-    return "BigObject";
+    static_assert(std::is_same_v<T, PodBigObject>, "unsupported benchmark type");
+    return "PodBigObject";
   }
 }
 
@@ -288,7 +307,7 @@ void generateAllDataFiles(std::string const &dir)
   generateTypeData<std::int32_t>(dir);
   generateTypeData<double>(dir);
   generateTypeData<std::string>(dir);
-  generateTypeData<BigObject>(dir);
+  generateTypeData<PodBigObject>(dir);
 }
 
 // One-entry cache per element type keeps the shared input alive across the
@@ -332,9 +351,9 @@ void benchSort(benchmark::State &state)
   for (auto _ : state) {
     std::copy(input.begin(), input.end(), work.begin());
     if constexpr (Algo == Algorithm::StdSort) {
-      std::sort(work.begin(), work.end());
+      std::sort(work.begin(), work.end(), LessCompare {});
     } else {
-      stdex::sort(work.begin(), work.end());
+      stdex::sort(work.begin(), work.end(), LessCompare {});
     }
     benchmark::DoNotOptimize(work);
     benchmark::ClobberMemory();
@@ -375,7 +394,7 @@ void benchSort(benchmark::State &state)
 STDEX_BENCH_SORT_TYPE(Int32, std::int32_t);
 STDEX_BENCH_SORT_TYPE(Double, double);
 STDEX_BENCH_SORT_TYPE(String, std::string);
-STDEX_BENCH_SORT_TYPE(BigObject, BigObject);
+STDEX_BENCH_SORT_TYPE(PodBigObject, PodBigObject);
 #if defined(__clang__)
 #  pragma clang diagnostic pop
 #endif

@@ -32,7 +32,7 @@
 #endif
 
 #include "heap_algorithms.hpp"
-#include "insertion_sort.hpp"
+#include "small_sort.hpp"
 
 #if defined(__clang__)
 #  pragma clang diagnostic push
@@ -49,23 +49,6 @@ namespace stdex
 {
 namespace sort_detail
 {
-template <class InputIt>
-inline constexpr bool is_proxy_iterator_v =
-    !std::is_reference_v<std::iter_reference_t<InputIt>> ||
-    !std::is_same_v<std::remove_cvref_t<std::iter_reference_t<InputIt>>, std::iter_value_t<InputIt>>;
-
-template <class InputIt>
-inline constexpr bool is_branchless_swap_v =
-#if defined(_MSC_VER) && !defined(__clang__)
-    // MSVC selects floating-point values through memory and branches instead
-    // of emitting register conditional moves, which makes unconditional
-    // swaps slower than the branchy fallback for these types.
-    !std::is_floating_point_v<std::iter_value_t<InputIt>> &&
-#endif
-    std::is_trivially_copyable_v<std::iter_value_t<InputIt>> &&
-    std::is_trivially_copy_assignable_v<std::iter_value_t<InputIt>> &&
-    (sizeof(std::iter_value_t<InputIt>) <= 2 * sizeof(void *));
-
 inline constexpr std::size_t kTukeyNintherThreshold { 128 };
 inline constexpr std::size_t kBranchlessPartitionThreshold { 64 };
 inline constexpr std::size_t kBlockPartitionSize { 64 };
@@ -75,32 +58,11 @@ inline constexpr std::size_t kNearlySortedSampleCount { 256 };
 inline constexpr std::size_t kNearlySortedSampleDescentDivisor { 4 };
 
 template <std::random_access_iterator RandIt, std::indirect_strict_weak_order<RandIt> Compare>
-#if !defined(DEBUG) && !defined(_DEBUG)
-[[msvc::forceinline, gnu::always_inline]]
-#endif
-constexpr void swap_if_less(RandIt a, RandIt b, Compare comp)
-{
-  using value_type = std::iter_value_t<RandIt>;
-
-  if constexpr (is_branchless_swap_v<RandIt>) {
-    value_type const va = *a;
-    value_type const vb = *b;
-
-    bool const less = comp(vb, va);
-
-    *a = less ? vb : va;
-    *b = less ? va : vb;
-  } else {
-    if (comp(*b, *a)) std::ranges::iter_swap(a, b);
-  }
-}
-
-template <std::random_access_iterator RandIt, std::indirect_strict_weak_order<RandIt> Compare>
 constexpr RandIt median_of_three(RandIt first, RandIt mid, RandIt last, Compare comp)
 {
-  swap_if_less(first, mid, comp);
-  swap_if_less(mid, last, comp);
-  swap_if_less(first, mid, comp);
+  small_sort_detail::swap_if_less(first, mid, comp);
+  small_sort_detail::swap_if_less(mid, last, comp);
+  small_sort_detail::swap_if_less(first, mid, comp);
   return mid;
 }
 
@@ -122,244 +84,6 @@ constexpr RandIt tukey_ninther(RandIt first, RandIt last, Compare comp)
   return median_of_three(first + step, first + mid, last - step, comp);
 }
 
-template <std::random_access_iterator RandIt, std::indirect_strict_weak_order<RandIt> Compare>
-constexpr void sort_three_in_place(RandIt a, RandIt b, RandIt c, Compare comp)
-{
-  swap_if_less(a, b, comp);
-  swap_if_less(b, c, comp);
-  swap_if_less(a, b, comp);
-}
-
-// Inserts element `Index` into an already-sorted prefix by swapping it left
-// while it is out of order. Written as a compile-time nested branch chain so
-// already-sorted inputs stop after one comparison per element.
-template <std::size_t Index, std::random_access_iterator RandIt,
-          std::indirect_strict_weak_order<RandIt> Compare>
-#if !defined(DEBUG) && !defined(_DEBUG)
-[[msvc::forceinline, gnu::always_inline]]
-#endif
-constexpr void insert_sorted_element(RandIt first, Compare comp)
-{
-  if constexpr (Index > 0) {
-    constexpr auto offset = static_cast<std::iter_difference_t<RandIt>>(Index);
-    if (comp(*(first + offset), *(first + offset - 1))) {
-      std::ranges::iter_swap(first + offset, first + offset - 1);
-      insert_sorted_element<Index - 1>(first, comp);
-    }
-  }
-}
-
-template <std::random_access_iterator RandIt, std::indirect_strict_weak_order<RandIt> Compare>
-constexpr void sort_four_in_place(RandIt first, Compare comp)
-{
-  // Branchless swaps suit small trivially copyable types: the flat network
-  // avoids unpredictable branches on random input. Expensive-to-swap types
-  // use the nested insertion chain, which skips work on sorted input.
-  if constexpr (is_branchless_swap_v<RandIt>) {
-    swap_if_less(first + 0, first + 2, comp); // 0, 2
-    swap_if_less(first + 1, first + 3, comp); // 1, 3
-    swap_if_less(first + 0, first + 1, comp); // 0, 1
-    swap_if_less(first + 2, first + 3, comp); // 2, 3
-    swap_if_less(first + 1, first + 2, comp); // 1, 2
-  } else {
-    sort_three_in_place(first, first + 1, first + 2, comp);
-    insert_sorted_element<3>(first, comp);
-  }
-}
-
-template <std::random_access_iterator RandIt, std::indirect_strict_weak_order<RandIt> Compare>
-constexpr void sort_five_in_place(RandIt first, Compare comp)
-{
-  if constexpr (is_branchless_swap_v<RandIt>) {
-    swap_if_less(first + 0, first + 3, comp); // 0, 3
-    swap_if_less(first + 1, first + 4, comp); // 1, 4
-    swap_if_less(first + 0, first + 2, comp); // 0, 2
-    swap_if_less(first + 1, first + 3, comp); // 1, 3
-    swap_if_less(first + 0, first + 1, comp); // 0, 1
-    swap_if_less(first + 2, first + 4, comp); // 2, 4
-    swap_if_less(first + 1, first + 2, comp); // 1, 2
-    swap_if_less(first + 3, first + 4, comp); // 3, 4
-    swap_if_less(first + 2, first + 3, comp); // 2, 3
-  } else {
-    sort_four_in_place(first, comp);
-    insert_sorted_element<4>(first, comp);
-  }
-}
-
-template <std::random_access_iterator RandIt, std::indirect_strict_weak_order<RandIt> Compare>
-constexpr void sort_nine_in_place(RandIt first, Compare comp)
-{
-  if constexpr (is_branchless_swap_v<RandIt>) {
-    swap_if_less(first + 0, first + 3, comp); // 0, 3
-    swap_if_less(first + 1, first + 7, comp); // 1, 7
-    swap_if_less(first + 2, first + 5, comp); // 2, 5
-    swap_if_less(first + 4, first + 8, comp); // 4, 8
-    swap_if_less(first + 0, first + 7, comp); // 0, 7
-    swap_if_less(first + 2, first + 4, comp); // 2, 4
-    swap_if_less(first + 3, first + 8, comp); // 3, 8
-    swap_if_less(first + 5, first + 6, comp); // 5, 6
-    swap_if_less(first + 0, first + 2, comp); // 0, 2
-    swap_if_less(first + 1, first + 3, comp); // 1, 3
-    swap_if_less(first + 4, first + 5, comp); // 4, 5
-    swap_if_less(first + 7, first + 8, comp); // 7, 8
-    swap_if_less(first + 1, first + 4, comp); // 1, 4
-    swap_if_less(first + 3, first + 6, comp); // 3, 6
-    swap_if_less(first + 5, first + 7, comp); // 5, 7
-    swap_if_less(first + 0, first + 1, comp); // 0, 1
-    swap_if_less(first + 2, first + 4, comp); // 2, 4
-    swap_if_less(first + 3, first + 5, comp); // 3, 5
-    swap_if_less(first + 6, first + 8, comp); // 6, 8
-    swap_if_less(first + 2, first + 3, comp); // 2, 3
-    swap_if_less(first + 4, first + 5, comp); // 4, 5
-    swap_if_less(first + 6, first + 7, comp); // 6, 7
-    swap_if_less(first + 1, first + 2, comp); // 1, 2
-    swap_if_less(first + 3, first + 4, comp); // 3, 4
-    swap_if_less(first + 5, first + 6, comp); // 5, 6
-  } else {
-    sort_three_in_place(first, first + 1, first + 2, comp);
-    insert_sorted_element<3>(first, comp);
-    insert_sorted_element<4>(first, comp);
-    insert_sorted_element<5>(first, comp);
-    insert_sorted_element<6>(first, comp);
-    insert_sorted_element<7>(first, comp);
-    insert_sorted_element<8>(first, comp);
-  }
-}
-
-template <std::random_access_iterator RandIt, std::indirect_strict_weak_order<RandIt> Compare>
-constexpr void sort_thirteen_in_place(RandIt first, Compare comp)
-{
-  if constexpr (is_branchless_swap_v<RandIt>) {
-    swap_if_less(first + 0, first + 12, comp);  // 0, 12
-    swap_if_less(first + 1, first + 10, comp);  // 1, 10
-    swap_if_less(first + 2, first + 9, comp);   // 2, 9
-    swap_if_less(first + 3, first + 7, comp);   // 3, 7
-    swap_if_less(first + 5, first + 11, comp);  // 5, 11
-    swap_if_less(first + 6, first + 8, comp);   // 6, 8
-    swap_if_less(first + 1, first + 6, comp);   // 1, 6
-    swap_if_less(first + 2, first + 3, comp);   // 2, 3
-    swap_if_less(first + 4, first + 11, comp);  // 4, 11
-    swap_if_less(first + 7, first + 9, comp);   // 7, 9
-    swap_if_less(first + 8, first + 10, comp);  // 8, 10
-    swap_if_less(first + 0, first + 4, comp);   // 0, 4
-    swap_if_less(first + 1, first + 2, comp);   // 1, 2
-    swap_if_less(first + 3, first + 6, comp);   // 3, 6
-    swap_if_less(first + 7, first + 8, comp);   // 7, 8
-    swap_if_less(first + 9, first + 10, comp);  // 9, 10
-    swap_if_less(first + 11, first + 12, comp); // 11, 12
-    swap_if_less(first + 4, first + 6, comp);   // 4, 6
-    swap_if_less(first + 5, first + 9, comp);   // 5, 9
-    swap_if_less(first + 8, first + 11, comp);  // 8, 11
-    swap_if_less(first + 10, first + 12, comp); // 10, 12
-    swap_if_less(first + 0, first + 5, comp);   // 0, 5
-    swap_if_less(first + 3, first + 8, comp);   // 3, 8
-    swap_if_less(first + 4, first + 7, comp);   // 4, 7
-    swap_if_less(first + 6, first + 11, comp);  // 6, 11
-    swap_if_less(first + 9, first + 10, comp);  // 9, 10
-    swap_if_less(first + 0, first + 1, comp);   // 0, 1
-    swap_if_less(first + 2, first + 5, comp);   // 2, 5
-    swap_if_less(first + 6, first + 9, comp);   // 6, 9
-    swap_if_less(first + 7, first + 8, comp);   // 7, 8
-    swap_if_less(first + 10, first + 11, comp); // 10, 11
-    swap_if_less(first + 1, first + 3, comp);   // 1, 3
-    swap_if_less(first + 2, first + 4, comp);   // 2, 4
-    swap_if_less(first + 5, first + 6, comp);   // 5, 6
-    swap_if_less(first + 9, first + 10, comp);  // 9, 10
-    swap_if_less(first + 1, first + 2, comp);   // 1, 2
-    swap_if_less(first + 3, first + 4, comp);   // 3, 4
-    swap_if_less(first + 5, first + 7, comp);   // 5, 7
-    swap_if_less(first + 6, first + 8, comp);   // 6, 8
-    swap_if_less(first + 2, first + 3, comp);   // 2, 3
-    swap_if_less(first + 4, first + 5, comp);   // 4, 5
-    swap_if_less(first + 6, first + 7, comp);   // 6, 7
-    swap_if_less(first + 8, first + 9, comp);   // 8, 9
-    swap_if_less(first + 3, first + 4, comp);   // 3, 4
-    swap_if_less(first + 5, first + 6, comp);   // 5, 6
-  } else {
-    sort_three_in_place(first, first + 1, first + 2, comp);
-    insert_sorted_element<3>(first, comp);
-    insert_sorted_element<4>(first, comp);
-    insert_sorted_element<5>(first, comp);
-    insert_sorted_element<6>(first, comp);
-    insert_sorted_element<7>(first, comp);
-    insert_sorted_element<8>(first, comp);
-    insert_sorted_element<9>(first, comp);
-    insert_sorted_element<10>(first, comp);
-    insert_sorted_element<11>(first, comp);
-    insert_sorted_element<12>(first, comp);
-  }
-}
-
-/// @brief Bounded insertion sort that reports whether it finished the range.
-///
-/// @details
-/// Ported from libc++'s `__insertion_sort_incomplete`. Ranges of up to five
-/// elements are sorted exactly by the hand-written networks above. Longer
-/// ranges first sort their first three elements, then run a linear insertion
-/// pass that gives up after shifting eight elements: at that point the range
-/// is no longer a cheap cleanup candidate and the remaining work is handed
-/// back to the caller's real sort. Aborting on the eighth shift is what
-/// keeps this helper linear for the already-mostly-sorted partitions that
-/// `ipnsort` produces.
-///
-/// @tparam RandIt   Random-access iterator type.
-/// @tparam Compare  Strict weak ordering callable.
-/// @param first     Inclusive start of the range.
-/// @param last      Exclusive end of the range.
-/// @param comp      Comparison functor.
-///
-/// @return `true` when the range is now fully sorted, `false` when the move
-///         budget was exhausted before the range was finished.
-template <std::random_access_iterator RandIt, std::indirect_strict_weak_order<RandIt> Compare>
-#if !defined(DEBUG) && !defined(_DEBUG)
-[[msvc::flatten, gnu::flatten]]
-#endif
-constexpr bool insertion_sort_incomplete(RandIt first, RandIt last, Compare comp)
-{
-  auto const count = last - first;
-  // Sizes up to five are finished by the dedicated sorting networks.
-  switch (count) {
-  case 0 :
-  case 1 :
-    return true;
-  case 2 :
-    swap_if_less(first, first + 1, comp);
-    return true;
-  case 3 :
-    sort_three_in_place(first, first + 1, first + 2, comp);
-    return true;
-  case 4 :
-    sort_four_in_place(first, comp);
-    return true;
-  case 5 :
-    sort_five_in_place(first, comp);
-    return true;
-  }
-
-  // Seed the sorted prefix with the first three elements; `j` is its tail.
-  auto j = first + 2;
-  sort_three_in_place(first, first + 1, j, comp);
-  unsigned moved_count = 0;
-  for (auto i = j + 1; i != last; ++i) {
-    if (comp(*i, *j)) {
-      // Shift the out-of-order element left, keeping `j` pointing at the gap.
-      std::iter_value_t<RandIt> value { std::ranges::iter_move(i) };
-      auto k = j;
-      j      = i;
-      do {
-        *j = std::ranges::iter_move(k);
-        j  = k;
-      } while (j != first && comp(value, *--k));
-      *j = std::move(value);
-      // Budget exhausted: bail out and let the caller keep sorting.
-      if (++moved_count == 8) [[unlikely]] return ++i == last;
-    }
-    // Whether a shift happened or not, the scanned element is the new prefix tail.
-    j = i;
-  }
-  return true;
-}
-
 /// @brief Finds whether the whole range is monotonic and in which direction.
 ///
 /// @details
@@ -374,7 +98,7 @@ constexpr bool insertion_sort_incomplete(RandIt first, RandIt last, Compare comp
 ///
 /// @tparam RandIt   Random-access iterator type.
 /// @tparam Compare  Strict weak ordering callable.
-/// @param first     Inclusive start of the range. Requires `last - first > 1`.
+/// @param first     Inclusive start of the range.
 /// @param last      Exclusive end of the range.
 /// @param comp      Comparison functor.
 ///
@@ -389,7 +113,7 @@ template <std::random_access_iterator RandIt, std::indirect_strict_weak_order<Ra
 constexpr std::pair<RandIt, bool> find_monotonic_run(RandIt first, RandIt last, Compare comp)
 {
   using value_type = std::iter_value_t<RandIt>;
-  assert(last - first >= 2 && "find_monotonic_run requires the range to contain at least 2 elements");
+  // Empty and single-element ranges are trivially nondecreasing.
   auto const ascending_end = std::is_sorted_until(first, last, comp);
   // The common case: the whole range is nondecreasing.
   if (ascending_end == last) return { last, false };
@@ -470,7 +194,7 @@ constexpr void swap_block_offsets(RandIt first, RandIt last,
   // Equal-sized buffers: a plain swap per pair.
   if (use_swaps) {
     for (std::size_t i = 0; i < num; ++i) {
-      std::ranges::iter_swap(first + offsets_l[i], last - offsets_r[i]);
+      small_sort_detail::iter_swap_wrapper(first + offsets_l[i], last - offsets_r[i]);
     }
   } else if (num > 0) {
     // Unequal buffers: one saved value threads the holes through all pairs.
@@ -572,7 +296,7 @@ constexpr std::pair<RandIt, bool> partition_block_branchless_cyclic(RandIt first
 
   bool const already_partitioned = left >= last;
   if (!already_partitioned) {
-    std::ranges::iter_swap(left, last);
+    small_sort_detail::iter_swap_wrapper(left, last);
     ++left;
 
     // Two byte-sized offset buffers hold up to kBlockPartitionSize entries each.
@@ -597,14 +321,14 @@ constexpr std::pair<RandIt, bool> partition_block_branchless_cyclic(RandIt first
       // comparison while staying well inside the block's working set.
       std::size_t const left_lead  = std::min(left_count, kBlockScanPrefetchAhead);
       std::size_t const right_lead = std::min(right_count, kBlockScanPrefetchAhead);
-      for (std::size_t j = 0; j < left_lead; ++j) prefetch_compare_value(left[j]);
+      for (std::size_t j = 0; j < left_lead; ++j) prefetch_compare_value(left[static_cast<std::ptrdiff_t>(j)]);
       for (std::size_t j = 0; j < right_lead; ++j) prefetch_compare_value(last[-1 - static_cast<std::ptrdiff_t>(j)]);
 
       // Record the offset before testing, then add the predicate's bool: the
       // hot scan stays branchless.
       for (std::size_t i = 0; i < left_count; ++i) {
         if (i + kBlockScanPrefetchAhead < left_count) {
-          prefetch_compare_value(left[kBlockScanPrefetchAhead]);
+          prefetch_compare_value(left[static_cast<std::ptrdiff_t>(kBlockScanPrefetchAhead)]);
         }
         offsets_l[num_l] = static_cast<unsigned char>(i);
         num_l += static_cast<std::size_t>(!comp(*left, pivot));
@@ -640,12 +364,12 @@ constexpr std::pair<RandIt, bool> partition_block_branchless_cyclic(RandIt first
     // Flush whichever side still has unmatched offsets across the remaining gap.
     if (num_l != 0) {
       offsets_l += start_l;
-      while (num_l-- != 0) std::ranges::iter_swap(offsets_l_base + offsets_l[num_l], --last);
+      while (num_l-- != 0) small_sort_detail::iter_swap_wrapper(offsets_l_base + offsets_l[num_l], --last);
       left = last;
     }
     if (num_r != 0) {
       offsets_r += start_r;
-      while (num_r-- != 0) std::ranges::iter_swap(offsets_r_base - offsets_r[num_r], left), ++left;
+      while (num_r-- != 0) small_sort_detail::iter_swap_wrapper(offsets_r_base - offsets_r[num_r], left), ++left;
       last = left;
     }
   }
@@ -808,7 +532,7 @@ constexpr std::pair<RandIt, bool> partition_lomuto_branchless_cyclic(RandIt firs
 
   // Move the pivot from index 0 to its partition point.
   RandIt const pivot_position { first + less_count };
-  std::ranges::iter_swap(first, pivot_position);
+  small_sort_detail::iter_swap_wrapper(first, pivot_position);
   return { pivot_position, less_count == 0 || max_less_index == less_count - 1 };
 }
 
@@ -844,64 +568,12 @@ constexpr std::pair<RandIt, bool> partition_pivot(RandIt first, RandIt last, Com
   }
 }
 
-template <std::random_access_iterator RandIt, std::indirect_strict_weak_order<RandIt> Compare>
-constexpr void insertion_sort(RandIt first, RandIt mid, RandIt last, Compare comp)
-{
-  using value_type      = std::iter_value_t<RandIt>;
-
-  assert(last - first >= 2 && "insertion_sort requires the range to contain at least 2 elements");
-
-  RandIt start = (mid == first) ? std::next(first) : mid;
-  for (RandIt prev = std::prev(start), current = start; current != last; prev = current, ++current) {
-    if (!comp(*current, *prev)) continue;
-
-    value_type value { std::ranges::iter_move(current) };
-    if (comp(value, *first)) {
-      if constexpr (!is_proxy_iterator_v<RandIt>) {
-        std::ranges::move_backward(first, current, std::next(current));
-      } else {
-        for (RandIt dest = current; dest != first;) {
-          RandIt source { std::prev(dest) };
-          *dest = std::ranges::iter_move(source);
-          dest  = source;
-        }
-      }
-      *first = std::move(value);
-      continue;
-    }
-
-    RandIt hole { current };
-    do {
-      *hole = std::ranges::iter_move(prev);
-      hole  = prev;
-    } while (comp(value, *--prev));
-    *hole = std::move(value);
-  }
-}
-
-template <std::random_access_iterator RandIt, std::indirect_strict_weak_order<RandIt> Compare>
-constexpr void leaf_small_sort(RandIt first, RandIt last, Compare comp)
-{
-  using difference_type = std::iter_difference_t<RandIt>;
-  difference_type const size = last - first;
-  if (size <= 1) return;
-
-  difference_type presorted = 1;
-  if (size >= 13) {
-    sort_thirteen_in_place(first, comp);
-    presorted = 13;
-  } else if (size >= 9) {
-    sort_nine_in_place(first, comp);
-    presorted = 9;
-  }
-  insertion_sort(first, first + presorted, last, comp);
-}
-
 /// @brief Introsort-style quicksort kernel: partition in a loop and fall back to heap sort.
 ///
 /// @details
-/// Drives one quicksort partition chain over `[first, last)`. Small ranges go
-/// to `insertion_sort`; after `recursion_limit` partition levels the range
+/// Drives one quicksort partition chain over `[first, last)`. Ranges of at
+/// most 20 elements go to `small_sort` (a sorting network plus insertion
+/// sort); after `recursion_limit` partition levels the range
 /// falls back to `heap_sort` so the worst case stays O(n log n). Pivot choice
 /// is `median_of_three` up to `kTukeyNintherThreshold` and `tukey_ninther`
 /// (ninther of nine) above.
@@ -932,15 +604,14 @@ constexpr void ipnsort(RandIt first, RandIt last, Compare comp,
                        bool use_branchy_partition = false,
                        bool has_ancestor_pivot = false)
 {
-  using value_type      = std::iter_value_t<RandIt>;
   using difference_type = std::iter_difference_t<RandIt>;
 
   auto size = static_cast<difference_type>(last - first);
-  
+
   while (true) {
-    if (size <= 16) {
+    if (size <= 20) {
       // Small ranges: a sorting network plus insertion has lower overhead than a partition.
-      leaf_small_sort(first, last, comp);
+      small_sort(first, last, comp);
       return;
     }
     if (recursion_limit == 0) [[unlikely]] {
@@ -963,7 +634,7 @@ constexpr void ipnsort(RandIt first, RandIt last, Compare comp,
       // itself) is final, so the search can continue in the right part
       // (> pivot) without recursing.
       if (!comp(*(first - 1), *pivot)) {
-        std::ranges::iter_swap(first, pivot);
+        small_sort_detail::iter_swap_wrapper(first, pivot);
         auto const partition_pred        = [&](auto &&left, auto &&right) { return !comp(right, left); };
         auto const pivot_after_partition = partition_pivot(first, last, partition_pred, use_branchy_partition).first;
         auto const less_count            = static_cast<std::size_t>(pivot_after_partition - first);
@@ -973,15 +644,15 @@ constexpr void ipnsort(RandIt first, RandIt last, Compare comp,
         continue;
       }
     }
-    std::ranges::iter_swap(first, pivot);
+    small_sort_detail::iter_swap_wrapper(first, pivot);
     auto const [pivot_after_partition, already_partitioned] = partition_pivot(first, last, comp, use_branchy_partition);
     auto const less_count { static_cast<std::size_t>(pivot_after_partition - first) };
 
     // already_partitioned means the partition moved nothing: try to finish
     // both sides with bounded insertion sort and only recurse where it gave up.
     if (already_partitioned) [[unlikely]] {
-      bool const left_sorted  = insertion_sort_incomplete(first, pivot_after_partition, comp);
-      bool const right_sorted = insertion_sort_incomplete(pivot_after_partition + 1, last, comp);
+      bool const left_sorted  = insertion_sort_detail::insertion_sort_incomplete(first, pivot_after_partition, comp);
+      bool const right_sorted = insertion_sort_detail::insertion_sort_incomplete(pivot_after_partition + 1, last, comp);
       if (left_sorted && right_sorted) return;
       if (left_sorted) {
         // Left side done: continue with the right side in this loop.
@@ -1025,14 +696,14 @@ constexpr void ipnsort(RandIt first, RandIt last, Compare comp,
  * @brief Sorts `[first, last)` in ascending order.
  *
  * @details
- * In-place, unstable introsort-style sort. Ranges no larger than
- * `insertion_sort_threshold<value_type>` go straight to `insertion_sort`.
- * A monotonic run covering the whole range is detected and returned
- * (reversed when descending); otherwise `sort_detail::ipnsort` runs with a
- * depth budget of `2 * (std::bit_width(size) - 1)` and falls back to
- * `heap_sort` instead of taking quadratic time. A sampled descent count
- * (`is_likely_nearly_sorted`) tells `ipnsort` to prefer the branchy Hoare
- * partition for nearly sorted input.
+ * In-place, unstable introsort-style sort. A monotonic run covering the whole
+ * range is detected and returned (reversed when descending); otherwise
+ * `sort_detail::ipnsort` runs with a depth budget of
+ * `2 * (std::bit_width(size) - 1)` and falls back to `heap_sort` instead of
+ * taking quadratic time. Ranges of at most 20 elements are finished inside
+ * `ipnsort` by `small_sort` (a sorting network plus insertion sort). A
+ * sampled descent count (`is_likely_nearly_sorted`) tells `ipnsort` to prefer
+ * the branchy Hoare partition for nearly sorted input.
  *
  * All element access goes through `std::ranges::iter_move` and
  * `std::ranges::iter_swap` (the pivot is held by value, never by address),
@@ -1049,22 +720,26 @@ constexpr void ipnsort(RandIt first, RandIt last, Compare comp,
 template <std::random_access_iterator RandIt, std::indirect_strict_weak_order<RandIt> Compare = std::less<>>
 constexpr void sort(RandIt first, RandIt last, Compare comp = {})
 {
-  auto const size = static_cast<std::size_t>(last - first);
-  if (size <= insertion_sort_threshold<std::iter_value_t<RandIt>>) {
-    // Small ranges: insertion sort has lower overhead than a partition.
-    insertion_sort(first, last, std::move(comp));
-    return;
-  }
   auto const [boundary_point, is_descending] = sort_detail::find_monotonic_run(first, last, comp);
   if (boundary_point == last) {
     // The whole range is monotonic: only a descending run needs reversing.
-    if (is_descending) std::ranges::reverse(first, last);
+    if (is_descending) {
+      if constexpr (!is_proxy_iterator_v<RandIt>) {
+        std::ranges::reverse(first, last);
+      } else {
+        // Proxy iterators do not satisfy the C++20 permutable constraint used by
+        // std::ranges::reverse; swap endpoints through the iterator interface.
+        for (RandIt a = first, b = last; a != b && a != --b; ++a) {
+          small_sort_detail::iter_swap_wrapper(a, b);
+        }
+      }
+    }
     return;
   }
   // Sample descents so nearly sorted input gets the cheaper branchy Hoare path.
   bool const is_almost_sorted = sort_detail::is_likely_nearly_sorted(first, last, comp);
   // 2 * floor(log2(size)) partition levels before the heapsort fallback.
-  sort_detail::ipnsort(first, last, std::move(comp), 2 * (std::bit_width(size) - 1), is_almost_sorted);
+  sort_detail::ipnsort(first, last, std::move(comp), 2 * (std::bit_width(static_cast<std::size_t>(last - first)) - 1), is_almost_sorted);
 }
 
 /**
