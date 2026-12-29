@@ -219,6 +219,59 @@ constexpr void insert_sorted_tail(BiIter first, BiIter mid, BiIter last, Compare
   }
 }
 
+/// @brief Inserts the tail after a sorted prefix with binary search.
+///
+/// @details
+/// Same contract as `insert_sorted_tail`, but finds each insertion point in
+/// `[first, current)` with an upper-bound binary search: O(log n) comparisons
+/// per element instead of up to O(n). Element shifts are unchanged, so this
+/// is for comparison-expensive, cheap-to-move types such as `std::string`.
+///
+/// @tparam RandIt   Random-access iterator type.
+/// @tparam Compare  Strict weak ordering callable.
+/// @param first     Inclusive start of the range.
+/// @param mid       Start of the tail; `[first, mid)` must be nondecreasing.
+/// @param last      Exclusive end of the range.
+/// @param comp      Comparison functor.
+template <std::random_access_iterator RandIt, std::indirect_strict_weak_order<RandIt> Compare>
+constexpr void binary_insert_sorted_tail(RandIt first, RandIt mid, RandIt last, Compare comp)
+{
+  using value_type = std::iter_value_t<RandIt>;
+
+  assert(last - first >= 2 && "binary_insert_sorted_tail requires the range to contain at least 2 elements");
+
+  RandIt start = (mid == first) ? std::next(first) : mid;
+
+  for (RandIt current = start; current != last; ++current) {
+    if (!comp(*current, *std::prev(current))) continue;
+
+    value_type value { std::ranges::iter_move(current) };
+
+    RandIt lo = first;
+    RandIt hi = current;
+    while (lo < hi) {
+      RandIt m = lo + (hi - lo) / 2;
+      if (comp(value, *m)) {
+        hi = m;
+      } else {
+        lo = std::next(m);
+      }
+    }
+
+    if constexpr (!is_proxy_iterator_v<RandIt>) {
+      std::ranges::move_backward(lo, current, std::next(current));
+    } else {
+      for (RandIt dest = current; dest != lo;) {
+        RandIt source = std::prev(dest);
+        *dest         = std::ranges::iter_move(source);
+        dest          = source;
+      }
+    }
+
+    *lo = std::move(value);
+  }
+}
+
 /// @brief Bounded insertion sort that reports whether it finished the range.
 ///
 /// @details

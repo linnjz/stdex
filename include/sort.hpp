@@ -54,8 +54,10 @@ inline constexpr std::size_t kBranchlessPartitionThreshold { 64 };
 inline constexpr std::size_t kBlockPartitionSize { 64 };
 inline constexpr std::size_t kBlockScanPrefetchAhead { kBlockPartitionSize / 4 };
 inline constexpr std::size_t kSmallPartitionThreshold { 256 };
+inline constexpr std::size_t kSmallSortThreshold { 20 };
 inline constexpr std::size_t kNearlySortedSampleCount { 256 };
 inline constexpr std::size_t kNearlySortedSampleDescentDivisor { 4 };
+inline constexpr std::size_t kNearlySortedSampleDivisor { 32 };
 
 template <std::random_access_iterator RandIt, std::indirect_strict_weak_order<RandIt> Compare>
 constexpr RandIt median_of_three(RandIt first, RandIt mid, RandIt last, Compare comp)
@@ -146,12 +148,17 @@ constexpr bool is_likely_nearly_sorted(RandIt first, RandIt last, Compare comp)
   difference_type const count = last - first;
   if (count <= static_cast<difference_type>(kSmallPartitionThreshold)) return false;
 
+  // Keep the sample proportional to the range: a fixed 256 comparisons is a
+  // large tax on a range just above the small-range cutoff.
+  std::size_t const sampled_size = static_cast<std::size_t>(count) / kNearlySortedSampleDivisor;
+  std::size_t const sample_cap   = std::min(kNearlySortedSampleCount, sampled_size);
+  std::size_t const sample_count = std::max<std::size_t>(64, sample_cap);
   std::size_t descents = 0;
-  for (std::size_t sample = 0; sample < kNearlySortedSampleCount; ++sample) {
-    auto const i = 1 + static_cast<difference_type>((static_cast<std::size_t>(count) - 1) * sample / kNearlySortedSampleCount);
+  for (std::size_t sample = 0; sample < sample_count; ++sample) {
+    auto const i = 1 + static_cast<difference_type>((static_cast<std::size_t>(count) - 1) * sample / sample_count);
     descents += static_cast<std::size_t>(comp(first[i], first[i - 1]));
   }
-  return descents * kNearlySortedSampleDescentDivisor <= kNearlySortedSampleCount;
+  return descents * kNearlySortedSampleDescentDivisor <= sample_count;
 }
 
 template <class RandIt, class T>
@@ -609,7 +616,7 @@ constexpr void ipnsort(RandIt first, RandIt last, Compare comp,
   auto size = static_cast<difference_type>(last - first);
 
   while (true) {
-    if (size <= 20) {
+    if (size <= static_cast<difference_type>(kSmallSortThreshold)) {
       // Small ranges: a sorting network plus insertion has lower overhead than a partition.
       small_sort(first, last, comp);
       return;
@@ -736,10 +743,27 @@ constexpr void sort(RandIt first, RandIt last, Compare comp = {})
     }
     return;
   }
+
+  auto const total_size = static_cast<std::size_t>(last - first);
+  auto const tail_size  = static_cast<std::size_t>(last - boundary_point);
+  // Insertion tail pays off only when the known sorted prefix is at least two thirds of the range.
+  if (total_size <= sort_detail::kSmallSortThreshold && tail_size * 3 <= total_size) {
+    insertion_sort_detail::insert_sorted_tail(first, boundary_point, last, comp);
+    return;
+  }
+
+  if (tail_size * 16 <= total_size &&
+      tail_size <= static_cast<std::size_t>(std::bit_width(total_size)) * 4) [[unlikely]] {
+    // Extremely long sorted prefix only: the tail is at most 1/16 of the
+    // range and at most 4 * bit_width(range) elements (both must hold).
+    insertion_sort_detail::binary_insert_sorted_tail(first, boundary_point, last, comp);
+    return;
+  }
+
   // Sample descents so nearly sorted input gets the cheaper branchy Hoare path.
   bool const is_almost_sorted = sort_detail::is_likely_nearly_sorted(first, last, comp);
   // 2 * floor(log2(size)) partition levels before the heapsort fallback.
-  sort_detail::ipnsort(first, last, std::move(comp), 2 * (std::bit_width(static_cast<std::size_t>(last - first)) - 1), is_almost_sorted);
+  sort_detail::ipnsort(first, last, std::move(comp), 2 * (std::bit_width(total_size) - 1), is_almost_sorted);
 }
 
 /**
